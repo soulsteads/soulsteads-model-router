@@ -102,6 +102,7 @@ No model server or prebuilt binary is bundled.
 
 ## Documentation
 
+- [Architecture](docs/ARCHITECTURE.md): public component boundaries and request paths.
 - [Setup](docs/SETUP.md): build, configuration, first request, and service installer.
 - [Compatibility](docs/COMPATIBILITY.md): endpoints, supported request shapes, limits.
 - [Operations](docs/OPERATIONS.md): status, health, deadlines, reload, safe updates.
