@@ -20,6 +20,9 @@ fn main() {
         PathBuf::from("Cargo.toml"),
         PathBuf::from("Cargo.lock"),
         PathBuf::from("build.rs"),
+        PathBuf::from("assets/dashboard.html"),
+        PathBuf::from("assets/dashboard.css"),
+        PathBuf::from("assets/dashboard.js"),
     ];
     sources(Path::new("src"), &mut paths);
     paths.sort();
@@ -72,6 +75,9 @@ fn main() {
             "build.rs",
             "Cargo.toml",
             "Cargo.lock",
+            "assets/dashboard.html",
+            "assets/dashboard.css",
+            "assets/dashboard.js",
         ])
         .output()
         .ok()

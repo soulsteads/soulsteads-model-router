@@ -7,6 +7,9 @@
 !NOTICE
 !third_party/LiteLLM-LICENSE.txt
 !src/**
+!assets/dashboard.html
+!assets/dashboard.css
+!assets/dashboard.js
 
 # Keep local credentials and Python artifacts out even under source directories.
 **/.env
