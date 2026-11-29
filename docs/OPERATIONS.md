@@ -33,6 +33,25 @@ eligible alias mappings, advisory affinity leases, and upstream attempt shares.
 It is operational metadata: do not publish snapshots containing private endpoint
 addresses or identifying credential/route names.
 
+### Read-only browser dashboard
+
+Open `https://<router-host>/dashboard` in a browser that can reach the existing
+router listener. The page and its bundled assets are served by that same listener;
+it creates no second listener and uses only the operator-authenticated `GET /status`
+endpoint. Enter an operator bearer key in the password field and select **Connect**.
+The key is kept only in the current tab's memory, is not stored in cookies or web
+storage, and is cleared on **Sign out** or an authentication failure. The page makes
+no status request before Connect.
+
+The dashboard is observational: Refresh repeats `GET /status`; it has no controls
+for routing, policy reload, credentials, or backend configuration. It reports
+route health/model/capacity, probe diagnostics, advisory policy and affinity
+context, plus recent and lifetime traffic. Route attempt counters and traffic
+shares are attempts rather than unique client requests; unavailable source fields
+remain unavailable rather than being displayed as zero. Treat the browser like any
+other operator surface: use a trusted same-origin router URL and sign out before
+leaving a shared workstation.
+
 ## Interpret health and traffic
 
 - A backend advertising a model is not yet a serving backend. Soulsteads Router also

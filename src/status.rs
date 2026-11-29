@@ -468,6 +468,9 @@ pub(super) async fn status(State(runtime): State<Arc<Runtime>>, headers: HeaderM
     }
     let payload = status_payload(&runtime);
     let mut response = Response::new(Body::from(payload.to_string()));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),

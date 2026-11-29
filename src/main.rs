@@ -10,6 +10,7 @@ mod codex_cli_auth_tests;
 mod config;
 mod copilot;
 mod copilot_auth;
+mod dashboard;
 mod key_manager;
 mod status;
 mod status_cli;
@@ -743,6 +744,9 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/embeddings", post(current_embeddings))
         .route("/healthz", get(current_health))
         .route("/status", get(current_status))
+        .route("/dashboard", get(dashboard::page))
+        .route("/assets/dashboard.css", get(dashboard::css))
+        .route("/assets/dashboard.js", get(dashboard::javascript))
         .route("/metrics", get(current_metrics))
         .with_state(app_state)
         .layer(axum::extract::DefaultBodyLimit::disable())

@@ -26,6 +26,15 @@ Unix control-socket tests need short temporary paths. If `TMPDIR` points into a
 long report directory, choose a shorter disposable test directory rather than
 changing the socket contract.
 
+## Operator dashboard
+
+After `cargo build --locked`, run `python3 -B tests/dashboard_http.py` for the
+loopback HTTP fixture. To also exercise the browser, install Playwright and its
+Chromium browser, then run `python3 -B tests/dashboard_http.py --browser`.
+`SOULSTEADS_PLAYWRIGHT_MODULE` can point to an external Playwright `index.mjs`;
+`SOULSTEADS_CHROMIUM` can point to a system Chromium executable. The fixture
+creates its own synthetic operator and client keys and needs no live router.
+
 ## Real HTTP fixture processes
 
 Build the binary first. Set `SOULSTEADS_ROUTER_TEST_HOST` to a Tailnet IPv4 address

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Soulsteads Router — Operator dashboard</title>
+  <link rel="stylesheet" href="/assets/dashboard.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="masthead">
+      <div>
+        <p class="eyebrow">Soulsteads</p>
+        <h1>Model Router</h1>
+        <p class="subtitle">Read-only operator dashboard</p>
+      </div>
+      <div class="connection" aria-live="polite">
+        <span id="connection-state" class="badge muted">Not connected</span>
+        <span id="last-updated" class="timestamp">No status loaded</span>
+      </div>
+    </header>
+
+    <section class="access-panel" aria-labelledby="access-heading">
+      <div>
+        <h2 id="access-heading">Operator access</h2>
+        <p>Enter an operator bearer key to read the current router status. The key stays only in this tab’s memory.</p>
+      </div>
+      <form id="access-form" class="access-form">
+        <label for="operator-key">Bearer key</label>
+        <div class="access-actions">
+          <input id="operator-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required disabled>
+          <button id="connect-button" type="submit" disabled>Connect</button>
+          <button id="refresh-button" type="button" disabled>Refresh</button>
+          <button id="signout-button" type="button" disabled>Sign out</button>
+        </div>
+      </form>
+    </section>
+
+    <p id="notice" class="notice" role="status" >The dashboard script must load before you can connect.</p>
+
+    <section id="summary" class="summary-grid" aria-label="Router summary"></section>
+
+    <section class="panel routes-panel" aria-labelledby="routes-heading">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">Routing evidence</p>
+          <h2 id="routes-heading">Routes</h2>
+        </div>
+        <label class="filter-label" for="route-filter">Filter routes
+          <input id="route-filter" type="search" autocomplete="off" placeholder="Name, model, or state">
+        </label>
+      </div>
+      <p class="section-note">Attempts are route selection attempts, not unique client requests. Missing values are shown as unavailable.</p>
+      <div id="routes" class="route-grid" aria-live="polite"></div>
+    </section>
+
+    <section class="details-grid">
+      <section class="panel" aria-labelledby="probes-heading">
+        <div class="section-heading"><div><p class="eyebrow">Qualification</p><h2 id="probes-heading">Recent probes</h2></div></div>
+        <div id="probes"></div>
+      </section>
+      <section class="panel" aria-labelledby="policy-heading">
+        <div class="section-heading"><div><p class="eyebrow">Context</p><h2 id="policy-heading">Policy &amp; affinity</h2></div></div>
+        <div id="policy"></div>
+      </section>
+    </section>
+  </main>
+  <script src="/assets/dashboard.js"></script>
+</body>
+</html>
