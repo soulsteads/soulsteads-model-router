@@ -23,6 +23,7 @@ fn main() {
         PathBuf::from("assets/dashboard.html"),
         PathBuf::from("assets/dashboard.css"),
         PathBuf::from("assets/dashboard.js"),
+        PathBuf::from("assets/favicon.svg"),
     ];
     sources(Path::new("src"), &mut paths);
     paths.sort();
@@ -78,6 +79,7 @@ fn main() {
             "assets/dashboard.html",
             "assets/dashboard.css",
             "assets/dashboard.js",
+            "assets/favicon.svg",
         ])
         .output()
         .ok()

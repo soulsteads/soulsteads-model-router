@@ -5,6 +5,7 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; base-uri 'none'; conn
 const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
 const DASHBOARD_CSS: &str = include_str!("../assets/dashboard.css");
 const DASHBOARD_JS: &str = include_str!("../assets/dashboard.js");
+const FAVICON: &str = include_str!("../assets/favicon.svg");
 
 fn asset(body: &'static str, content_type: &'static str) -> Response {
     let mut response = Response::new(Body::from(body));
@@ -39,4 +40,8 @@ pub(super) async fn css() -> Response {
 
 pub(super) async fn javascript() -> Response {
     asset(DASHBOARD_JS, "application/javascript; charset=utf-8")
+}
+
+pub(super) async fn favicon() -> Response {
+    asset(FAVICON, "image/svg+xml")
 }

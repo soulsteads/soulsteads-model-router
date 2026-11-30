@@ -28,6 +28,14 @@ try {
   page.on("request", (request) => seen.push({ url: new URL(request.url()), method: request.method() }));
   await page.setViewportSize({ width: 320, height: 800 });
   await page.goto(`${base}/dashboard`, { waitUntil: "networkidle" });
+  const icon = page.locator('link[rel="icon"]');
+  assert.equal(await icon.getAttribute("href"), "/favicon.svg");
+  assert.equal(await icon.evaluate(async (link) => {
+    const image = new Image();
+    image.src = link.href;
+    await image.decode();
+    return image.naturalWidth === 32 && image.naturalHeight === 32;
+  }), true, "dashboard favicon must decode at 32 × 32");
   assert(!seen.some(({ url }) => url.pathname === "/status"), "dashboard requested status before form submission");
   assert.equal(await page.locator("#operator-key").getAttribute("type"), "password");
   assert.equal(await page.locator("#connect-button").isEnabled(), true);

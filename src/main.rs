@@ -745,6 +745,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         .route("/healthz", get(current_health))
         .route("/status", get(current_status))
         .route("/dashboard", get(dashboard::page))
+        .route("/favicon.svg", get(dashboard::favicon))
         .route("/assets/dashboard.css", get(dashboard::css))
         .route("/assets/dashboard.js", get(dashboard::javascript))
         .route("/metrics", get(current_metrics))
