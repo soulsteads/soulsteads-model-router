@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -10,6 +12,7 @@ import socket
 import subprocess
 
 from tempfile import TemporaryDirectory
+from threading import Thread
 import time
 import urllib.error
 import urllib.request
@@ -19,6 +22,54 @@ ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(os.environ.get("SOULSTEADS_ROUTER_TEST_BINARY", ROOT / "target/debug/soulsteads-router")).resolve()
 KEY = "dashboard-synthetic-operator-key-1234567890"
 CLIENT_KEY = "dashboard-synthetic-client-key-1234567890"
+MODEL = "qwen-fixture"
+
+
+@contextmanager
+def fixture_backend():
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def reply(self, body, status=200):
+            payload = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self):
+            if self.path == "/v1/models":
+                self.reply({"data": [{"id": MODEL}]})
+            elif self.path == "/health":
+                self.reply({"status": "ok"})
+            elif self.path == "/metrics":
+                self.reply({}, 501)
+            elif self.path == "/slots":
+                self.reply([{"id": i, "is_processing": i == 0} for i in range(3)])
+            else:
+                self.reply({}, 404)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            if self.path != "/v1/chat/completions" or not 0 < length < 4096:
+                self.reply({}, 400)
+                return
+            data = json.loads(self.rfile.read(length))
+            if data.get("model") != MODEL or data.get("max_tokens") != 1:
+                self.reply({}, 400)
+                return
+            self.reply({"model": MODEL, "choices": [{"message": {"role": "assistant", "content": "ok"}}]})
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield server.server_port
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
 
 
 def reserve_port() -> int:
@@ -57,7 +108,7 @@ def main(browser: bool) -> None:
     if not BINARY.is_file():
         raise SystemExit(f"missing compiled router binary: {BINARY}")
     port = reserve_port()
-    with TemporaryDirectory(prefix="router-dashboard-", dir=os.environ.get("TMPDIR")) as raw_dir:
+    with fixture_backend() as backend_port, TemporaryDirectory(prefix="router-dashboard-", dir=os.environ.get("TMPDIR")) as raw_dir:
         directory = Path(raw_dir)
         os.chmod(directory, 0o700)
         key_path = directory / "operator.key"
@@ -79,9 +130,12 @@ def main(browser: bool) -> None:
                     f"  - {{name: operator, key_file: {key_path}, aliases: [local-chat], class: test, operator: true}}",
                     f"  - {{name: fixture-client, key_file: {client_path}, aliases: [local-chat], class: test}}",
                     "routes:",
-                    "  - {name: local, kind: local, base_url: 'http://127.0.0.1:9/v1', model: fixture, safe_concurrency: 1, context_limit: 1024, adapter_version: fixture, capabilities: [text], enabled: true}",
+                    "  - {name: local, kind: local, "
+                    f"base_url: 'http://127.0.0.1:{backend_port}/v1', model: {MODEL}, "
+                    "safe_concurrency: 1, context_limit: 1024, adapter_version: fixture, capabilities: [text], enabled: true}",
                     "aliases:",
                     "  local-chat: {context_limit: 1024, capabilities: [text], routes: [{route: local, priority: 1}]}",
+                    "  unassigned-chat: {context_limit: 512, capabilities: [text], routes: [{route: local, priority: 9, fallback_only: true}]}",
                     "",
                 ]
             )
@@ -135,7 +189,48 @@ def main(browser: bool) -> None:
             assert code == 200, (code, body)
             assert headers.get("cache-control") == "no-store"
             payload = json.loads(body)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                row = payload["routes"]["local"]
+                if row["state"] == "serving" and row["server_metrics"]["status"] == "partial":
+                    break
+                time.sleep(0.05)
+                payload = json.loads(request(f"{base}/status", KEY)[2])
+            row = payload["routes"]["local"]
+            assert row["state"] == "serving" and row["model_present"] is True, row
+            assert (row["active"], row["limit"]) == (0, 1), row
+            assert (row["last_probe"]["stage"], row["last_probe"]["outcome"], row["last_probe"]["http_status"]) == ("serving", "success", 200), row
+            metrics = row["server_metrics"]
+            assert (metrics["status"], metrics["slots_total"], metrics["requests_running"]) == ("partial", 3, 1), metrics
             assert set(("routes", "requests_total", "rejects_total", "upstream_errors_total")) <= set(payload)
+            assert payload["alias_catalog"] == {
+                "local-chat": {
+                    "endpoint": "chat", "context_limit": 1024,
+                    "routes": [{"name": "local", "priority": 1, "fallback_only": False, "enabled": True}],
+                },
+                "unassigned-chat": {
+                    "endpoint": "chat", "context_limit": 512,
+                    "routes": [{"name": "local", "priority": 9, "fallback_only": True, "enabled": True}],
+                },
+            }
+
+            # The browser reads the active policy, not the candidate on disk.
+            source = policy.read_text()
+            generation = payload["audit"]["policy_generation"]
+            policy.write_text(source.replace("unassigned-chat: {context_limit: 512", "unassigned-chat: {context_limit: 768"))
+            subprocess.run([str(BINARY), "--check-config", "./policy.yaml"], cwd=directory, check=True, capture_output=True, timeout=10)
+            assert json.loads(request(f"{base}/status", KEY)[2])["alias_catalog"] == payload["alias_catalog"]
+            subprocess.run([str(BINARY), "reload", "./policy.yaml"], cwd=directory, check=True, capture_output=True, timeout=10)
+            reloaded = json.loads(request(f"{base}/status", KEY)[2])
+            assert reloaded["alias_catalog"]["unassigned-chat"]["context_limit"] == 768
+            assert reloaded["audit"]["policy_generation"] == generation + 1
+            assert reloaded["audit"]["policy_sha256"] != payload["audit"]["policy_sha256"]
+            policy.write_text(source.replace("safe_concurrency: 1", "safe_concurrency: 2"))
+            refused = subprocess.run([str(BINARY), "reload", "./policy.yaml"], cwd=directory, capture_output=True, timeout=10)
+            assert refused.returncode != 0 and b"running generation unchanged" in refused.stderr, refused.stderr
+            unchanged = json.loads(request(f"{base}/status", KEY)[2])
+            assert unchanged["audit"]["policy_generation"] == generation + 1
+            assert unchanged["alias_catalog"] == reloaded["alias_catalog"]
 
             if browser:
                 browser_tmp = directory / "t"

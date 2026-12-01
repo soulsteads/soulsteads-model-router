@@ -575,7 +575,20 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
             .cmp(&b["route"].as_str())
             .then_with(|| a["age_seconds"].as_u64().cmp(&b["age_seconds"].as_u64()))
     });
-    json!({"routes": routes, "credentials": credentials, "leases": leases, "audit":crate::audit_identity::status(runtime),
+    // Report the static policy catalog separately from client grants.
+    let alias_catalog: serde_json::Map<String, Value> = runtime.policy.config.aliases.iter()
+        .map(|(name, alias)| {
+            let endpoint = match alias.endpoint {
+                Endpoint::Chat => "chat",
+                Endpoint::Embedding => "embedding",
+            };
+            let routes: Vec<_> = alias.routes.iter().map(|route| json!({
+                "name": route.route, "priority": route.priority,
+                "fallback_only": route.fallback_only, "enabled": route.enabled,
+            })).collect();
+            (name.clone(), json!({"endpoint": endpoint, "context_limit": alias.context_limit, "routes": routes}))
+        }).collect();
+    json!({"routes": routes, "alias_catalog": alias_catalog, "credentials": credentials, "leases": leases, "audit":crate::audit_identity::status(runtime),
         "lease_ttl_seconds": lease_ttl, "traffic_window_seconds": 300,
         "requests_total": runtime.requests.load(Ordering::Relaxed),
         "rejects_total": runtime.rejects.load(Ordering::Relaxed),
