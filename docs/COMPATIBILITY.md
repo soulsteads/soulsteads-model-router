@@ -128,6 +128,33 @@ The default retry policy is at most eight attempts over 1,800 total seconds;
 route and class deadlines can shorten this. Choose client deadlines with those
 budgets in mind. See [operations](OPERATIONS.md#request-deadlines).
 
+### Managed context-budget errors
+
+When a managed Chat Completions or Responses request fails the serving alias's
+context check, the router returns HTTP 400 with
+`error.type: invalid_request_error` and `error.code: context_length_exceeded`.
+The error includes the following fields:
+
+- `model`: the configured alias whose budget was checked.
+- `context_limit`: that alias's total context limit, in tokens.
+- `reserved_output_tokens`: the requested or default output reserve.
+- `estimated_input_tokens`: the input charge used by the router, including
+  any applicable framing and modality allowances. This is not upstream usage.
+- `count_method`: `tokenizer_estimate` or `conservative_bytes`. Both are estimates;
+  neither guarantees that the upstream applies the same template or token count.
+- `reason`: `input_and_output_exceed_limit`, `output_reserve_exceeds_limit`, or
+  `zero_output_reserve`. The last two are reserve checks. They return `null` for
+  `estimated_input_tokens` and `count_method` because no input was counted.
+
+For a combined overflow, shorten or compact the conversation or lower the
+requested output reserve before retrying. If the reserve alone exceeds the
+limit, lower the reserve; shortening the conversation alone cannot help. The
+router does not change the conversation or the requested output reserve to make
+it fit. This contract does not cover virtual routing policies that fail to
+select a target, passthrough, or upstream-generated errors. For operator
+correlation, use the [request audit](request-audit.md) and the response's
+`x-request-id`.
+
 See [observed client/backend qualification](QUALIFICATION.md) for actual tested
 versions and failures; supported schema does not imply native-client compatibility.
 
