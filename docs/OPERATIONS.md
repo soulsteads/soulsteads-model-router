@@ -44,13 +44,61 @@ storage, and is cleared on **Sign out** or an authentication failure. The page m
 no status request before Connect.
 
 The dashboard is observational: Refresh repeats `GET /status`; it has no controls
-for routing, policy reload, credentials, or backend configuration. It reports
-route health/model/capacity, probe diagnostics, advisory policy and affinity
-context, plus recent and lifetime traffic. Route attempt counters and traffic
-shares are attempts rather than unique client requests; unavailable source fields
-remain unavailable rather than being displayed as zero. Treat the browser like any
-other operator surface: use a trusted same-origin router URL and sign out before
-leaving a shared workstation.
+for routing, policy reload, credentials, or backend configuration. Route triage
+adds search by route/model/state, eligibility filters, per-route capacity and
+probe drill-down, and a **Download redacted diagnostics** action. Search **Model
+aliases** to see a static alias's endpoint, context limit, route priorities, and
+fallback-only routes. This is the active policy catalog, not a client's grants.
+Route details show available native backend telemetry separately from the router's
+admission limits. Partial and stale samples are labelled; stale measurements are
+not presented as current capacity. The eligibility
+filter is a snapshot estimate: it treats an enabled route with `state=serving`, a
+present model, and `active < limit` as eligible, and marks `active >= limit` as at
+capacity. It does not reserve a slot, account for every affinity/physical-backend
+interaction, or guarantee that the next request will select that route.
+
+The download is built from an explicit allowlist: generic route labels, health and
+eligibility states, model-presence booleans, active/limit counts, and bounded probe
+stage/outcome/status/latency/age values. It omits route names, model names, endpoint
+URLs, physical-route identifiers, credential details, aliases, policy identities,
+server telemetry, and usage counters. The raw authenticated `/status` response is
+more sensitive than this projection: `src/status.rs::status_payload` includes
+endpoint/route metadata, credential identities and aliases, policy identity, and
+other operator context. Do not share the raw response. Review even the redacted
+download before external sharing because health, capacity, and probe timings remain
+operational data. Authentication or refresh failure clears the in-memory key and
+loaded status; signing out does the same.
+
+Route attempt counters and traffic shares remain attempts rather than unique client
+requests; unavailable source fields remain unavailable rather than being displayed
+as zero. Use a trusted same-origin router URL and sign out before leaving a shared
+workstation.
+
+### Dashboard and host responsibilities
+
+This map follows the live implementation, not a general admin-console promise.
+The dashboard calls only operator-authenticated `GET /status` (`src/main.rs`,
+`src/status.rs`), and the page performs no management writes. A bearer accepted by
+`/status` is not an admin-writer credential: it cannot invoke the local policy or
+key-store control paths, and the router exposes no corresponding management HTTP
+endpoint. Any inference permissions configured for that identity remain separate
+and unchanged. No dashboard control can reach a writer.
+Existing local CLI writers remain separate authorities and must not be proxied
+through this page.
+
+| Operator domain | Readable contract and dashboard scope | Existing management path and boundary |
+| --- | --- | --- |
+| Routing and alias policy | The dashboard shows the active static alias catalog, route eligibility, policy identity, and affinity lease summary. The catalog is a scoped projection, not the policy document or the credential-to-alias map (`src/status.rs::status_payload`). | Use the local routing diagnostics to inspect selection. Reviewed alias, catalog, priority, and matcher edits can use the [local reload procedure](#reload-policy-or-restart-safely). The status bearer cannot invoke it. |
+| Backend health and slots | `/status` supplies route state, model presence, recent/failed probe fields, and active/limit counts; it also carries `server_metrics` (`src/status.rs::status_payload`). The dashboard drills into health/probes/capacity and deliberately leaves raw endpoint and telemetry fields out of the shareable export. Backend sampling is display-only, not routing evidence or a write path (`src/backend_telemetry.rs`, `docs/OPERATIONS.md#backend-telemetry`). | The router exposes no dashboard writer for backend health, model loading, slots, or backend configuration. Backend-specific administration and any service restart are separate, locally authorized operations; a route-status bearer does not grant them. |
+| Live config and reload | The browser has only the current status snapshot. `soulsteads-router --check-config "$CONFIG"` validates a candidate; it does not activate it (`src/main.rs`, `docs/OPERATIONS.md#reload-policy-or-restart-safely`). | `soulsteads-router reload "$CONFIG"` is the existing narrow local writer. It is not an HTTP endpoint and is not a generic backend-swap facility. Changes outside its documented scope need the owning service's reviewed restart/rollback procedure. |
+| Usage | `/status` includes aggregate request/reject/upstream-error counters and per-route lifetime/5-minute attempt counts and shares; `/metrics` serves Prometheus measurements (`src/status.rs`). The page shows status counters and route-attempt shares, not per-client usage or billing. | Read-only only: there is no router writer to change, reset, or delete these counters. Attempts are not unique requests and process-lifetime counters reset at restart. |
+| Keys and roles | The authenticated status snapshot contains credential identity/class/operator/alias metadata, but not raw keys (`src/status.rs::status_payload`). The dashboard does not render the credential map or key-store contents. A non-operator client credential is rejected by the status handler. | `soulsteads-router keys` is the separate local lifecycle CLI; the key store/control socket is not an HTTP API (`src/main.rs`, `KEYS.md`). Issue/rotate/revoke/backup/restore operations require that local authority. The dashboard status credential cannot reach them; do not expose the store or return raw key material in a UI. |
+
+To verify a reviewed policy change, note the current generation in the dashboard.
+Validate and reload on the service host. Then select **Refresh** and compare the
+generation and affected alias entries. A rejected reload leaves the active
+generation unchanged, even if the file on disk differs. Do not proxy the local
+policy or key-store control sockets through the dashboard.
 
 ## Interpret health and traffic
 

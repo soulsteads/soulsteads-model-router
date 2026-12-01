@@ -47,12 +47,43 @@
           <p class="eyebrow">Routing evidence</p>
           <h2 id="routes-heading">Routes</h2>
         </div>
-        <label class="filter-label" for="route-filter">Filter routes
-          <input id="route-filter" type="search" autocomplete="off" placeholder="Name, model, or state">
+        <div class="route-toolbar" role="group" aria-label="Route triage filters and actions">
+          <label class="filter-label" for="route-filter">Search routes
+            <input id="route-filter" type="search" autocomplete="off" placeholder="Name, model, or state" disabled>
+          </label>
+          <label class="filter-label" for="route-eligibility-filter">Eligibility
+            <select id="route-eligibility-filter" disabled>
+              <option value="all">All routes</option>
+              <option value="eligible">Serving with capacity</option>
+              <option value="full">At capacity</option>
+              <option value="unavailable">Not serving</option>
+              <option value="disabled">Disabled</option>
+              <option value="unknown">Unknown</option>
+            </select>
+          </label>
+          <button id="download-diagnostics" type="button" aria-describedby="safe-diagnostics-note" disabled>Download redacted diagnostics</button>
+        </div>
+      </div>
+      <p class="section-note" id="route-triage-note">Eligibility is estimated from this status snapshot; it does not reserve capacity or guarantee the next selection. Attempts are route selection attempts, not unique client requests.</p>
+      <p id="safe-diagnostics-note" class="section-note">The download uses an explicit redacted projection. It omits route names, models, endpoints, aliases, credential details, policy identities, and backend metrics.</p>
+      <p id="route-result-count" class="result-count" role="status" aria-live="polite" aria-atomic="true">No route status loaded.</p>
+      <div id="routes" class="route-grid" aria-live="polite"></div>
+    </section>
+
+    <section id="route-detail" class="panel route-detail" aria-labelledby="route-detail-heading" aria-describedby="route-triage-note">
+      <div class="section-heading"><div><p class="eyebrow">Selected route</p><h2 id="route-detail-heading">Route triage details</h2></div></div>
+      <div id="route-detail-content" class="route-detail-content"><p class="empty">Select a route to inspect its status snapshot.</p></div>
+    </section>
+
+    <section class="panel route-detail" aria-labelledby="alias-heading">
+      <div class="section-heading">
+        <div><p class="eyebrow">Active policy</p><h2 id="alias-heading">Model aliases</h2></div>
+        <label class="filter-label" for="alias-filter">Search aliases
+          <input id="alias-filter" type="search" autocomplete="off" disabled>
         </label>
       </div>
-      <p class="section-note">Attempts are route selection attempts, not unique client requests. Missing values are shown as unavailable.</p>
-      <div id="routes" class="route-grid" aria-live="polite"></div>
+      <p class="section-note">Static aliases in the active policy, not grants to particular clients. Change policy on the service host; Refresh reads the current generation.</p>
+      <div id="alias-catalog" class="list" aria-live="polite"></div>
     </section>
 
     <section class="details-grid">
