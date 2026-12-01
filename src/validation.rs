@@ -1,4 +1,5 @@
 use super::*;
+use axum::response::IntoResponse as _;
 use base64::Engine as _;
 
 // Inline images only: never ask an upstream to fetch a caller-supplied URL.
@@ -177,13 +178,133 @@ impl<'a> PromptSizing<'a> {
     #[allow(clippy::result_large_err)]
     fn tokens(
         self,
-        estimate: impl FnOnce(Option<&'a Tokenizer>) -> Result<u64, Response>,
-    ) -> Result<u64, Response> {
+        estimate: impl FnOnce(Option<&'a Tokenizer>) -> Result<PromptEstimate, Response>,
+    ) -> Result<Option<PromptEstimate>, Response> {
         match self {
-            Self::Estimate(tokenizer) => estimate(tokenizer),
-            Self::Deferred => Ok(0),
+            Self::Estimate(tokenizer) => estimate(tokenizer).map(Some),
+            Self::Deferred => Ok(None),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct PromptEstimate {
+    tokens: u64,
+    method: &'static str,
+}
+impl PromptEstimate {
+    fn new(tokenized: Option<u64>, fallback: u64) -> Self {
+        match tokenized {
+            Some(tokens) => Self {
+                tokens,
+                method: "tokenizer_estimate",
+            },
+            None => Self {
+                tokens: fallback,
+                method: "conservative_bytes",
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ContextRejection {
+    context_limit: u32,
+    reserved_output_tokens: u64,
+    prompt: Option<PromptEstimate>,
+    reason: &'static str,
+    message: &'static str,
+}
+
+#[allow(clippy::result_large_err)]
+fn validate_reserve(reserve: u64, limit: u32) -> Result<(), Response> {
+    let (reason, message) = if reserve == 0 {
+        ("zero_output_reserve", "Completion reserve must be positive")
+    } else if reserve > u64::from(limit) {
+        (
+            "output_reserve_exceeds_limit",
+            "Requested output tokens exceed the model's total budget. Reduce the requested output tokens.",
+        )
+    } else {
+        return Ok(());
+    };
+    Err(context_rejection(limit, reserve, None, reason, message))
+}
+
+fn context_rejection(
+    context_limit: u32,
+    reserved_output_tokens: u64,
+    prompt: Option<PromptEstimate>,
+    reason: &'static str,
+    message: &'static str,
+) -> Response {
+    let mut response = json_error(StatusCode::BAD_REQUEST, "context_length_exceeded", message);
+    response.extensions_mut().insert(ContextRejection {
+        context_limit,
+        reserved_output_tokens,
+        prompt,
+        reason,
+        message,
+    });
+    response
+}
+
+#[allow(clippy::result_large_err)]
+fn validate_context(
+    prompt: Option<PromptEstimate>,
+    reserve: u64,
+    limit: u32,
+) -> Result<u32, Response> {
+    let required = prompt
+        .map_or(0, |value| value.tokens)
+        .saturating_add(reserve);
+    if required > u64::from(limit) {
+        return Err(context_rejection(
+            limit,
+            reserve,
+            prompt,
+            "input_and_output_exceed_limit",
+            "This request exceeds the context window. Shorten the conversation or reduce the requested output tokens.",
+        ));
+    }
+    Ok(required as u32)
+}
+
+// Only serving handlers call this after alias authorization. Candidate checks
+// can discard validation failures without emitting a terminal rejection event.
+pub(super) fn explain_context_rejection(response: Response, alias: &str) -> Response {
+    let Some(detail) = response.extensions().get::<ContextRejection>() else {
+        return response;
+    };
+    let model = crate::audit::label(alias);
+    let estimated_input_tokens = detail.prompt.map(|value| value.tokens);
+    let count_method = detail.prompt.map(|value| value.method);
+    let code = "context_length_exceeded";
+    tracing::info!(
+        code,
+        model,
+        context_limit = detail.context_limit,
+        reserved_output_tokens = detail.reserved_output_tokens,
+        estimated_input_tokens,
+        count_method,
+        reason = detail.reason,
+        "context admission rejected"
+    );
+    (
+        StatusCode::BAD_REQUEST,
+        axum::Json(json!({"error": {
+            "message": detail.message,
+            "type": "invalid_request_error",
+            "code": code,
+            "model": model,
+            "context_limit": detail.context_limit,
+            "reserved_output_tokens": detail.reserved_output_tokens,
+            "estimated_input_tokens": estimated_input_tokens,
+            "count_method": count_method,
+            "reason": detail.reason
+        }})),
+    )
+        .into_response()
 }
 
 // Keep Axum Response as the direct validation error contract.
@@ -430,13 +551,7 @@ pub(crate) fn validate_request_with_prompt_sizing(
                 "invalid completion reserve",
             )
         })?;
-    if max == 0 || max > alias.context_limit as u64 {
-        return Err(json_error(
-            StatusCode::BAD_REQUEST,
-            "context_length_exceeded",
-            "Completion reserve exceeds alias context",
-        ));
-    }
+    validate_reserve(max, alias.context_limit)?;
     let estimated_prompt = prompt_sizing.tokens(|tokenizer| {
         let text_messages: Vec<Value> = messages
             .iter()
@@ -476,7 +591,7 @@ pub(crate) fn validate_request_with_prompt_sizing(
             } else {
                 0
             };
-        Ok(if uses_tools {
+        let tokenized = if uses_tools {
             tokenizer.and_then(|t| {
                 tokenized_prompt_with_tools(
                     messages_for_budget,
@@ -496,21 +611,16 @@ pub(crate) fn validate_request_with_prompt_sizing(
                     default_thinking,
                 )
             })
-        }
-        .unwrap_or(fallback_prompt)
-        .saturating_add(image_count * 16_384))
+        };
+        let mut estimate = PromptEstimate::new(tokenized, fallback_prompt);
+        estimate.tokens = estimate.tokens.saturating_add(image_count * 16_384);
+        Ok(estimate)
     })?;
-    if estimated_prompt.saturating_add(max) > alias.context_limit as u64 {
-        return Err(json_error(
-            StatusCode::BAD_REQUEST,
-            "context_length_exceeded",
-            "Request exceeds the alias context contract",
-        ));
-    }
+    let required_context = validate_context(estimated_prompt, max, alias.context_limit)?;
     Ok((
         stream,
         max as u32,
-        estimated_prompt.saturating_add(max) as u32,
+        required_context,
         RequestCapabilities {
             image: image_count > 0,
             tools: uses_tools,
@@ -804,13 +914,7 @@ pub(crate) fn validate_responses_request_with_prompt_sizing(
                 "invalid completion reserve",
             )
         })?;
-    if max == 0 || max > alias.context_limit as u64 {
-        return Err(json_error(
-            StatusCode::BAD_REQUEST,
-            "context_length_exceeded",
-            "Completion reserve exceeds alias context",
-        ));
-    }
+    validate_reserve(max, alias.context_limit)?;
     let mut messages = Vec::new();
     let mut call_ids = std::collections::HashSet::new();
     let mut result_ids = std::collections::HashSet::new();
@@ -1057,7 +1161,7 @@ pub(crate) fn validate_responses_request_with_prompt_sizing(
             .as_ref()
             .map(|bytes| fallback.saturating_add(bytes.len() as u64 + 512))
             .unwrap_or(fallback);
-        Ok(tokenizer
+        let tokenized = tokenizer
             .and_then(|t| {
                 tokenized_prompt_with_tools(
                     &messages,
@@ -1080,20 +1184,13 @@ pub(crate) fn validate_responses_request_with_prompt_sizing(
                     .map(|tokens| tokens.len() as u64 + 512)
                     .unwrap_or(0);
                 tokens.saturating_add(128).saturating_add(format_tokens)
-            })
-            .unwrap_or(fallback))
+            });
+        Ok(PromptEstimate::new(tokenized, fallback))
     })?;
-    let required = estimated.saturating_add(max);
-    if required > alias.context_limit as u64 {
-        return Err(json_error(
-            StatusCode::BAD_REQUEST,
-            "context_length_exceeded",
-            "Request exceeds the alias context contract",
-        ));
-    }
+    let required = validate_context(estimated, max, alias.context_limit)?;
     Ok((
         stream,
-        required as u32,
+        required,
         needs_tools,
         needs_responses_json_schema,
         needs_responses_json_object,

@@ -155,7 +155,7 @@ async fn chat_inner(
             Ok(x) => x,
             Err(e) => {
                 runtime.rejects.fetch_add(1, Ordering::Relaxed);
-                return e;
+                return crate::validation::explain_context_rejection(e, &alias_name);
             }
         };
     if needs.image
@@ -414,7 +414,7 @@ async fn responses_inner(
         Ok(value) => value,
         Err(error) => {
             runtime.rejects.fetch_add(1, Ordering::Relaxed);
-            return error;
+            return crate::validation::explain_context_rejection(error, &alias_name);
         }
     };
     let affinity_key = match affinity_key(&headers, &credential, &alias_name) {

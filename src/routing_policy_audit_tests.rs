@@ -139,6 +139,215 @@ fn assert_metric(metrics: &str, name: &str, route: &str, extra: &str, value: u64
 }
 
 #[tokio::test]
+async fn context_rejection_reports_budget_without_dispatch_or_payload() {
+    let upstream = decision_upstream().await;
+    let fixture = audit_fixture(&upstream, 1);
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(move || writer.clone())
+        .finish();
+    let marker = "fixture content must not be echoed";
+    let mut cases = Vec::new();
+    async {
+        for (uri, request, reserve, reason) in [
+            (
+                "/v1/chat/completions",
+                json!({"model":"target","max_completion_tokens":4096,"messages":[{"role":"user","content":marker}]}),
+                4096,
+                "input_and_output_exceed_limit",
+            ),
+            (
+                "/v1/responses",
+                json!({"model":"target","max_output_tokens":4096,"input":marker}),
+                4096,
+                "input_and_output_exceed_limit",
+            ),
+            (
+                "/v1/chat/completions",
+                json!({"model":"target","max_tokens":4097,"messages":[{"role":"user","content":marker}]}),
+                4097,
+                "output_reserve_exceeds_limit",
+            ),
+            (
+                "/v1/responses",
+                json!({"model":"target","max_output_tokens":4097,"input":marker}),
+                4097,
+                "output_reserve_exceeds_limit",
+            ),
+            (
+                "/v1/chat/completions",
+                json!({"model":"target","max_tokens":0,"messages":[{"role":"user","content":marker}]}),
+                0,
+                "zero_output_reserve",
+            ),
+            (
+                "/v1/responses",
+                json!({"model":"target","max_output_tokens":0,"input":marker}),
+                0,
+                "zero_output_reserve",
+            ),
+        ] {
+            let response = fixture
+                .router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {WORKLOAD_KEY}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(request.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(!response.headers().contains_key(header::RETRY_AFTER));
+            let id = response.headers()["x-request-id"].to_str().unwrap().to_owned();
+            let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            assert!(!String::from_utf8_lossy(&body).contains(marker));
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let error = &body["error"];
+            assert_eq!(error["code"], "context_length_exceeded");
+            assert_eq!(error["type"], "invalid_request_error");
+            assert_eq!(error["model"], "target", "budget must identify the authorized alias");
+            assert_eq!(error["context_limit"], 4096);
+            assert_eq!(error["reserved_output_tokens"], reserve);
+            assert_eq!(error["reason"], reason);
+            let message = error["message"].as_str().unwrap();
+            if reserve == 4096 {
+                assert!(message.contains("exceeds the context window"));
+                let prompt = error["estimated_input_tokens"].as_u64().unwrap();
+                assert!(prompt > 0);
+                assert_eq!(error["count_method"], "conservative_bytes");
+            } else {
+                assert_eq!(error.get("estimated_input_tokens"), Some(&Value::Null));
+                assert_eq!(error.get("count_method"), Some(&Value::Null));
+                if reserve == 0 {
+                    assert!(!message.contains("context window"));
+                } else {
+                    // The client must lower its reserve. Compaction cannot help.
+                    assert!(message.contains("Reduce the requested output tokens"));
+                    assert!(!message.contains("context window"));
+                }
+            }
+            cases.push((id, error.clone()));
+        }
+        let (status, invalid_id) = audited_request(&fixture, "not-an-authorized-alias").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let events = capture.events();
+        assert!(!serde_json::to_string(&events).unwrap().contains(marker));
+        for (id, error) in &cases {
+            let audit_fields: Vec<_> = events
+                .iter()
+                .filter(|event| event["span"]["request_id"] == *id && event["fields"]["message"] == "context admission rejected")
+                .map(|event| &event["fields"])
+                .collect();
+            assert_eq!(audit_fields.len(), 1);
+            for field in ["code", "model", "context_limit", "estimated_input_tokens", "reserved_output_tokens", "count_method", "reason"] {
+                if error[field].is_null() {
+                    assert!(audit_fields[0].get(field).is_none());
+                } else {
+                    assert_eq!(audit_fields[0][field], error[field], "{field}");
+                }
+            }
+            assert_eq!(terminal(&events, id)["attempts"], 0);
+        }
+        assert!(!events.iter().any(|event| event["span"]["request_id"] == invalid_id && event["fields"]["message"] == "context admission rejected"));
+    }
+    .with_subscriber(subscriber)
+    .await;
+    assert!(upstream.state.requests.lock().unwrap().is_empty());
+    assert_permits(&fixture);
+}
+
+#[tokio::test]
+async fn context_rejection_tokenized_tool_history_preserves_exact_boundary() {
+    let upstream = decision_upstream().await;
+    let fixture = fixture_with_custom_config(
+        &upstream,
+        json!({"default_target":"target"}),
+        None,
+        true,
+        |config| {
+            config["credentials"][0]["burst"] = json!(10);
+            config["aliases"]["target"]["capabilities"] = json!(["text", "tools", "responses"]);
+            config["routes"][0]["capabilities"] = json!(["text", "tools", "responses"]);
+        },
+        |policy| {
+            let model = tokenizers::models::wordlevel::WordLevel::builder()
+                .vocab([("[UNK]".to_owned(), 0)].into_iter().collect())
+                .unk_token("[UNK]".to_owned())
+                .build()
+                .unwrap();
+            policy
+                .tokenizers
+                .insert("target".to_owned(), Arc::new(Tokenizer::new(model)));
+        },
+    );
+    let mut request = json!({
+        "model":"target", "max_tokens":4096, "chat_template_kwargs":{"enable_thinking":false},
+        "messages":[
+            {"role":"user","content":"Read a synthetic file."},
+            {"role":"assistant","content":null,"reasoning_content":"Need the fixture text.","tool_calls":[
+                {"id":"call-fixture","type":"function","function":{"name":"read_file","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"call-fixture","content":"Fixture file text."}
+        ],
+        "tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}],
+        "tool_choice":"auto"
+    });
+    let send = |request: &Value| {
+        fixture.router.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::AUTHORIZATION, format!("Bearer {WORKLOAD_KEY}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(request.to_string()))
+                .unwrap(),
+        )
+    };
+    let error = |response: Response| async move {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice::<Value>(&body).unwrap()["error"].clone()
+    };
+    let sizing = error(send(&request).await.unwrap()).await;
+    assert_eq!(sizing["count_method"], "tokenizer_estimate");
+    let estimate = sizing["estimated_input_tokens"].as_u64().unwrap();
+    let limit = sizing["context_limit"].as_u64().unwrap();
+    assert!(estimate > 0 && estimate < limit);
+    request["max_tokens"] = json!(limit - estimate + 1);
+    let overflow = error(send(&request).await.unwrap()).await;
+    assert_eq!(overflow["estimated_input_tokens"], estimate);
+    assert_eq!(overflow["reserved_output_tokens"], limit - estimate + 1);
+    assert_eq!(overflow["code"], "context_length_exceeded");
+    assert!(upstream.state.requests.lock().unwrap().is_empty());
+
+    request["max_tokens"] = json!(limit - estimate);
+    let accepted = send(&request).await.unwrap();
+    assert_eq!(accepted.status(), StatusCode::OK);
+    {
+        let requests = upstream.state.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1["messages"], request["messages"]);
+        assert_eq!(requests[0].1["tools"], request["tools"]);
+        assert_eq!(requests[0].1["max_tokens"], request["max_tokens"]);
+    }
+
+    request["chat_template_kwargs"]["fixture_option"] = json!(true);
+    request["max_tokens"] = json!(limit);
+    let fallback = error(send(&request).await.unwrap()).await;
+    assert_eq!(fallback["count_method"], "conservative_bytes");
+    assert_eq!(upstream.state.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn decision_audit_success_counts_only_target() {
     let upstream = decision_upstream().await;
     let fixture = audit_fixture(&upstream, 1);
