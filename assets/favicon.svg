@@ -1,10 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="7" fill="#101827"/>
-  <path d="M7 16H25M16 8V24M16 8H25M16 24H25" fill="none" stroke="#73e5c0" stroke-width="2" stroke-linecap="round"/>
-  <circle cx="7" cy="16" r="2.5" fill="#f0f6fc"/>
-  <g fill="#73e5c0">
-    <circle cx="25" cy="8" r="2.5"/>
-    <circle cx="25" cy="16" r="2.5"/>
-    <circle cx="25" cy="24" r="2.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>Model Router</title>
+  <rect width="64" height="64" rx="14" fill="#111827"/>
+  <g fill="none" stroke="#fbbf24" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M21.62 46.71 C21.62 43.84 19.29 41.52 16.42 41.52 C13.56 41.52 11.23 43.84 11.23 46.71 C11.23 49.58 13.56 51.90 16.42 51.90 C19.29 51.90 21.62 49.58 21.62 46.71" stroke-width="3.10"/>
+    <path d="M52.77 46.71 C52.77 43.84 50.44 41.52 47.58 41.52 C44.71 41.52 42.38 43.84 42.38 46.71 C42.38 49.58 44.71 51.90 47.58 51.90 C50.44 51.90 52.77 49.58 52.77 46.71" stroke-width="3.10"/>
+    <path d="M37.19 17.29 C37.19 14.42 34.87 12.10 32.00 12.10 C29.13 12.10 26.81 14.42 26.81 17.29 C26.81 20.16 29.13 22.48 32.00 22.48 C34.87 22.48 37.19 20.16 37.19 17.29" stroke-width="3.10"/>
+    <path d="M21.62 44.98 L30.27 22.48" stroke-width="3.10"/>
+    <path d="M42.38 44.98 L33.73 22.48" stroke-width="3.10"/>
+    <path d="M21.62 46.71 L42.38 46.71" stroke-width="3.10"/>
   </g>
 </svg>
