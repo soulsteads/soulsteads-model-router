@@ -89,6 +89,38 @@ dt { color: var(--muted); } dd { margin: 0; font-weight: 700; text-align: right;
 #alias-catalog .item, #alias-catalog li { min-width: 0; overflow-wrap: anywhere; }
 #alias-catalog .item h3, .route-detail .item h4 { margin: 0 0 .45rem; }
 .empty { padding: 1rem; color: var(--muted); border: 1px dashed #9daccb; border-radius: .6rem; }
+.routing-panel { margin-top: 1rem; }
+#routing-policies { display: grid; gap: 1rem; margin-top: 1rem; }
+.routing-policy { border: 1px solid var(--line); border-left: .35rem solid var(--indigo); border-radius: .7rem; background: #fbfcff; padding: 1rem; }
+.routing-policy h3 { margin: 0; overflow-wrap: anywhere; }
+.routing-path { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin: .6rem 0 .8rem; }
+.routing-node { border-radius: .5rem; background: var(--soft); color: var(--navy); font-size: .82rem; font-weight: 700; padding: .3rem .55rem; overflow-wrap: anywhere; }
+.routing-node.alias { background: var(--navy); color: white; }
+.routing-node.rule { background: #e4e8f3; }
+.routing-arrow { color: var(--muted); font-weight: 800; }
+.routing-rules { display: grid; gap: .5rem; margin-bottom: .7rem; }
+.routing-rule { border-left: .2rem solid var(--line); background: var(--canvas); border-radius: .45rem; padding: .5rem .65rem; }
+.routing-rule strong { display: block; margin-bottom: .35rem; overflow-wrap: anywhere; }
+.routing-chip { display: inline-block; margin: .1rem .25rem .1rem 0; border-radius: 999px; background: #eef1fb; color: #3a4864; font-size: .78rem; padding: .18rem .5rem; overflow-wrap: anywhere; }
+.routing-chip.alias, .routing-chip.local { border-left: .25rem solid var(--success); }
+.routing-chip.codex, .routing-chip.copilot { border-left: .25rem solid var(--warning); }
+.routing-chip.predicate { background: #f2effb; }
+.routing-chip.unknown { background: #fee2e2; color: #991b1b; }
+.routing-chip strong { color: var(--navy); }
+.routing-target-row, .routing-sim { display: flex; flex-wrap: wrap; gap: .45rem; align-items: center; margin-top: .6rem; }
+.routing-role { color: var(--muted); font-size: .8rem; font-weight: 800; text-transform: uppercase; letter-spacing: .05em; }
+.routing-sim { border-top: 1px dashed var(--line); padding-top: .6rem; }
+.routing-sim-heading { color: var(--navy); font-size: .85rem; font-weight: 800; margin-right: .25rem; }
+.routing-sim select, .routing-sim input[type="number"] { width: auto; min-height: 2.1rem; min-width: 7rem; font-size: .85rem; }
+.routing-sim-toggle { display: inline-flex; align-items: center; gap: .3rem; font-size: .85rem; font-weight: 700; }
+.routing-sim-toggle input { width: auto; min-height: auto; }
+.routing-sim-result { width: 100%; margin: .35rem 0 0; display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
+.routing-sim-verdict { color: var(--navy); font-weight: 800; overflow-wrap: anywhere; }
+.routing-sim-caveat { color: var(--warning); font-size: .85rem; }
+.route-dot { border-radius: 999px; background: var(--soft); font-size: .78rem; padding: .2rem .5rem; }
+.routing-credential { width: 100%; border-collapse: collapse; margin-top: .8rem; font-size: .875rem; }
+.routing-credential th, .routing-credential td { border: 1px solid var(--line); padding: .35rem .55rem; text-align: left; overflow-wrap: anywhere; }
+.routing-credential th { background: var(--soft); color: var(--navy); }
 @media (max-width: 760px) {
   .shell { width: min(100% - 1rem, 1180px); padding-top: .5rem; }
   .masthead, .access-panel, .details-grid { grid-template-columns: 1fr; }

@@ -75,6 +75,20 @@
       <div id="route-detail-content" class="route-detail-content"><p class="empty">Select a route to inspect its status snapshot.</p></div>
     </section>
 
+    <section class="panel routing-panel" aria-labelledby="routing-heading">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">Routing intelligence</p>
+          <h2 id="routing-heading">Endpoint routing policies</h2>
+        </div>
+        <label class="filter-label" for="routing-policy-filter">Search policies
+          <input id="routing-policy-filter" type="search" autocomplete="off" placeholder="Policy, rule, or target" disabled>
+        </label>
+      </div>
+      <p class="section-note">Rules are evaluated in order; the first match selects the target alias. Decision-model paths judge between their listed targets. Targets are aliases, not grants: a credential can only reach targets in its own catalog. Endpoint health is joined from this status snapshot.</p>
+      <div id="routing-policies" class="list" aria-live="polite"></div>
+    </section>
+
     <section class="panel route-detail" aria-labelledby="alias-heading">
       <div class="section-heading">
         <div><p class="eyebrow">Active policy</p><h2 id="alias-heading">Model aliases</h2></div>

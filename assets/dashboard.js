@@ -20,6 +20,8 @@
   const downloadButton = byId("download-diagnostics");
   const aliasNode = byId("alias-catalog");
   const aliasFilter = byId("alias-filter");
+  const routingNode = byId("routing-policies");
+  const routingFilter = byId("routing-policy-filter");
 
   let bearerKey = null;
   let generation = 0;
@@ -80,6 +82,7 @@
     eligibilityFilter.disabled = !connected || !payload;
     downloadButton.disabled = !connected || !payload;
     aliasFilter.disabled = !connected || !payload;
+    routingFilter.disabled = !connected || !payload;
   }
 
   function empty(node, message) {
@@ -95,6 +98,8 @@
     empty(policyNode, "No policy context loaded.");
     empty(aliasNode, "No alias data loaded.");
     aliasFilter.value = "";
+    empty(routingNode, "No routing policy data loaded.");
+    routingFilter.value = "";
     resultCount.textContent = "No route status loaded.";
     empty(routeDetail, "Select a route to inspect its status snapshot.");
     selectedRoute = null;
@@ -302,6 +307,283 @@
     if (!aliasNode.childElementCount) empty(aliasNode, entries.length ? "No aliases match your search." : "No static aliases are configured.");
   }
 
+  const routingEndpoints = new Set(["chat", "responses"]);
+
+  function targetChip(data, policy, name) {
+    const target = policy.targets && typeof policy.targets === "object" ? policy.targets[name] : undefined;
+    if (!target || typeof target !== "object") return element("span", `${value(name)} · unreported target`, "routing-chip unknown");
+    const kind = /^[a-z]+$/.test(value(target.kind)) ? value(target.kind).toLowerCase() : "alias";
+    const node = element("span", undefined, `routing-chip ${kind}`);
+    node.append(element("strong", name));
+    const routes = Array.isArray(target.routes) ? target.routes.filter((route) => typeof route === "string") : [];
+    if (routes.length) {
+      const joined = routes.map((route) => {
+        const state = value(data.routes?.[route]?.state);
+        const safeState = /^[a-z0-9_-]+$/i.test(state) ? state.toLowerCase() : "unknown";
+        return `${route} (${state.replaceAll("_", " ")})#${safeState}`;
+      }).join(", ");
+      node.append(element("span", `routes: ${joined}`));
+    } else {
+      node.append(element("span", kind === "alias" ? "no reachable enabled endpoints" : `${kind} provider target`));
+    }
+    return node;
+  }
+
+  function chip(label) {
+    return element("span", label, "routing-chip predicate");
+  }
+
+  function predicateChips(when) {
+    const chips = [];
+    if (!when || typeof when !== "object") return chips;
+    if (when.user_text && typeof when.user_text === "object") {
+      const keywords = Array.isArray(when.user_text.keywords) ? when.user_text.keywords : [];
+      if (keywords.length) chips.push(chip(`user text matches ${keywords.length} keyword(s)`));
+      else if (typeof when.user_text.regex === "string") chips.push(chip("user text matches policy regex"));
+      if (when.user_text.case_sensitive === true) chips.push(chip("case sensitive"));
+    }
+    for (const cls of Array.isArray(when.credential_classes) ? when.credential_classes : []) {
+      if (typeof cls === "string") chips.push(chip(`class: ${cls}`));
+    }
+    for (const endpoint of Array.isArray(when.endpoints) ? when.endpoints : []) {
+      const safe = safeToken(endpoint, routingEndpoints);
+      if (safe) chips.push(chip(`endpoint: ${safe}`));
+    }
+    for (const [field, label] of [["stream", "streaming"], ["tools", "tools"], ["image", "images"]]) {
+      if (when[field] === true) chips.push(chip(`${label} required`));
+      if (when[field] === false) chips.push(chip(`no ${label}`));
+    }
+    if (Number.isSafeInteger(when.min_input_bytes) && when.min_input_bytes >= 0) chips.push(chip(`at least ${number(when.min_input_bytes)} bytes`));
+    if (Number.isSafeInteger(when.max_input_bytes) && when.max_input_bytes >= 0) chips.push(chip(`at most ${number(when.max_input_bytes)} bytes`));
+    if (!chips.length) chips.push(chip("matches every request"));
+    return chips;
+  }
+
+  function simulateRouting(policy, shape) {
+    const rules = Array.isArray(policy?.rules) ? policy.rules : [];
+    for (const rule of rules) {
+      const when = rule?.when;
+      if (!when || typeof when !== "object" || typeof rule.target !== "string") continue;
+      if (Array.isArray(when.credential_classes) && when.credential_classes.length
+        && !when.credential_classes.includes(shape.credentialClass)) continue;
+      if (Array.isArray(when.endpoints) && when.endpoints.length
+        && !when.endpoints.includes(shape.endpoint)) continue;
+      if (typeof when.stream === "boolean" && when.stream !== shape.stream) continue;
+      if (typeof when.tools === "boolean" && when.tools !== shape.tools) continue;
+      if (typeof when.image === "boolean" && when.image !== shape.image) continue;
+      if (Number.isSafeInteger(when.min_input_bytes) && when.min_input_bytes >= 0
+        && shape.inputBytes < when.min_input_bytes) continue;
+      if (Number.isSafeInteger(when.max_input_bytes) && when.max_input_bytes >= 0
+        && shape.inputBytes > when.max_input_bytes) continue;
+      // The policy regex lives in the router, so a user-text rule is reported as
+      // unconfirmed here instead of guessing; every other predicate matched.
+      const needsUserText = when.user_text && typeof when.user_text === "object";
+      return { target: rule.target, ruleId: value(rule.id), needsUserText };
+    }
+    if (typeof policy?.decision_model === "string") {
+      return { target: policy.decision_model, ruleId: null, decision: true };
+    }
+    if (typeof policy?.default_target === "string") {
+      return { target: policy.default_target, ruleId: null };
+    }
+    return { target: null, ruleId: null };
+  }
+
+  function targetRoutes(policy, name) {
+    const target = policy?.targets && typeof policy.targets === "object" ? policy.targets[name] : undefined;
+    const routes = target?.routes;
+    return Array.isArray(routes) ? routes.filter((route) => typeof route === "string") : [];
+  }
+
+  function policyMatches(name, policy, query) {
+    if (!query) return true;
+    const parts = [name, policy?.projection?.version];
+    for (const rule of Array.isArray(policy?.projection?.rules) ? policy.projection.rules : []) parts.push(rule?.id, rule?.target);
+    parts.push(policy?.projection?.decision_model,
+      ...(Array.isArray(policy?.projection?.decision_targets) ? policy.projection.decision_targets : []),
+      policy?.projection?.default_target);
+    if (policy.targets && typeof policy.targets === "object") parts.push(...Object.keys(policy.targets));
+    return parts.some((part) => value(part).toLowerCase().includes(query));
+  }
+
+  function renderRoutingPolicies(data) {
+    clear(routingNode);
+    const policies = data.routing_policies;
+    if (!policies || typeof policies !== "object" || Array.isArray(policies)) {
+      routingNode.append(element("p", "This router did not report any routing policies.", "empty"));
+      return;
+    }
+    const query = routingFilter.value.trim().toLowerCase();
+    const entries = Object.entries(policies)
+      .filter(([name, policy]) => policy && typeof policy === "object" && policyMatches(name, policy, query))
+      .sort(([a], [b]) => a.localeCompare(b));
+    if (!entries.length) {
+      routingNode.append(element("p", Object.keys(policies).length ? "No routing policies match your search." : "No routing policies are configured.", "empty"));
+      return;
+    }
+    for (const [name, policy] of entries) {
+      const projection = policy.projection && typeof policy.projection === "object" ? policy.projection : {};
+      const mode = safeToken(projection.mode, new Set(["active", "shadow"])) || "unknown";
+      const item = element("article", undefined, "routing-policy");
+      const heading = element("h3", name);
+      heading.append(document.createTextNode(" "));
+      heading.append(element("span", `${mode} mode`, `badge ${mode}`));
+      item.append(heading);
+      item.append(element("p", `Version ${value(projection.version)} · policy identity ${value(policy.policy_sha256)} · ${number(Array.isArray(projection.rules) ? projection.rules.length : 0)} rule(s)`, "route-meta"));
+
+      const path = element("div", undefined, "routing-path");
+      path.append(element("span", "client request", "routing-node"));
+      path.append(element("span", "→", "routing-arrow"));
+      path.append(element("span", `alias ${name}`, "routing-node alias"));
+      const rules = (Array.isArray(projection.rules) ? projection.rules : []).filter((rule) => rule && typeof rule === "object");
+      if (rules.length) {
+        path.append(element("span", "→", "routing-arrow"));
+        path.append(element("span", `first match of ${rules.length} rule(s)`, "routing-node rule"));
+      }
+      const fallback = typeof projection.decision_model === "string"
+        ? { label: "judge", target: projection.decision_model }
+        : typeof projection.default_target === "string"
+          ? { label: "default", target: projection.default_target }
+          : null;
+      if (fallback) {
+        path.append(element("span", "→", "routing-arrow"));
+        path.append(element("span", `${fallback.label}: ${fallback.target}`, "routing-node target"));
+      }
+      item.append(path);
+
+      const list = element("div", undefined, "routing-rules");
+      rules.forEach((rule, index) => {
+        const row = element("article", undefined, "routing-rule");
+        row.append(element("strong", `#${index + 1} ${value(rule.id)} → ${value(rule.target)}`));
+        for (const chipNode of predicateChips(rule.when)) row.append(chipNode);
+        list.append(row);
+      });
+      if (rules.length) item.append(list);
+
+      const decisionTargets = Array.isArray(projection.decision_targets) ? projection.decision_targets.filter((t) => typeof t === "string") : [];
+      const extras = element("div", undefined, "routing-target-row");
+      if (typeof projection.decision_model === "string") {
+        extras.append(element("span", "decision model", "routing-role"), targetChip(data, policy, projection.decision_model));
+        if (decisionTargets.length) {
+          extras.append(element("span", `judges between ${decisionTargets.length} target(s)`, "routing-role"));
+          for (const target of decisionTargets) extras.append(targetChip(data, policy, target));
+        }
+        if (Number.isSafeInteger(projection.decision_timeout_seconds)) {
+          extras.append(element("span", `judge timeout ${projection.decision_timeout_seconds}s`, "routing-role"));
+        }
+        if (typeof projection.decision_prompt_sha256 === "string") {
+          extras.append(element("span", `judge prompt ${projection.decision_prompt_sha256.slice(0, 8)}`, "routing-role"));
+        }
+      }
+      if (typeof projection.default_target === "string") {
+        extras.append(element("span", "default target", "routing-role"), targetChip(data, policy, projection.default_target));
+      }
+      if (extras.childElementCount) item.append(extras);
+
+      // Simulate the deterministic part of rule evaluation locally; the router
+      // is never called and the policy regex stays server-side.
+      const controls = element("div", undefined, "routing-sim");
+      const classSelect = element("select");
+      classSelect.setAttribute("aria-label", `Credential class for ${name} simulation`);
+      const classes = Array.isArray(policy.credential_classes) ? policy.credential_classes.filter((c) => typeof c === "string") : [];
+      const unknownOption = element("option");
+      unknownOption.value = "";
+      unknownOption.textContent = "no class";
+      classSelect.append(unknownOption);
+      for (const cls of classes) {
+        const option = element("option", cls);
+        option.value = cls;
+        classSelect.append(option);
+      }
+      const endpointSelect = element("select");
+      endpointSelect.setAttribute("aria-label", `Endpoint for ${name} simulation`);
+      for (const endpoint of ["chat", "responses"]) {
+        const option = element("option", endpoint);
+        option.value = endpoint;
+        endpointSelect.append(option);
+      }
+      const bytesInput = element("input");
+      bytesInput.type = "number";
+      bytesInput.min = "0";
+      bytesInput.value = "1024";
+      bytesInput.setAttribute("aria-label", `Input size in bytes for ${name} simulation`);
+      const makeToggle = (label, initial) => {
+        const labelNode = element("label", undefined, "routing-sim-toggle");
+        const box = element("input");
+        box.type = "checkbox";
+        box.checked = initial;
+        labelNode.append(box, document.createTextNode(` ${label} for ${name} simulation`));
+        return { labelNode, box };
+      };
+      const stream = makeToggle("streaming", false);
+      const tools = makeToggle("tools", false);
+      const image = makeToggle("image", false);
+      const result = element("p", "Set a shape to preview rule evaluation.", "routing-sim-result");
+      const rerun = () => {
+        clear(result);
+        const shape = {
+          credentialClass: classSelect.value || "__none__",
+          endpoint: endpointSelect.value === "responses" ? "responses" : "chat",
+          stream: stream.box.checked,
+          tools: tools.box.checked,
+          image: image.box.checked,
+          inputBytes: Number.isSafeInteger(Number(bytesInput.value)) && Number(bytesInput.value) >= 0 ? Number(bytesInput.value) : 0,
+        };
+        const outcome = simulateRouting(projection, shape);
+        result.append(element("span", outcome.ruleId !== null ? `Rule ${outcome.ruleId} matches → ${value(outcome.target)}` : "No rule matched.", "routing-sim-verdict"));
+        if (outcome.needsUserText) result.append(element("span", "user-text match is decided in the router (regex not exposed to the page)", "routing-sim-caveat"));
+        if (outcome.decision) result.append(element("span", `unmatched requests go to the decision model ${value(outcome.target)}`, "routing-sim-caveat"));
+        for (const route of targetRoutes(policy, outcome.target)) {
+          const state = value(data.routes?.[route]?.state);
+          result.append(element("span", `${route}: ${state.replaceAll("_", " ")}`, "route-dot"));
+        }
+        if (!targetRoutes(policy, outcome.target).length && outcome.target) {
+          result.append(element("span", "no concrete endpoints resolved for this target", "routing-sim-caveat"));
+        }
+      };
+      for (const node of [classSelect, endpointSelect, bytesInput, stream.box, tools.box, image.box]) {
+        node.addEventListener("change", rerun);
+      }
+      bytesInput.addEventListener("input", rerun);
+      controls.append(element("span", "Preview rule evaluation", "routing-sim-heading"), classSelect, endpointSelect, bytesInput, stream.labelNode, tools.labelNode, image.labelNode);
+      controls.append(result);
+      item.append(controls);
+
+      // Per-credential reachability: a policy alias is selectable only when the
+      // credential grants it and at least one concrete endpoint is enabled.
+      const grants = policy.credential_grants && typeof policy.credential_grants === "object" && !Array.isArray(policy.credential_grants) ? policy.credential_grants : {};
+      const grantEntries = Object.entries(grants).filter(([, aliases]) => Array.isArray(aliases)).sort(([a], [b]) => a.localeCompare(b));
+      if (grantEntries.length) {
+        const table = element("table", undefined, "routing-credential");
+        const head = element("tr");
+        for (const label of ["Credential", "Policy alias", "Reachable endpoints"]) {
+          const th = element("th", label);
+          th.scope = "col";
+          head.append(th);
+        }
+        table.append(head);
+        for (const [credential, aliases] of grantEntries) {
+          const row = element("tr");
+          row.append(element("td", credential));
+          const granted = aliases.includes(name);
+          row.append(element("td", granted ? "granted" : "not granted"));
+          const routesCell = element("td");
+          if (granted) {
+            const routes = targetRoutes(policy, name);
+            routesCell.textContent = routes.length ? routes.join(", ") : "no reachable enabled endpoints";
+          } else {
+            routesCell.textContent = "—";
+          }
+          row.append(routesCell);
+          table.append(row);
+        }
+        item.append(table);
+      }
+
+      routingNode.append(item);
+    }
+  }
+
   function safeNumber(value) {
     return Number.isSafeInteger(value) && value >= 0 ? value : null;
   }
@@ -427,6 +709,7 @@
     renderRouteDetail(data);
     renderProbes(data);
     renderPolicy(data);
+    renderRoutingPolicies(data);
     renderAliasCatalog(data);
   }
 
@@ -436,6 +719,7 @@
     keyInput.value = "";
     filter.value = "";
     eligibilityFilter.value = "all";
+    routingFilter.value = "";
     if (activeController) activeController.abort();
     activeController = null;
     setActions(false);
@@ -515,6 +799,7 @@
   });
   downloadButton.addEventListener("click", downloadDiagnostics);
   aliasFilter.addEventListener("input", () => { if (payload) renderAliasCatalog(payload); });
+  routingFilter.addEventListener("input", () => { if (payload) renderRoutingPolicies(payload); });
   clearData();
   keyInput.disabled = false;
   byId("connect-button").disabled = false;

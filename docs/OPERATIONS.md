@@ -57,6 +57,19 @@ present model, and `active < limit` as eligible, and marks `active >= limit` as 
 capacity. It does not reserve a slot, account for every affinity/physical-backend
 interaction, or guarantee that the next request will select that route.
 
+**Endpoint routing policies** render the active routing-policy catalog: per-policy
+mode, version, and policy identity; ordered rules with their predicates in evaluation
+order; the decision model, its bounded targets and timeout, and the default target.
+Each target is expanded to the concrete endpoints it can actually reach — entries
+enabled in both the alias and the route catalog — and health dots are joined from
+the same status snapshot. A per-credential table shows which credentials hold the
+policy alias, so visibility stays distinct from authority. The **Preview rule
+evaluation** control evaluates only the deterministic predicates locally in the page:
+the router is not contacted, and a user-text predicate is reported as decided
+server-side (only keyword counts or regex presence are shown, never the pattern).
+Decision prompts are exposed only as their SHA-256 identity. The redacted
+diagnostics download is unchanged and still omits all policy content.
+
 The download is built from an explicit allowlist: generic route labels, health and
 eligibility states, model-presence booleans, active/limit counts, and bounded probe
 stage/outcome/status/latency/age values. It omits route names, model names, endpoint
@@ -88,7 +101,7 @@ through this page.
 
 | Operator domain | Readable contract and dashboard scope | Existing management path and boundary |
 | --- | --- | --- |
-| Routing and alias policy | The dashboard shows the active static alias catalog, route eligibility, policy identity, and affinity lease summary. The catalog is a scoped projection, not the policy document or the credential-to-alias map (`src/status.rs::status_payload`). | Use the local routing diagnostics to inspect selection. Reviewed alias, catalog, priority, and matcher edits can use the [local reload procedure](#reload-policy-or-restart-safely). The status bearer cannot invoke it. |
+| Routing and alias policy | The dashboard shows the active static alias catalog, the routing-policy catalog (rules, predicates, decision model/targets, default target, policy identity) as a scoped audit-safe projection with hashed decision prompts, per-credential alias grants, and a local deterministic rule preview; plus route eligibility and the affinity lease summary. None of it is the policy document and none of it grants authority (`src/status.rs::status_payload`). | Use the local routing diagnostics to inspect selection. Reviewed alias, catalog, priority, and matcher edits can use the [local reload procedure](#reload-policy-or-restart-safely); routing-policy changes are restart-only. The status bearer cannot invoke either. |
 | Backend health and slots | `/status` supplies route state, model presence, recent/failed probe fields, and active/limit counts; it also carries `server_metrics` (`src/status.rs::status_payload`). The dashboard drills into health/probes/capacity and deliberately leaves raw endpoint and telemetry fields out of the shareable export. Backend sampling is display-only, not routing evidence or a write path (`src/backend_telemetry.rs`, `docs/OPERATIONS.md#backend-telemetry`). | The router exposes no dashboard writer for backend health, model loading, slots, or backend configuration. Backend-specific administration and any service restart are separate, locally authorized operations; a route-status bearer does not grant them. |
 | Live config and reload | The browser has only the current status snapshot. `soulsteads-router --check-config "$CONFIG"` validates a candidate; it does not activate it (`src/main.rs`, `docs/OPERATIONS.md#reload-policy-or-restart-safely`). | `soulsteads-router reload "$CONFIG"` is the existing narrow local writer. It is not an HTTP endpoint and is not a generic backend-swap facility. Changes outside its documented scope need the owning service's reviewed restart/rollback procedure. |
 | Usage | `/status` includes aggregate request/reject/upstream-error counters and per-route lifetime/5-minute attempt counts and shares; `/metrics` serves Prometheus measurements (`src/status.rs`). The page shows status counters and route-attempt shares, not per-client usage or billing. | Read-only only: there is no router writer to change, reset, or delete these counters. Attempts are not unique requests and process-lifetime counters reset at restart. |

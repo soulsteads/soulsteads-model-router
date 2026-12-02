@@ -101,6 +101,31 @@ try {
       ] },
     },
     credentials: { "private-operator-name": { class: "private-class", operator: true, aliases: { "private-alias": [] } } },
+    routing_policies: {
+      "fixture-routing-alias": {
+        projection: {
+          mode: "active",
+          version: "fixture-1",
+          rules: [
+            { id: "route-large", target: "target-large", when: { user_text: null, credential_classes: ["fixture-class"], endpoints: [], stream: null, tools: true, image: null, min_input_bytes: null, max_input_bytes: null } },
+            { id: "route-small", target: "target-small", when: { user_text: null, credential_classes: [], endpoints: [], stream: false, tools: false, image: null, min_input_bytes: null, max_input_bytes: null } },
+          ],
+          decision_model: "target-judge",
+          decision_targets: ["target-large", "target-small"],
+          decision_timeout_seconds: 10,
+          decision_prompt_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          default_target: null,
+        },
+        policy_sha256: "fixture-policy-sha",
+        targets: {
+          "target-large": { kind: "local", endpoints: ["chat"], routes: ["alpha-healthy"] },
+          "target-small": { kind: "local", endpoints: ["chat"], routes: ["beta-full"] },
+          "target-judge": { kind: "local", endpoints: ["chat"], routes: ["gamma-degraded"] },
+        },
+        credential_grants: { "fixture-credential": ["fixture-routing-alias", "target-large"], "other-credential": [] },
+        credential_classes: ["fixture-class"],
+      },
+    },
     audit: { policy_generation: 9, policy_sha256: "private-policy-digest", routing_policies: {} },
     leases: [], lease_ttl_seconds: 60, traffic_window_seconds: 300,
     requests_total: 100, rejects_total: 2, upstream_errors_total: 1,
@@ -128,6 +153,34 @@ try {
   assert.match(await page.locator("#summary").innerText(), /Eligible now/);
   assert.match(await page.locator("#alias-catalog").innerText(), /fixture-catalog-alias[\s\S]*Context limit[\s\S]*4,096[\s\S]*beta-full[\s\S]*Fallback only/);
   assert.doesNotMatch(await page.locator("#alias-catalog").innerText(), /private-alias|private-operator-name/);
+  const routingText = await page.locator("#routing-policies").innerText();
+  assert.match(routingText, /fixture-routing-alias[\s\S]*active mode[\s\S]*version fixture-1/i);
+  assert.match(routingText, /#1 route-large → target-large[\s\S]*class: fixture-class[\s\S]*tools required/);
+  assert.match(routingText, /#2 route-small → target-small[\s\S]*no streaming[\s\S]*no tools/);
+  assert.match(routingText, /decision model[\s\S]*target-judge[\s\S]*gamma-degraded \(unreachable\)/i);
+  assert.match(routingText, /routes: alpha-healthy \(serving\)/);
+  assert.match(routingText, /fixture-credential[\s\S]*granted[\s\S]*no reachable enabled endpoints/);
+  assert.match(routingText, /other-credential[\s\S]*not granted/);
+  assert.doesNotMatch(routingText, /0123456789abcdef0123456789abcdef/);
+  const routingSearch = page.getByRole("searchbox", { name: "Search policies" });
+  await routingSearch.fill("route-large");
+  assert.match(await page.locator("#routing-policies").innerText(), /fixture-routing-alias/);
+  await routingSearch.fill("not-a-routing-fixture");
+  assert.match(await page.locator("#routing-policies").innerText(), /No routing policies match/i);
+  await routingSearch.fill("");
+  assert.match(await page.locator("#routing-policies").innerText(), /fixture-routing-alias/);
+  const sim = page.locator(".routing-sim-result");
+  await page.getByLabel(/Credential class for fixture-routing-alias simulation/i).selectOption("fixture-class");
+  await page.getByLabel(/Tools for fixture-routing-alias simulation/i).check();
+  assert.match(await sim.innerText(), /Rule route-large matches → target-large/);
+  assert.match(await sim.innerText(), /alpha-healthy: serving/);
+  await page.getByLabel(/Tools for fixture-routing-alias simulation/i).uncheck();
+  await page.getByLabel(/Streaming for fixture-routing-alias simulation/i).check();
+  assert.match(await sim.innerText(), /No rule matched\.[\s\S]*decision model target-judge/);
+  assert.match(await sim.innerText(), /gamma-degraded: unreachable/);
+  await page.getByLabel(/Streaming for fixture-routing-alias simulation/i).uncheck();
+  assert.match(await sim.innerText(), /Rule route-small matches → target-small/);
+  assert.match(await sim.innerText(), /beta-full: serving/);
   assert.equal(await page.locator("#route-result-count").getAttribute("aria-live"), "polite");
   assert.equal(await page.getByLabel("Eligibility").getAttribute("id"), "route-eligibility-filter");
   await page.locator("#route-filter").focus();

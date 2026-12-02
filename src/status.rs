@@ -589,10 +589,110 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
             (name.clone(), json!({"endpoint": endpoint, "context_limit": alias.context_limit, "routes": routes}))
         }).collect();
     json!({"routes": routes, "alias_catalog": alias_catalog, "credentials": credentials, "leases": leases, "audit":crate::audit_identity::status(runtime),
+        "routing_policies": routing_policies_payload(&runtime.policy.config),
         "lease_ttl_seconds": lease_ttl, "traffic_window_seconds": 300,
         "requests_total": runtime.requests.load(Ordering::Relaxed),
         "rejects_total": runtime.rejects.load(Ordering::Relaxed),
         "upstream_errors_total": runtime.upstream_errors.load(Ordering::Relaxed)})
+}
+
+// Operator-only routing readback for the dashboard. Reuses the audit-safe
+// projection (decision prompts are hashed, credential material is never read)
+// and expands each rule/decision target into the concrete endpoints a
+// credential could actually reach: an alias must appear in the credential's
+// own grant, and only entries enabled in both the alias and the route catalog
+// are reported. Visibility here confers no authority.
+fn routing_policies_payload(config: &config::Config) -> Value {
+    fn reachable_routes(config: &config::Config, target: &str) -> Vec<String> {
+        let mut routes: Vec<String> = config
+            .aliases
+            .get(target)
+            .map(|alias| {
+                alias
+                    .routes
+                    .iter()
+                    .filter(|entry| entry.enabled)
+                    .filter(|entry| {
+                        config
+                            .routes
+                            .iter()
+                            .any(|route| route.name == entry.route && route.enabled)
+                    })
+                    .map(|entry| entry.route.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        routes.sort();
+        routes.dedup();
+        routes
+    }
+    let targets: Vec<String> = config
+        .routing_policies
+        .values()
+        .flat_map(|policy| {
+            policy
+                .rules
+                .iter()
+                .map(|rule| rule.target.clone())
+                .chain(policy.decision_model.clone())
+                .chain(policy.decision_targets.iter().cloned())
+                .chain(policy.default_target.clone())
+        })
+        .collect();
+    let mut targets: Vec<String> = targets.into_iter().collect();
+    targets.sort();
+    targets.dedup();
+    let target_catalog: serde_json::Map<String, Value> = targets
+        .iter()
+        .map(|target| {
+            let kind = crate::routing_plan::kind_of(config, target);
+            // Provider targets expand through their own adapters, not the route catalog.
+            let entry = if matches!(kind, "codex" | "copilot") {
+                json!({"kind": kind, "endpoints": null, "routes": []})
+            } else {
+                json!({
+                    "kind": kind,
+                    "endpoints": config.aliases.get(target).map(|_| ["chat"]),
+                    "routes": reachable_routes(config, target),
+                })
+            };
+            (target.clone(), entry)
+        })
+        .collect();
+    let granted: HashMap<String, Vec<String>> = config
+        .credentials
+        .iter()
+        .map(|credential| {
+            let mut aliases: Vec<String> = credential.aliases.clone();
+            aliases.sort();
+            aliases.dedup();
+            (credential.name.clone(), aliases)
+        })
+        .collect();
+    let mut classes: Vec<&String> = config
+        .credentials
+        .iter()
+        .map(|credential| &credential.class)
+        .collect();
+    classes.sort_unstable();
+    classes.dedup();
+    let policies: serde_json::Map<String, Value> = config
+        .routing_policies
+        .iter()
+        .map(|(name, policy)| {
+            (
+                name.clone(),
+                json!({
+                    "projection": crate::audit_identity::routing_projection(policy),
+                    "policy_sha256": crate::model_routing::policy_hash(config, name),
+                    "targets": target_catalog,
+                    "credential_grants": granted,
+                    "credential_classes": classes,
+                }),
+            )
+        })
+        .collect();
+    Value::Object(policies)
 }
 
 pub(super) async fn metrics(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Response {
