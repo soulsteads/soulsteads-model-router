@@ -3,16 +3,21 @@
 </p>
 
 <p align="center">
-  <strong>One endpoint for your local inference servers.</strong><br/>
-  Route OpenAI-compatible requests across your own inference servers without overbooking them.
+  <strong>One API. Multiple inference servers. Capacity-aware routing.</strong><br/>
+  Route OpenAI-compatible requests across your inference servers within the capacity limits configured for this router.
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0" /></a>
-  <img src="https://img.shields.io/badge/version-0.3.0-orange" alt="Version 0.3.0" />
   <img src="https://img.shields.io/badge/rust-2024-informational?logo=rust" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/status-early%20release-yellow" alt="Status: early release" />
 </p>
+
+[![CI](https://github.com/soulsteads/soulsteads-model-router/actions/workflows/rust.yml/badge.svg)](https://github.com/soulsteads/soulsteads-model-router/actions/workflows/rust.yml) · [Release v0.3.0](https://github.com/soulsteads/soulsteads-model-router/releases/tag/v0.3.0)
+
+[Quickstart](#get-started) · [Documentation](docs/COMPATIBILITY.md) · [Architecture](docs/ARCHITECTURE.md) · [Ecosystem](https://soulsteads.github.io/soulsteads/#model-router)
+
+**[See one alias route concurrent requests to two loopback endpoints](https://github.com/soulsteads/soulsteads/blob/main/examples/adoption/README.md#model-router-route-two-requests-through-one-alias)**. The released router is real. The model endpoints are scripted, not a throughput or model-quality test.
 
 ## Why this router?
 
@@ -98,7 +103,7 @@ Follow the **[setup guide](docs/SETUP.md)** to build, prepare private credential
 configure a backend, and make your first request. The
 [example policy](config/soulsteads-router.example.yaml) starts with one enabled text route;
 it needs your actual bind address, key path, model ID, and verified limits.
-No model server or prebuilt binary is bundled.
+The [Linux x86-64 release archive](https://github.com/soulsteads/soulsteads-model-router/releases/tag/v0.3.0) provides the router executable and checksums; it does not contain a model server.
 
 ## Documentation
 
@@ -133,6 +138,13 @@ on pull requests or manual runs, without attaching it to a GitHub Release.
 
 Licensed under the [Apache License 2.0](LICENSE).
 
-This is an early source release. There is no bundled model server or prebuilt
-binary. Review the [compatibility limits](docs/COMPATIBILITY.md) and verify your
-client, model, and route before migrating existing workloads.
+This is an early release with source and a Linux x86-64 archive. Run the model
+server separately. Review the [compatibility limits](docs/COMPATIBILITY.md) and
+verify your client, model, and route before migrating existing workloads.
+
+## Ecosystem and contributions
+
+Use this project on its own, or combine it with a compatible standalone agent or Agent Harness as a client. Inference servers run separately.
+See the [Soulsteads lineup](https://soulsteads.github.io/soulsteads/) for other components.
+
+For planned or in-review changes, see the [issue tracker](https://github.com/soulsteads/soulsteads-model-router/issues) and [open pull requests](https://github.com/soulsteads/soulsteads-model-router/pulls). Test changes with disposable state and include the version, platform, and a minimal reproduction. Do not include private logs, credentials, or agent files.
