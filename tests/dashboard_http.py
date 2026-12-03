@@ -147,6 +147,8 @@ def main(browser: bool) -> None:
                     "    rules:",
                     "      - {id: large-tools, target: smart-large, when: {tools: true, credential_classes: [test]}}",
                     "      - {id: small-simple, target: smart-small, when: {tools: false, stream: false}}",
+                    "      - {id: keyword-rule, target: smart-small, when: {user_text: {keywords: [fixture-keyword-marker]}}}",
+                    "      - {id: regex-rule, target: smart-small, when: {user_text: {regex: fixture-regex-marker, case_sensitive: true}}}",
                     "    decision_model: local-chat",
                     "    decision_targets: [smart-large, smart-small]",
                     "    decision_prompt: classify the request",
@@ -202,6 +204,7 @@ def main(browser: bool) -> None:
             code, headers, body = request(f"{base}/status", KEY)
             assert code == 200, (code, body)
             assert headers.get("cache-control") == "no-store"
+            assert b"fixture-keyword-marker" not in body and b"fixture-regex-marker" not in body
             payload = json.loads(body)
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
@@ -232,6 +235,14 @@ def main(browser: bool) -> None:
                      "when": {"user_text": None, "credential_classes": [],
                               "endpoints": [], "stream": False, "tools": False,
                               "image": None, "min_input_bytes": None, "max_input_bytes": None}},
+                    {"id": "keyword-rule", "target": "smart-small",
+                     "when": {"user_text": {"keyword_count": 1, "has_regex": False, "case_sensitive": False},
+                              "credential_classes": [], "endpoints": [], "stream": None,
+                              "tools": None, "image": None, "min_input_bytes": None, "max_input_bytes": None}},
+                    {"id": "regex-rule", "target": "smart-small",
+                     "when": {"user_text": {"keyword_count": 0, "has_regex": True, "case_sensitive": True},
+                              "credential_classes": [], "endpoints": [], "stream": None,
+                              "tools": None, "image": None, "min_input_bytes": None, "max_input_bytes": None}},
                 ],
                 "decision_model": "local-chat",
                 "decision_targets": ["smart-large", "smart-small"],

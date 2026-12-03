@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import base64
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
@@ -20,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(os.environ.get("SOULSTEADS_ROUTER_TEST_BINARY", str(ROOT / "target/release/soulsteads-router")))
 HOST = os.environ.get("SOULSTEADS_ROUTER_TEST_HOST", "100.127.255.254")
 PORT = 4012
+REFRESH_SECONDS = 30
 KEY = "soulsteads-router-mock-operator-key-1234567890"
 LIMITED_KEY = "soulsteads-router-mock-limited-key-1234567890"
 CANARY_KEY = "soulsteads-router-mock-canary-key-1234567890"
@@ -238,7 +240,7 @@ class Backend(BaseHTTPRequestHandler):
                     self.active[port] -= 1
 
 
-def request(path, body=None, key=KEY, extra_headers=None):
+def request(path, body=None, key=KEY, extra_headers=None, *, timeout=15):
     headers = {"Authorization": "Bearer " + key}
     if extra_headers:
         headers.update(extra_headers)
@@ -250,10 +252,28 @@ def request(path, body=None, key=KEY, extra_headers=None):
         headers=headers,
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as response:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
             return response.status, response.read().decode()
     except urllib.error.HTTPError as error:
         return error.code, error.read().decode()
+
+
+def wait_serving():
+    # Allow one complete health refresh plus time for startup and qualification.
+    deadline = time.monotonic() + REFRESH_SECONDS + 10
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            status, data = request("/healthz", timeout=min(1, remaining))
+            if status == 200:
+                routes = json.loads(data)["routes"]
+                if time.monotonic() < deadline and routes and all(
+                    route["state"] == "serving" for route in routes.values()
+                ):
+                    return
+        except OSError:
+            pass
+        time.sleep(max(0, min(0.1, deadline - time.monotonic())))
+    raise AssertionError("mock routes never became serving")
 
 
 def chat(model, key=KEY, session=None, **extra):
@@ -279,8 +299,9 @@ def main():
         (root / "canary.key").chmod(0o600)
         config = f"""
 bind: {HOST}
+listener_mode: {"loopback" if ip_address(HOST).is_loopback else "tailnet"}
 port: {PORT}
-refresh_seconds: 30
+refresh_seconds: {REFRESH_SECONDS}
 affinity_lease_seconds: 5
 credentials:
   - {{name: operator, key_file: {root}/operator.key, aliases: [qwen38auto, qwen38flash, qwen38, qwen38mixed, qwen3-embedding, direct-2, direct-9, direct-16, codex-mock, headroom-2], class: test, requests_per_minute: 10000, burst: 100, max_in_flight: 100, operator: true}}
@@ -327,16 +348,7 @@ aliases:
             assert checked.returncode != 0, (old, new, checked.stdout)
         process = subprocess.Popen([str(BINARY), str(root / "config.yaml")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            for _ in range(50):
-                try:
-                    status, data = request("/healthz")
-                    if status == 200 and all(item["state"] == "serving" for item in json.loads(data)["routes"].values()):
-                        break
-                except urllib.error.URLError:
-                    pass
-                time.sleep(.1)
-            else:
-                raise AssertionError("mock routes never became serving")
+            wait_serving()
             assert request("/status", key=LIMITED_KEY)[0] == 403
             assert request("/status", key="wrong")[0] == 401
             status_code, snapshot = request("/status")
@@ -747,9 +759,10 @@ aliases:
                 except (ConnectionError, OSError, IncompleteRead):
                     stream_failed = True
             assert stream_failed, "timed-out SSE was presented as a complete response"
+            # The router releases the slot and keeps the route serving after a local deadline.
             _, state = request("/healthz")
             route = json.loads(state)["routes"]["partial-9"]
-            assert route["state"] == "cooling_down" and route["active"] == 0, route
+            assert route["state"] == "serving" and route["active"] == 0, route
             assert route["completed_total"] == timeout_completions, route
             _, metrics_after = request("/metrics")
             errors_after = int(next(line.split()[-1] for line in metrics_after.splitlines() if line.startswith("soulsteads_router_upstream_errors_total ")))

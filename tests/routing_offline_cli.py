@@ -210,15 +210,18 @@ def main():
         item = case("copilot-known-deferred", model="copilot-policy", expected=prediction("default", "copilot-chat"))
         check("Copilot capability deferral", "copilot_request_capabilities" in accept(item)["deferred"])
         item = case("opaque-responses-history", model="native-prefilter", endpoint="responses",
-                    expected=prediction("fixture_decision", "cloud"))
+                    expected=prediction("continuation_pinned", state="rejected"))
         body = {"model": "native-prefilter", "input": [
             {"type": "reasoning", "id": "rs_synthetic", "encrypted_content": "synthetic", "summary": []},
             {"type": "function_call", "namespace": "functions", "name": "run", "call_id": "call_synthetic", "arguments": "{}"},
             {"type": "function_call_output", "call_id": "call_synthetic", "output": "synthetic"}],
             "tools": [{"type": "namespace", "name": "functions", "tools": [{"type": "function", "name": "run", "parameters": {"type": "object"}}]}],
             "include": ["reasoning.encrypted_content"]}
-        item.update(raw_body=json.dumps(body), judge_response=judge('{"target":"cloud"}'))
+        item["raw_body"] = json.dumps(body)
         item["input_bytes"] = len(item["raw_body"].encode())
+        supplied = invoke("explain", dict(item, judge_response=judge('{"target":"cloud"}')))
+        check("opaque-responses-history: judge response unused",
+              supplied.returncode != 0 and json.loads(supplied.stdout)["error"] == "unused judge response")
         accept(item)
         private = case("nonsecret-output", model="judge-policy", text="PRIVATE_PROMPT_SENTINEL",
                        expected=prediction("judge_not_run"))

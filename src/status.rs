@@ -1,4 +1,5 @@
 use super::*;
+use sha2::{Digest, Sha256};
 
 pub(super) fn record_probe(
     runtime: &Runtime,
@@ -516,7 +517,7 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
     }).collect();
     drop(observations);
     let auth = runtime.auth.read().unwrap().clone();
-    let credentials: HashMap<_, _> = auth
+    let active_credentials: Vec<&config::Credential> = auth
         .credentials
         .values()
         .filter(|c| {
@@ -524,6 +525,10 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
                 .as_ref()
                 .is_none_or(|snapshot| snapshot.values().any(|key| key.policy.id == c.name))
         })
+        .map(|c| &c.config)
+        .collect();
+    let credentials: HashMap<_, _> = active_credentials
+        .iter()
         .map(|c| {
             let aliases: HashMap<_, _> = c
                 .aliases
@@ -589,20 +594,55 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
             (name.clone(), json!({"endpoint": endpoint, "context_limit": alias.context_limit, "routes": routes}))
         }).collect();
     json!({"routes": routes, "alias_catalog": alias_catalog, "credentials": credentials, "leases": leases, "audit":crate::audit_identity::status(runtime),
-        "routing_policies": routing_policies_payload(&runtime.policy.config),
+        "routing_policies": routing_policies_payload(&runtime.policy.config, &active_credentials),
         "lease_ttl_seconds": lease_ttl, "traffic_window_seconds": 300,
         "requests_total": runtime.requests.load(Ordering::Relaxed),
         "rejects_total": runtime.rejects.load(Ordering::Relaxed),
         "upstream_errors_total": runtime.upstream_errors.load(Ordering::Relaxed)})
 }
 
-// Operator-only routing readback for the dashboard. Reuses the audit-safe
-// projection (decision prompts are hashed, credential material is never read)
-// and expands each rule/decision target into the concrete endpoints a
-// credential could actually reach: an alias must appear in the credential's
-// own grant, and only entries enabled in both the alias and the route catalog
-// are reported. Visibility here confers no authority.
-fn routing_policies_payload(config: &config::Config) -> Value {
+// Display allowlist: the audit identity projection includes private matcher literals.
+fn routing_status_projection(policy: &config::RoutingPolicy) -> Value {
+    let rules: Vec<_> = policy
+        .rules
+        .iter()
+        .map(|rule| {
+            let predicate = &rule.predicate;
+            let user_text = predicate.user_text.as_ref().map(|text| {
+                json!({
+                    "keyword_count": text.keywords.len(),
+                    "has_regex": text.regex.is_some(),
+                    "case_sensitive": text.case_sensitive,
+                })
+            });
+            let endpoints: Vec<_> = predicate
+                .endpoints
+                .iter()
+                .map(|endpoint| match endpoint {
+                    config::RoutingEndpoint::Chat => "chat",
+                    config::RoutingEndpoint::Responses => "responses",
+                })
+                .collect();
+            json!({"id": rule.id, "target": rule.target, "when": {
+                "user_text": user_text, "credential_classes": predicate.credential_classes,
+                "endpoints": endpoints, "stream": predicate.stream, "tools": predicate.tools,
+                "image": predicate.image, "min_input_bytes": predicate.min_input_bytes,
+                "max_input_bytes": predicate.max_input_bytes,
+            }})
+        })
+        .collect();
+    json!({
+        "mode": policy.mode, "version": policy.version, "rules": rules,
+        "decision_model": policy.decision_model, "decision_targets": policy.decision_targets,
+        "decision_timeout_seconds": policy.decision_timeout_seconds,
+        "decision_prompt_sha256": format!("{:x}", Sha256::digest(policy.decision_prompt.as_bytes())),
+        "default_target": policy.default_target,
+    })
+}
+
+// Configured target routes and live alias grants are separate facts, not an
+// evaluation of credential-specific reachability or dispatch eligibility.
+fn routing_policies_payload(config: &config::Config, credentials: &[&config::Credential]) -> Value {
     fn reachable_routes(config: &config::Config, target: &str) -> Vec<String> {
         let mut routes: Vec<String> = config
             .aliases
@@ -659,8 +699,7 @@ fn routing_policies_payload(config: &config::Config) -> Value {
             (target.clone(), entry)
         })
         .collect();
-    let granted: HashMap<String, Vec<String>> = config
-        .credentials
+    let granted: HashMap<String, Vec<String>> = credentials
         .iter()
         .map(|credential| {
             let mut aliases: Vec<String> = credential.aliases.clone();
@@ -669,8 +708,7 @@ fn routing_policies_payload(config: &config::Config) -> Value {
             (credential.name.clone(), aliases)
         })
         .collect();
-    let mut classes: Vec<&String> = config
-        .credentials
+    let mut classes: Vec<&String> = credentials
         .iter()
         .map(|credential| &credential.class)
         .collect();
@@ -683,7 +721,7 @@ fn routing_policies_payload(config: &config::Config) -> Value {
             (
                 name.clone(),
                 json!({
-                    "projection": crate::audit_identity::routing_projection(policy),
+                    "projection": routing_status_projection(policy),
                     "policy_sha256": crate::model_routing::policy_hash(config, name),
                     "targets": target_catalog,
                     "credential_grants": granted,

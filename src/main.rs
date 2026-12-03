@@ -630,8 +630,30 @@ async fn current_metrics(State(app): State<Arc<AppState>>, headers: HeaderMap) -
     metrics(State(app.current()), headers).await
 }
 
+const CLI_HELP: &str = "Usage:
+  soulsteads-router CONFIG.yaml
+  soulsteads-router --check-config CONFIG.yaml
+  soulsteads-router reload CONFIG.yaml
+  soulsteads-router status [CONFIG.yaml] [--json]
+  soulsteads-router <keys|routing|service|hindsight|codex|copilot> ...
+  soulsteads-router --help
+  soulsteads-router --version";
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag] = args.as_slice() {
+        match flag.as_str() {
+            "--help" => {
+                println!("{CLI_HELP}");
+                return Ok(());
+            }
+            "--version" => {
+                println!("soulsteads-router {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     if args.first().is_some_and(|arg| arg == "service") {
         return service::run(&args[1..]);
     }
@@ -708,11 +730,19 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         [flag, path] if flag == "--check-config" => (true, PathBuf::from(path)),
         _ => return Err("usage: soulsteads-router [--check-config|reload] CONFIG.yaml | status [CONFIG.yaml] [--json] | keys ...".into()),
     };
-    let policy = config::load(&path)?;
     if check {
+        config::load(&path)?;
         println!("soulsteads-router configuration valid");
         return Ok(());
     }
+    let parsed = config::read(&path)?;
+    // Exclude offline issuance from the initial snapshot through shutdown.
+    let store_lock = parsed
+        .key_store_path()?
+        .map(lock_auth_store)
+        .transpose()
+        .map_err(|error| format!("cannot acquire key store lock: {error}"))?;
+    let policy = config::load_parsed(parsed)?;
     let policy_socket_store = policy.config.key_store.clone();
     let app_state = Arc::new(AppState::new(path.clone(), policy)?);
     let runtime = app_state.current();
@@ -720,10 +750,8 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let address = SocketAddr::new(runtime.policy.config.bind, runtime.policy.config.port);
     let listener = tokio::net::TcpListener::bind(address).await?;
     let mut control_guard = None;
-    let mut store_lock = None;
     if let Some(path) = &runtime.policy.config.key_store {
         let store = PathBuf::from(path);
-        store_lock = Some(lock_auth_store(&store)?);
         let (control, socket) = bind_auth_control(&store)?;
         control_guard = Some(ControlSocketGuard::new(socket)?);
         tokio::spawn(auth_reload_loop(app_state.clone(), store, control));

@@ -337,9 +337,9 @@
     const chips = [];
     if (!when || typeof when !== "object") return chips;
     if (when.user_text && typeof when.user_text === "object") {
-      const keywords = Array.isArray(when.user_text.keywords) ? when.user_text.keywords : [];
-      if (keywords.length) chips.push(chip(`user text matches ${keywords.length} keyword(s)`));
-      else if (typeof when.user_text.regex === "string") chips.push(chip("user text matches policy regex"));
+      const count = safeNumber(when.user_text.keyword_count);
+      if (count > 0) chips.push(chip(`user text matches ${count} keyword(s)`));
+      if (when.user_text.has_regex === true) chips.push(chip("user text matches policy regex"));
       if (when.user_text.case_sensitive === true) chips.push(chip("case sensitive"));
     }
     for (const cls of Array.isArray(when.credential_classes) ? when.credential_classes : []) {
@@ -380,7 +380,7 @@
       const needsUserText = when.user_text && typeof when.user_text === "object";
       return { target: rule.target, ruleId: value(rule.id), needsUserText };
     }
-    if (typeof policy?.decision_model === "string") {
+    if (policy?.mode !== "shadow" && typeof policy?.decision_model === "string") {
       return { target: policy.decision_model, ruleId: null, decision: true };
     }
     if (typeof policy?.default_target === "string") {
@@ -530,14 +530,24 @@
           inputBytes: Number.isSafeInteger(Number(bytesInput.value)) && Number(bytesInput.value) >= 0 ? Number(bytesInput.value) : 0,
         };
         const outcome = simulateRouting(projection, shape);
-        result.append(element("span", outcome.ruleId !== null ? `Rule ${outcome.ruleId} matches → ${value(outcome.target)}` : "No rule matched.", "routing-sim-verdict"));
-        if (outcome.needsUserText) result.append(element("span", "user-text match is decided in the router (regex not exposed to the page)", "routing-sim-caveat"));
+        const shadow = projection.mode === "shadow";
+        if (shadow) {
+          result.append(element("span", `Configured shadow default: ${projection.default_target || "none"}`, "routing-sim-verdict"));
+          result.append(element("span", outcome.ruleId === null ? "No advisory rule matched."
+            : `${outcome.needsUserText ? "Advisory match indeterminate" : "Advisory match"}: ${outcome.ruleId} → ${outcome.target}`, "routing-sim-caveat"));
+        } else if (outcome.needsUserText) {
+          result.append(element("span", `Indeterminate: first potential rule ${outcome.ruleId} → ${outcome.target}`, "routing-sim-verdict"));
+        } else {
+          result.append(element("span", outcome.ruleId !== null ? `Rule ${outcome.ruleId} matches → ${value(outcome.target)}` : "No rule matched.", "routing-sim-verdict"));
+        }
+        if (outcome.needsUserText) result.append(element("span", "The router evaluates the private user-text predicate.", "routing-sim-caveat"));
         if (outcome.decision) result.append(element("span", `unmatched requests go to the decision model ${value(outcome.target)}`, "routing-sim-caveat"));
-        for (const route of targetRoutes(policy, outcome.target)) {
+        const target = shadow ? projection.default_target : outcome.needsUserText ? null : outcome.target;
+        for (const route of targetRoutes(policy, target)) {
           const state = value(data.routes?.[route]?.state);
           result.append(element("span", `${route}: ${state.replaceAll("_", " ")}`, "route-dot"));
         }
-        if (!targetRoutes(policy, outcome.target).length && outcome.target) {
+        if (!targetRoutes(policy, target).length && target) {
           result.append(element("span", "no concrete endpoints resolved for this target", "routing-sim-caveat"));
         }
       };
@@ -549,14 +559,13 @@
       controls.append(result);
       item.append(controls);
 
-      // Per-credential reachability: a policy alias is selectable only when the
-      // credential grants it and at least one concrete endpoint is enabled.
+      // Alias grants alone do not establish target or endpoint reachability.
       const grants = policy.credential_grants && typeof policy.credential_grants === "object" && !Array.isArray(policy.credential_grants) ? policy.credential_grants : {};
       const grantEntries = Object.entries(grants).filter(([, aliases]) => Array.isArray(aliases)).sort(([a], [b]) => a.localeCompare(b));
       if (grantEntries.length) {
         const table = element("table", undefined, "routing-credential");
         const head = element("tr");
-        for (const label of ["Credential", "Policy alias", "Reachable endpoints"]) {
+        for (const label of ["Credential", "Policy alias grant"]) {
           const th = element("th", label);
           th.scope = "col";
           head.append(th);
@@ -567,14 +576,7 @@
           row.append(element("td", credential));
           const granted = aliases.includes(name);
           row.append(element("td", granted ? "granted" : "not granted"));
-          const routesCell = element("td");
-          if (granted) {
-            const routes = targetRoutes(policy, name);
-            routesCell.textContent = routes.length ? routes.join(", ") : "no reachable enabled endpoints";
-          } else {
-            routesCell.textContent = "—";
-          }
-          row.append(routesCell);
+
           table.append(row);
         }
         item.append(table);

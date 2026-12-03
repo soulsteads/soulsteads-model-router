@@ -130,6 +130,12 @@ try {
     leases: [], lease_ttl_seconds: 60, traffic_window_seconds: 300,
     requests_total: 100, rejects_total: 2, upstream_errors_total: 1,
   };
+  const activeRouting = triageFixture.routing_policies["fixture-routing-alias"];
+  activeRouting.projection.rules.unshift({ id: "text-first", target: "target-large", when: { image: true, user_text: { keyword_count: 1, has_regex: false } } });
+  triageFixture.routing_policies["fixture-shadow"] = {
+    ...activeRouting,
+    projection: { ...activeRouting.projection, mode: "shadow", default_target: "target-small" },
+  };
   await page.route(`${base}/status`, async (route) => {
     if (route.request().headers().authorization !== `Bearer ${operatorKey}`) return route.continue();
     await route.fulfill({ json: triageFixture, headers: { "cache-control": "no-store" } });
@@ -155,11 +161,12 @@ try {
   assert.doesNotMatch(await page.locator("#alias-catalog").innerText(), /private-alias|private-operator-name/);
   const routingText = await page.locator("#routing-policies").innerText();
   assert.match(routingText, /fixture-routing-alias[\s\S]*active mode[\s\S]*version fixture-1/i);
-  assert.match(routingText, /#1 route-large → target-large[\s\S]*class: fixture-class[\s\S]*tools required/);
-  assert.match(routingText, /#2 route-small → target-small[\s\S]*no streaming[\s\S]*no tools/);
+  assert.match(routingText, /#2 route-large → target-large[\s\S]*class: fixture-class[\s\S]*tools required/);
+  assert.match(routingText, /#3 route-small → target-small[\s\S]*no streaming[\s\S]*no tools/);
   assert.match(routingText, /decision model[\s\S]*target-judge[\s\S]*gamma-degraded \(unreachable\)/i);
   assert.match(routingText, /routes: alpha-healthy \(serving\)/);
-  assert.match(routingText, /fixture-credential[\s\S]*granted[\s\S]*no reachable enabled endpoints/);
+  assert.match(routingText, /fixture-credential[\s\S]*granted/);
+  assert.doesNotMatch(routingText, /Reachable endpoints|no reachable enabled endpoints/i);
   assert.match(routingText, /other-credential[\s\S]*not granted/);
   assert.doesNotMatch(routingText, /0123456789abcdef0123456789abcdef/);
   const routingSearch = page.getByRole("searchbox", { name: "Search policies" });
@@ -169,7 +176,7 @@ try {
   assert.match(await page.locator("#routing-policies").innerText(), /No routing policies match/i);
   await routingSearch.fill("");
   assert.match(await page.locator("#routing-policies").innerText(), /fixture-routing-alias/);
-  const sim = page.locator(".routing-sim-result");
+  const sim = page.locator(".routing-sim-result").first();
   await page.getByLabel(/Credential class for fixture-routing-alias simulation/i).selectOption("fixture-class");
   await page.getByLabel(/Tools for fixture-routing-alias simulation/i).check();
   assert.match(await sim.innerText(), /Rule route-large matches → target-large/);
@@ -181,6 +188,16 @@ try {
   await page.getByLabel(/Streaming for fixture-routing-alias simulation/i).uncheck();
   assert.match(await sim.innerText(), /Rule route-small matches → target-small/);
   assert.match(await sim.innerText(), /beta-full: serving/);
+  await page.getByLabel(/Image for fixture-routing-alias simulation/i).check();
+  assert.match(await sim.innerText(), /Indeterminate.*text-first.*target-large/);
+  assert.doesNotMatch(await sim.innerText(), /matches →|alpha-healthy|beta-full|decision model/);
+  const shadow = page.locator(".routing-sim-result").last();
+  await page.getByLabel(/Credential class for fixture-shadow simulation/i).selectOption("fixture-class");
+  await page.getByLabel(/Tools for fixture-shadow simulation/i).check();
+  assert.match(await shadow.innerText(), /Configured shadow default: target-small[\s\S]*Advisory match: route-large → target-large/);
+  assert.doesNotMatch(await shadow.innerText(), /alpha-healthy|decision model/);
+  await page.getByLabel(/Image for fixture-shadow simulation/i).check();
+  assert.match(await shadow.innerText(), /Configured shadow default: target-small[\s\S]*Advisory match indeterminate: text-first → target-large/);
   assert.equal(await page.locator("#route-result-count").getAttribute("aria-live"), "polite");
   assert.equal(await page.getByLabel("Eligibility").getAttribute("id"), "route-eligibility-filter");
   await page.locator("#route-filter").focus();
