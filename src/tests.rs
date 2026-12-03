@@ -488,6 +488,72 @@ async fn backend_telemetry_bounds_the_slots_fallback_body() {
     server.abort();
 }
 
+#[test]
+fn routing_status_reports_projected_policies_without_prompt_material() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("operator.key");
+    fs::write(&key, b"local-test-operator-key-1234567890").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let worker_key = dir.path().join("worker.key");
+    fs::write(&worker_key, b"local-test-worker-key-1234567890").unwrap();
+    fs::set_permissions(&worker_key, fs::Permissions::from_mode(0o600)).unwrap();
+    let source = format!(
+        "bind: 100.127.255.254\nport: 4012\ncredentials:\n  - {{name: operator, key_file: {}, aliases: [qwen38, smart], class: test, operator: true}}\n  - {{name: worker, key_file: {}, aliases: [qwen38, smart, big], class: worker}}\nroutes:\n  - {{name: small, kind: local, base_url: 'http://127.0.0.1:18104/v1', model: qwen38, safe_concurrency: 2, context_limit: 200000, adapter_version: mock-v1, capabilities: [text], enabled: true}}\n  - {{name: retired, kind: local, base_url: 'http://127.0.0.1:18106/v1', model: qwen38, safe_concurrency: 2, context_limit: 200000, adapter_version: mock-v1, capabilities: [text], enabled: false}}\naliases:\n  qwen38: {{context_limit: 200000, capabilities: [text], routes: [{{route: small, priority: 10}}]}}\n  big: {{context_limit: 200000, capabilities: [text], routes: [{{route: small, priority: 5}}, {{route: retired, priority: 1}}]}}\nrouting_policies:\n  smart:\n    mode: shadow\n    version: v1\n    rules:\n      - {{id: heavy, target: big, when: {{credential_classes: [worker], tools: true}}}}\n    decision_model: qwen38\n    decision_targets: [big]\n    decision_prompt: private judge guidance\n    default_target: qwen38\n",
+        key.display(),
+        worker_key.display()
+    );
+    let path = dir.path().join("policy.yaml");
+    fs::write(&path, source).unwrap();
+    let runtime = make_runtime(config::load(&path).unwrap(), None).unwrap();
+    let payload = status_payload(&runtime);
+    let reported = &payload["routing_policies"];
+    assert_eq!(reported.as_object().unwrap().len(), 1);
+    let smart = &reported["smart"];
+    assert_eq!(smart["projection"]["mode"], "shadow");
+    assert_eq!(smart["projection"]["version"], "v1");
+    assert_eq!(smart["projection"]["rules"][0]["id"], "heavy");
+    assert_eq!(smart["projection"]["rules"][0]["target"], "big");
+    assert_eq!(
+        smart["projection"]["rules"][0]["when"]["credential_classes"],
+        json!(["worker"])
+    );
+    assert_eq!(
+        smart["projection"]["rules"][0]["when"]["tools"],
+        json!(true)
+    );
+    assert_eq!(
+        smart["projection"]["decision_prompt_sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert!(smart["projection"]["decision_prompt"].is_null());
+    assert!(!payload.to_string().contains("private judge guidance"));
+    assert_eq!(smart["projection"]["decision_model"], "qwen38");
+    assert_eq!(smart["projection"]["default_target"], "qwen38");
+    assert_eq!(smart["targets"]["big"]["kind"], "local");
+    // The disabled route and its alias entry stay out of the reachable picture.
+    assert_eq!(smart["targets"]["big"]["routes"], json!(["small"]));
+    assert_eq!(smart["targets"]["qwen38"]["routes"], json!(["small"]));
+    assert_eq!(
+        smart["credential_grants"]["operator"],
+        json!(["qwen38", "smart"])
+    );
+    assert_eq!(
+        smart["credential_grants"]["worker"],
+        json!(["big", "qwen38", "smart"])
+    );
+    assert_eq!(smart["credential_classes"], json!(["test", "worker"]));
+    assert_eq!(
+        smart["policy_sha256"],
+        json!(crate::model_routing::policy_hash(
+            &runtime.policy.config,
+            "smart"
+        ))
+    );
+}
+
 fn capacity_test_app() -> (tempfile::TempDir, AppState) {
     let dir = tempfile::tempdir().unwrap();
     let key = dir.path().join("operator.key");

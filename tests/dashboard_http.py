@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import subprocess
@@ -127,8 +129,8 @@ def main(browser: bool) -> None:
                     "refresh_seconds: 3600",
                     "affinity_lease_seconds: 60",
                     "credentials:",
-                    f"  - {{name: operator, key_file: {key_path}, aliases: [local-chat], class: test, operator: true}}",
-                    f"  - {{name: fixture-client, key_file: {client_path}, aliases: [local-chat], class: test}}",
+                    f"  - {{name: operator, key_file: {key_path}, aliases: [local-chat, smart-chat, smart-large, smart-small], class: test, operator: true}}",
+                    f"  - {{name: fixture-client, key_file: {client_path}, aliases: [local-chat, smart-chat, smart-large], class: test}}",
                     "routes:",
                     "  - {name: local, kind: local, "
                     f"base_url: 'http://127.0.0.1:{backend_port}/v1', model: {MODEL}, "
@@ -136,6 +138,20 @@ def main(browser: bool) -> None:
                     "aliases:",
                     "  local-chat: {context_limit: 1024, capabilities: [text], routes: [{route: local, priority: 1}]}",
                     "  unassigned-chat: {context_limit: 512, capabilities: [text], routes: [{route: local, priority: 9, fallback_only: true}]}",
+                    "  smart-large: {context_limit: 1024, capabilities: [text], routes: [{route: local, priority: 1}]}",
+                    "  smart-small: {context_limit: 1024, capabilities: [text], routes: [{route: local, priority: 1}]}",
+                    "routing_policies:",
+                    "  smart-chat:",
+                    "    mode: active",
+                    "    version: '2026-12-01'",
+                    "    rules:",
+                    "      - {id: large-tools, target: smart-large, when: {tools: true, credential_classes: [test]}}",
+                    "      - {id: small-simple, target: smart-small, when: {tools: false, stream: false}}",
+                    "      - {id: keyword-rule, target: smart-small, when: {user_text: {keywords: [fixture-keyword-marker]}}}",
+                    "      - {id: regex-rule, target: smart-small, when: {user_text: {regex: fixture-regex-marker, case_sensitive: true}}}",
+                    "    decision_model: local-chat",
+                    "    decision_targets: [smart-large, smart-small]",
+                    "    decision_prompt: classify the request",
                     "",
                 ]
             )
@@ -188,6 +204,7 @@ def main(browser: bool) -> None:
             code, headers, body = request(f"{base}/status", KEY)
             assert code == 200, (code, body)
             assert headers.get("cache-control") == "no-store"
+            assert b"fixture-keyword-marker" not in body and b"fixture-regex-marker" not in body
             payload = json.loads(body)
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
@@ -203,6 +220,49 @@ def main(browser: bool) -> None:
             metrics = row["server_metrics"]
             assert (metrics["status"], metrics["slots_total"], metrics["requests_running"]) == ("partial", 3, 1), metrics
             assert set(("routes", "requests_total", "rejects_total", "upstream_errors_total")) <= set(payload)
+            policies = payload["routing_policies"]
+            assert set(policies) == {"smart-chat"}, policies
+            smart = policies["smart-chat"]
+            assert smart["projection"] == {
+                "mode": "active",
+                "version": "2026-12-01",
+                "rules": [
+                    {"id": "large-tools", "target": "smart-large",
+                     "when": {"user_text": None, "credential_classes": ["test"],
+                              "endpoints": [], "stream": None, "tools": True,
+                              "image": None, "min_input_bytes": None, "max_input_bytes": None}},
+                    {"id": "small-simple", "target": "smart-small",
+                     "when": {"user_text": None, "credential_classes": [],
+                              "endpoints": [], "stream": False, "tools": False,
+                              "image": None, "min_input_bytes": None, "max_input_bytes": None}},
+                    {"id": "keyword-rule", "target": "smart-small",
+                     "when": {"user_text": {"keyword_count": 1, "has_regex": False, "case_sensitive": False},
+                              "credential_classes": [], "endpoints": [], "stream": None,
+                              "tools": None, "image": None, "min_input_bytes": None, "max_input_bytes": None}},
+                    {"id": "regex-rule", "target": "smart-small",
+                     "when": {"user_text": {"keyword_count": 0, "has_regex": True, "case_sensitive": True},
+                              "credential_classes": [], "endpoints": [], "stream": None,
+                              "tools": None, "image": None, "min_input_bytes": None, "max_input_bytes": None}},
+                ],
+                "decision_model": "local-chat",
+                "decision_targets": ["smart-large", "smart-small"],
+                "decision_timeout_seconds": 10,
+                "decision_prompt_sha256": smart["projection"]["decision_prompt_sha256"],
+                "default_target": None,
+            }, smart["projection"]
+            assert "classify the request" not in json.dumps(policies)
+            assert smart["projection"]["decision_prompt_sha256"] == hashlib.sha256(b"classify the request").hexdigest()
+            assert re.fullmatch(r"[0-9a-f]{64}", smart["policy_sha256"])
+            assert smart["targets"] == {
+                "local-chat": {"kind": "local", "endpoints": ["chat"], "routes": ["local"]},
+                "smart-large": {"kind": "local", "endpoints": ["chat"], "routes": ["local"]},
+                "smart-small": {"kind": "local", "endpoints": ["chat"], "routes": ["local"]},
+            }, smart["targets"]
+            assert smart["credential_grants"] == {
+                "operator": sorted(["local-chat", "smart-chat", "smart-large", "smart-small"]),
+                "fixture-client": sorted(["local-chat", "smart-chat", "smart-large"]),
+            }, smart["credential_grants"]
+            assert smart["credential_classes"] == ["test"], smart["credential_classes"]
             assert payload["alias_catalog"] == {
                 "local-chat": {
                     "endpoint": "chat", "context_limit": 1024,
@@ -211,6 +271,14 @@ def main(browser: bool) -> None:
                 "unassigned-chat": {
                     "endpoint": "chat", "context_limit": 512,
                     "routes": [{"name": "local", "priority": 9, "fallback_only": True, "enabled": True}],
+                },
+                "smart-large": {
+                    "endpoint": "chat", "context_limit": 1024,
+                    "routes": [{"name": "local", "priority": 1, "fallback_only": False, "enabled": True}],
+                },
+                "smart-small": {
+                    "endpoint": "chat", "context_limit": 1024,
+                    "routes": [{"name": "local", "priority": 1, "fallback_only": False, "enabled": True}],
                 },
             }
 

@@ -132,6 +132,8 @@ routes:
   - {{name: flash, kind: local, base_url: 'http://127.0.0.1:18118/v1', model: qwen38flash, safe_concurrency: 2, context_limit: 8192, adapter_version: mock-v1, capabilities: [text], enabled: true}}
 aliases:
   qwen38flash: {{context_limit: 8192, capabilities: [text], routes: [{{route: flash, priority: 10}}]}}
+routing_policies:
+  fixture-smart: {{default_target: qwen38flash}}
 """)
             config.chmod(0o600)
             # Startup must claim the store before taking its first snapshot.
@@ -188,6 +190,13 @@ aliases:
                 # usable as soon as the CLI reload acknowledgment returns.
                 assert call("/v1/models", second)[0] == 200
                 assert call("/v1/chat/completions", second, body)[0] == 200
+                status, snapshot = call("/status", second)
+                assert status == 200
+                snapshot = json.loads(snapshot)
+                routing = snapshot["routing_policies"]["fixture-smart"]
+                assert routing["credential_grants"] == {"second-client": ["qwen38flash"]}
+                assert routing["credential_classes"] == ["second-client"]
+                assert set(snapshot["credentials"]) == set(routing["credential_grants"])
 
                 invalid_policy = root / "invalid-policy.json"
                 policy(invalid_policy, "invalid-client")
