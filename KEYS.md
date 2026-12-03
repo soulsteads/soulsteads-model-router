@@ -55,11 +55,17 @@ workers and never reads SQLite. The process reloads verifier snapshots every
 second and immediately on a CLI lifecycle change. The CLI receives `ok` only
 after the running service swaps the authorization state, so issue, rotation,
 and revocation are effective when a successful command returns. The swap also
-allocates rate and class capacity for a newly issued policy. A corrupt store
-or invalid new policy closes authentication until corrected. If the control
-socket exists but cannot acknowledge, the CLI exits with an error after the database mutation; inspect
-the command output and service state before retrying. The listener safely
-reclaims an owned stale socket after an unclean stop.
+allocates rate and class capacity for a newly issued policy. When the listener
+is running, `issue` validates the proposed store against its active routing
+policy before committing. A rejected policy changes neither the store nor
+existing access. Offline issuance checks policy shape and expiry; startup
+still checks compatibility against the configured routes. A corrupt store or
+an independently written invalid policy still closes authentication.
+
+A missing control socket blocks issuance while the listener owns the store.
+If the listener cannot acknowledge a submitted operation, the transaction may
+already have committed. Inspect the store and service state before retrying.
+The listener safely reclaims an owned stale socket after an unclean stop.
 
 ## Route-policy reload is separate
 

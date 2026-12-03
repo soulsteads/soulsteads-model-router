@@ -161,7 +161,19 @@ pub(super) fn bind_control_socket(socket: PathBuf) -> io::Result<(UnixListener, 
 }
 
 pub(super) fn lock_auth_store(store: &Path) -> io::Result<File> {
-    let file = File::open(store)?;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    key_manager::check_private(store)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(store)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::other(
+            "key store must be a private regular file (0600)",
+        ));
+    }
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -222,7 +234,15 @@ pub(super) async fn handle_auth_control(app: &AppState, path: &Path, mut stream:
     let mut command = [0u8; 7];
     let accepted =
         tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut command)).await;
-    if !matches!(accepted, Ok(Ok(_))) || command != *b"reload\n" {
+    if !matches!(accepted, Ok(Ok(_))) {
+        let _ = stream.write_all(b"no\n").await;
+        return;
+    }
+    if &command == key_manager::ISSUE_COMMAND {
+        handle_issue(app, path, stream).await;
+        return;
+    }
+    if command != *b"reload\n" {
         let _ = stream.write_all(b"no\n").await;
         return;
     }
@@ -232,4 +252,67 @@ pub(super) async fn handle_auth_control(app: &AppState, path: &Path, mut stream:
         b"no\n".as_slice()
     };
     let _ = stream.write_all(response).await;
+}
+
+async fn handle_issue(app: &AppState, path: &Path, mut stream: UnixStream) {
+    // This is the private administrator socket, not an inference endpoint.
+    let result = match stream.peer_cred() {
+        Ok(peer) if peer.uid() == unsafe { libc::geteuid() } => {
+            match tokio::time::timeout(Duration::from_secs(2), read_issue_policy(&mut stream)).await
+            {
+                Ok(Ok(policy)) => issue_and_reload(app, path, policy).await,
+                _ => Err("invalid key issuance request".into()),
+            }
+        }
+        _ => Err("key issuance requires the service account".into()),
+    };
+    if let Ok(reply) = serde_json::to_vec(&result)
+        && reply.len() <= key_manager::MAX_ISSUE_REPLY
+    {
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            stream
+                .write_all(&(reply.len() as u32).to_be_bytes())
+                .await?;
+            stream.write_all(&reply).await
+        })
+        .await;
+    }
+}
+
+async fn read_issue_policy(stream: &mut UnixStream) -> io::Result<key_manager::KeyPolicy> {
+    let size = stream.read_u32().await? as usize;
+    if size == 0 || size > key_manager::MAX_ISSUE_REQUEST {
+        return Err(io::Error::other("invalid key issuance request size"));
+    }
+    let mut request = vec![0; size];
+    stream.read_exact(&mut request).await?;
+    serde_json::from_slice(&request).map_err(io::Error::other)
+}
+
+async fn issue_and_reload(
+    app: &AppState,
+    path: &Path,
+    policy: key_manager::KeyPolicy,
+) -> Result<String, String> {
+    // Hold the same lock as policy/auth reloads. Validate the uncommitted
+    // store with the live route policy, then publish only after commit.
+    let _guard = app.reload_lock.lock().await;
+    let runtime = app.current();
+    let config = runtime.policy.config.clone();
+    let path = path.to_path_buf();
+    let actor = format!("uid:{}", unsafe { libc::geteuid() });
+    let (raw, (keys, credentials)) = tokio::task::spawn_blocking(move || {
+        key_manager::issue_transaction(&path, &policy, &actor, |transaction| {
+            let keys = key_manager::snapshot_from(transaction)?;
+            let credentials = config::key_credentials_from_snapshot(&config, &keys)
+                .map_err(|error| io::Error::other(format!("key policy rejected: {error}")))?;
+            Ok((keys, credentials))
+        })
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "key issuance task failed; check the store before retrying".to_string())??;
+    let previous = runtime.auth.read().unwrap().clone();
+    *runtime.auth.write().unwrap() = replaced_auth(&previous, credentials, Arc::new(keys));
+    Ok(raw)
 }

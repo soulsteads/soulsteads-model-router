@@ -44,6 +44,17 @@ pub struct Config {
     #[serde(default)]
     pub metadata_matchers: Vec<Matcher>,
 }
+
+impl Config {
+    pub(crate) fn key_store_path(&self) -> Result<Option<&Path>, String> {
+        let path = self.key_store.as_deref().map(Path::new);
+        if path.is_some_and(|path| !path.is_absolute() || !self.credentials.is_empty()) {
+            return Err("key_store requires an absolute path and no legacy credentials".into());
+        }
+        Ok(path)
+    }
+}
+
 /// Deployment boundary. Loopback is explicit; authentication is unchanged.
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1342,16 +1353,19 @@ fn validate_provider_aliases(config: &Config) -> Result<(), String> {
 }
 
 pub fn load(path: &Path) -> Result<Policy, String> {
+    load_parsed(read(path)?)
+}
+
+pub(crate) fn read(path: &Path) -> Result<Config, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("config read: {e}"))?;
-    let mut config: Config =
-        serde_yaml::from_str(&text).map_err(|e| format!("config parse: {e}"))?;
+    serde_yaml::from_str(&text).map_err(|e| format!("config parse: {e}"))
+}
+
+pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
     validate_provider_identity(&config)?;
-    let key_snapshot = if let Some(path) = &config.key_store {
-        if !config.credentials.is_empty() || !Path::new(path).is_absolute() {
-            return Err("key_store requires an absolute path and no legacy credentials".into());
-        }
-        let keys = key_manager::snapshot(Path::new(path))
-            .map_err(|e| format!("key store unavailable: {e}"))?;
+    let key_snapshot = if let Some(path) = config.key_store_path()? {
+        let keys =
+            key_manager::snapshot(path).map_err(|e| format!("key store unavailable: {e}"))?;
         if keys.is_empty() {
             return Err("key store has no active credentials".into());
         }

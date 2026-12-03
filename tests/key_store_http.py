@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+import fcntl
 import json
 import os
 import subprocess
@@ -121,7 +122,9 @@ def main():
             policy(second_policy, "second-client")
             key_command("init", store)
             first = key_command("issue", store, first_policy)
+            mode = "loopback" if HOST == "127.0.0.1" else "tailnet"
             config.write_text(f"""bind: {HOST}
+listener_mode: {mode}
 port: {PORT}
 refresh_seconds: 30
 key_store: {store}
@@ -131,6 +134,19 @@ aliases:
   qwen38flash: {{context_limit: 8192, capabilities: [text], routes: [{{route: flash, priority: 10}}]}}
 """)
             config.chmod(0o600)
+            # Startup must claim the store before taking its first snapshot.
+            # An empty store under an offline writer's lock must report the
+            # lock conflict, not a decision based on the unowned snapshot.
+            empty_store = private / "empty.sqlite3"
+            key_command("init", empty_store)
+            startup_config = shared / "startup.yaml"
+            startup_config.write_text(config.read_text().replace(str(store), str(empty_store)))
+            with empty_store.open("rb") as locked_store:
+                fcntl.flock(locked_store, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                busy = subprocess.run(
+                    [str(BIN), str(startup_config)], capture_output=True, text=True, timeout=5,
+                )
+            assert busy.returncode != 0 and "cannot acquire key store lock" in busy.stderr
             assert subprocess.run([str(BIN), "--check-config", str(config)], capture_output=True).returncode == 0
             process = start(config)
             try:
@@ -178,14 +194,22 @@ aliases:
                 bad = json.loads(invalid_policy.read_text())
                 bad["aliases"] = ["unknown-model"]
                 invalid_policy.write_text(json.dumps(bad))
+                store_before = store.read_bytes()
                 rejected = subprocess.run(
                     [str(BIN), "keys", "issue", str(store), str(invalid_policy)],
                     capture_output=True, text=True,
                 )
                 assert rejected.returncode != 0
-                assert call("/v1/models", second)[0] == 401
-                key_command("revoke-credential", store, "invalid-client")
-                assert call("/v1/models", second)[0] == 200
+                records = json.loads(key_command("list", store))
+                status = call("/v1/models", second)[0]
+                assert not any(row["id"] == "invalid-client" for row in records), (
+                    f"rejected policy was persisted; existing credential returned HTTP {status}"
+                )
+                assert store.read_bytes() == store_before
+                assert rejected.stdout == ""
+                assert "unknown authorized alias" in rejected.stderr
+                assert status == 200
+                assert call("/v1/chat/completions", second, body)[0] == 200
             finally:
                 process.terminate()
                 process.wait(timeout=5)
@@ -197,6 +221,16 @@ aliases:
                 # reclaim it before accepting administrator notifications.
                 assert socket.exists()
                 socket.unlink()
+                unavailable_policy = root / "unavailable-policy.json"
+                policy(unavailable_policy, "unavailable-client")
+                store_before = store.read_bytes()
+                unavailable = subprocess.run(
+                    [str(BIN), "keys", "issue", str(store), str(unavailable_policy)],
+                    capture_output=True, text=True,
+                )
+                assert unavailable.returncode != 0 and unavailable.stdout == ""
+                assert "key issuance unavailable" in unavailable.stderr
+                assert store.read_bytes() == store_before
                 rejected = subprocess.run(
                     [str(BIN), "keys", "rotate", str(store), "second-client", "600"],
                     capture_output=True, text=True,
@@ -215,7 +249,7 @@ aliases:
             finally:
                 process.terminate()
                 process.wait(timeout=5)
-            print(json.dumps({"result": "pass", "verifier_auth": True, "rotation_reload": True, "revocation_reload": True, "new_policy_reload": True, "invalid_policy_fail_closed": True, "corrupt_store_fail_closed": True}))
+            print(json.dumps({"result": "pass", "verifier_auth": True, "rotation_reload": True, "revocation_reload": True, "new_policy_reload": True, "invalid_issuance_preserves_store_and_access": True, "missing_socket_blocks_issuance": True, "corrupt_store_fail_closed": True}))
     finally:
         backend.shutdown()
 
