@@ -11,7 +11,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     os::fd::AsRawFd,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -47,6 +47,10 @@ pub struct SnapshotKey {
 }
 pub type AuthSnapshot = HashMap<String, SnapshotKey>;
 
+pub(crate) const ISSUE_COMMAND: &[u8; 7] = b"issue \n";
+pub(crate) const MAX_ISSUE_REQUEST: usize = 32 * 1024;
+pub(crate) const MAX_ISSUE_REPLY: usize = 4096;
+
 pub fn control_socket_path(store: &Path) -> PathBuf {
     let mut path = store.as_os_str().to_os_string();
     path.push(".control.sock");
@@ -79,6 +83,67 @@ fn notify_reload(store: &Path) -> Result<()> {
     Ok(())
 }
 
+fn issue_from_cli(store: &Path, policy: &KeyPolicy) -> Result<String> {
+    validate_policy(policy)?;
+    check_private(store)?;
+    let socket = control_socket_path(store);
+    match fs::symlink_metadata(&socket) {
+        Ok(meta) => {
+            let uid = unsafe { libc::geteuid() };
+            let parent = fs::symlink_metadata(socket.parent().unwrap())?;
+            if !meta.file_type().is_socket()
+                || meta.uid() != uid
+                || meta.mode() & 0o077 != 0
+                || parent.uid() != uid
+                || parent.mode() & 0o077 != 0
+            {
+                return Err(invalid("unsafe key issuance control socket").into());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut stream = match UnixStream::connect(&socket) {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            // Hold the listener ownership lock throughout offline bootstrap.
+            let _guard = crate::auth_control::lock_auth_store(store)
+                .map_err(|error| io::Error::other(format!("key issuance unavailable: {error}")))?;
+            return issue(store, policy, &audit_actor());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;
+    let request = serde_json::to_vec(policy)?;
+    if request.len() > MAX_ISSUE_REQUEST {
+        return Err(invalid("key issuance request is too large").into());
+    }
+    let mut read_reply = || -> Result<std::result::Result<String, String>> {
+        stream.write_all(ISSUE_COMMAND)?;
+        stream.write_all(&(request.len() as u32).to_be_bytes())?;
+        stream.write_all(&request)?;
+        let mut size = [0; 4];
+        stream.read_exact(&mut size)?;
+        let size = u32::from_be_bytes(size) as usize;
+        if size == 0 || size > MAX_ISSUE_REPLY {
+            return Err(invalid("invalid key issuance reply size").into());
+        }
+        let mut response = vec![0; size];
+        stream.read_exact(&mut response)?;
+        Ok(serde_json::from_slice(&response)?)
+    };
+    let reply = read_reply().map_err(|_| {
+        invalid("key issuance acknowledgment failed; check the store before retrying")
+    })?;
+    reply.map_err(|message| invalid(&message).into())
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -87,20 +152,20 @@ fn now() -> Result<i64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64)
 }
 
-fn check_private(path: &Path) -> Result<()> {
+pub(crate) fn check_private(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.file_type().is_file()
         || meta.permissions().mode() & 0o077 != 0
         || meta.uid() != unsafe { libc::geteuid() }
     {
-        return Err(invalid("key store must be a private regular file (0600)").into());
+        return Err(invalid("key store must be a private regular file (0600)"));
     }
     let parent = path
         .parent()
         .ok_or_else(|| invalid("key store needs a parent"))?;
     let parent_meta = fs::symlink_metadata(parent)?;
     if !parent_meta.file_type().is_dir() || parent_meta.permissions().mode() & 0o022 != 0 {
-        return Err(invalid("key store parent must not be group/world writable").into());
+        return Err(invalid("key store parent must not be group/world writable"));
     }
     Ok(())
 }
@@ -169,7 +234,8 @@ pub fn init(path: &Path) -> Result<()> {
              result TEXT NOT NULL
          );",
     )?;
-    check_private(path)
+    check_private(path)?;
+    Ok(())
 }
 
 fn validate_label(value: &str) -> bool {
@@ -241,6 +307,15 @@ fn create_key() -> Result<(String, String, String)> {
 }
 
 pub fn issue(path: &Path, policy: &KeyPolicy, actor: &str) -> Result<String> {
+    issue_transaction(path, policy, actor, |_| Ok(())).map(|(raw, ())| raw)
+}
+
+pub(crate) fn issue_transaction<T>(
+    path: &Path,
+    policy: &KeyPolicy,
+    actor: &str,
+    validate: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<(String, T)> {
     validate_actor(actor)?;
     validate_policy(policy)?;
     if policy
@@ -265,8 +340,9 @@ pub fn issue(path: &Path, policy: &KeyPolicy, actor: &str) -> Result<String> {
         "INSERT INTO audit(credential_id,actor,action,occurred_at,result) VALUES (?1,?2,'issue',?3,'ok')",
         params![policy.id, actor, timestamp],
     )?;
+    let validated = validate(&transaction)?;
     transaction.commit()?;
-    Ok(raw)
+    Ok((raw, validated))
 }
 
 pub fn rotate(path: &Path, id: &str, overlap_seconds: u64, actor: &str) -> Result<String> {
@@ -365,6 +441,10 @@ pub fn revoke_credential(path: &Path, id: &str, actor: &str) -> Result<()> {
 
 pub fn snapshot(path: &Path) -> Result<AuthSnapshot> {
     let connection = open(path)?;
+    snapshot_from(&connection)
+}
+
+pub(crate) fn snapshot_from(connection: &Connection) -> Result<AuthSnapshot> {
     let timestamp = now()?;
     let mut statement = connection.prepare(
         "SELECT k.prefix,k.verifier,c.policy_json,k.expires_at FROM key_versions k
@@ -553,9 +633,9 @@ pub fn run(args: &[String]) -> Result<()> {
         [command, path] if command == "init" => init(Path::new(path)),
         [command, path, policy_path] if command == "issue" => {
             let policy: KeyPolicy = serde_json::from_slice(&fs::read(policy_path)?)?;
-            let raw = issue(Path::new(path), &policy, &audit_actor())?;
+            let raw = issue_from_cli(Path::new(path), &policy)?;
             println!("{raw}");
-            notify_reload(Path::new(path))
+            Ok(())
         }
         [command, path, id, overlap] if command == "rotate" => {
             let seconds: u64 = overlap.parse()?;
