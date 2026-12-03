@@ -1,6 +1,7 @@
 """Exercise Soulsteads Router stream failures through the installed Rust Headroom sidecar."""
 
 from http.client import IncompleteRead
+from ipaddress import ip_address
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -19,30 +20,37 @@ SOULSTEADS_ROUTER = Path(os.environ.get("SOULSTEADS_ROUTER_TEST_BINARY", str(ROO
 HEADROOM = Path(os.environ.get("SOULSTEADS_ROUTER_HEADROOM_PROXY", str(Path.home() / ".local/bin/soulsteads-router-headroom-proxy")))
 HOST = os.environ.get("SOULSTEADS_ROUTER_TEST_HOST", "100.127.255.254")
 PORT = 4013
+REFRESH_SECONDS = 30
 KEY = "soulsteads-router-headroom-failure-fixture-1234567890"
 
 
-def fetch(path, body=None):
+def fetch(path, body=None, *, timeout=12):
     request = urllib.request.Request(
         f"http://{HOST}:{PORT}{path}",
         data=json.dumps(body).encode() if body is not None else None,
         headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(request, timeout=12) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         return response.status, response.read()
 
 
 def wait_serving():
-    for _ in range(100):
+    # Allow one complete health refresh plus time for startup and qualification.
+    deadline = time.monotonic() + REFRESH_SECONDS + 10
+    last_states = {}
+    while (remaining := deadline - time.monotonic()) > 0:
         try:
-            _, data = fetch("/healthz")
+            _, data = fetch("/healthz", timeout=min(1, remaining))
             routes = json.loads(data)["routes"]
-            if all(routes[name]["state"] == "serving" for name in ("physical-26", "adapter-28")):
+            last_states = {name: route["state"] for name, route in routes.items()}
+            if time.monotonic() < deadline and all(
+                last_states.get(name) == "serving" for name in ("physical-26", "adapter-28")
+            ):
                 return routes
-        except (OSError, urllib.error.URLError):
+        except OSError:
             pass
-        time.sleep(0.1)
-    raise AssertionError("isolated Soulsteads Router routes did not become serving")
+        time.sleep(max(0, min(0.1, deadline - time.monotonic())))
+    raise AssertionError(f"isolated Soulsteads Router routes did not become serving; last route states: {last_states}")
 
 
 def chat(model, content, stream=False):
@@ -125,8 +133,9 @@ def main():
             config = root / "config.yaml"
             config.write_text(f"""
 bind: {HOST}
+listener_mode: {"loopback" if ip_address(HOST).is_loopback else "tailnet"}
 port: {PORT}
-refresh_seconds: 30
+refresh_seconds: {REFRESH_SECONDS}
 credentials:
   - {{name: operator, key_file: {key_file}, aliases: [headroom-test, direct-test], class: test, requests_per_minute: 1000, burst: 100, max_in_flight: 10, operator: true}}
 routes:
