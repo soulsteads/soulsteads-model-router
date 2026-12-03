@@ -630,8 +630,30 @@ async fn current_metrics(State(app): State<Arc<AppState>>, headers: HeaderMap) -
     metrics(State(app.current()), headers).await
 }
 
+const CLI_HELP: &str = "Usage:
+  soulsteads-router CONFIG.yaml
+  soulsteads-router --check-config CONFIG.yaml
+  soulsteads-router reload CONFIG.yaml
+  soulsteads-router status [CONFIG.yaml] [--json]
+  soulsteads-router <keys|routing|service|hindsight|codex|copilot> ...
+  soulsteads-router --help
+  soulsteads-router --version";
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag] = args.as_slice() {
+        match flag.as_str() {
+            "--help" => {
+                println!("{CLI_HELP}");
+                return Ok(());
+            }
+            "--version" => {
+                println!("soulsteads-router {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     if args.first().is_some_and(|arg| arg == "service") {
         return service::run(&args[1..]);
     }
