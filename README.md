@@ -98,7 +98,9 @@ Follow the **[setup guide](docs/SETUP.md)** to build, prepare private credential
 configure a backend, and make your first request. The
 [example policy](config/soulsteads-router.example.yaml) starts with one enabled text route;
 it needs your actual bind address, key path, model ID, and verified limits.
-No model server or prebuilt binary is bundled.
+The [v0.3.0 release](https://github.com/soulsteads/soulsteads-model-router/releases/tag/v0.3.0)
+also provides a Linux x86-64 binary archive and SHA-256 checksums. Run the model
+server separately.
 
 ## Documentation
 
@@ -133,6 +135,5 @@ on pull requests or manual runs, without attaching it to a GitHub Release.
 
 Licensed under the [Apache License 2.0](LICENSE).
 
-This is an early source release. There is no bundled model server or prebuilt
-binary. Review the [compatibility limits](docs/COMPATIBILITY.md) and verify your
-client, model, and route before migrating existing workloads.
+This is an early release. Review the [compatibility limits](docs/COMPATIBILITY.md)
+and verify your client, model, and route before migrating existing workloads.
