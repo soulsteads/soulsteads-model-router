@@ -646,6 +646,61 @@ async fn sse_framing_and_errors_are_validated_without_replay() {
 }
 
 #[tokio::test]
+async fn responses_sse_rewrites_opening_model_with_or_without_leading_bom() {
+    let mut bodies = Vec::new();
+    for prefix in ["", "\u{feff}"] {
+        let mut bytes = prefix.to_owned();
+        for (kind, status) in [("created", "in_progress"), ("completed", "completed")] {
+            let event = json!({
+                "type": format!("response.{kind}"),
+                "response": {
+                    "id": "resp_fixture_test", "object": "response", "model": "fixture",
+                    "status": status, "output": []
+                }
+            });
+            bytes.push_str(&format!("data: {event}\n\n"));
+        }
+        let routes = [mock_http(
+            StatusCode::OK,
+            "text/event-stream",
+            Bytes::from(bytes),
+            true,
+        )
+        .await];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(
+            runtime.clone(),
+            headers,
+            "responses",
+            json!({"stream":true}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 1);
+        bodies.push(body);
+    }
+    assert_eq!(
+        bodies[0], bodies[1],
+        "a leading BOM must not change managed SSE"
+    );
+    let text = std::str::from_utf8(&bodies[0]).unwrap();
+    let events: Vec<Value> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["type"], "response.created");
+    assert_eq!(events[1]["type"], "response.completed");
+    let alias = events[0]["response"]["model"].as_str().unwrap();
+    assert_ne!(alias, "fixture");
+    assert_eq!(events[1]["response"]["model"], alias);
+}
+
+#[tokio::test]
 async fn responses_sse_preserves_qualified_tails_and_incomplete_outputs() {
     for tail in [false, true] {
         for terminal in ["completed", "incomplete"] {

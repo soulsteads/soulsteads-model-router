@@ -222,6 +222,7 @@ pub(super) struct SseDecoder {
     event: Option<String>,
     size: usize,
     after_cr: bool,
+    stream_started: bool,
 }
 
 pub(super) struct SseEvent {
@@ -237,6 +238,21 @@ impl SseDecoder {
     ) -> Result<Option<SseEvent>, &'static str> {
         while let Some((&byte, rest)) = input.split_first() {
             *input = rest;
+            if !self.stream_started {
+                // SSE ignores one leading UTF-8 BOM. Hold a possible prefix
+                // across chunks, and count those bytes only if it isn't a BOM.
+                const BOM: &[u8] = b"\xef\xbb\xbf";
+                if BOM.get(self.line.len()) == Some(&byte) {
+                    self.line.push(byte);
+                    if self.line.len() == BOM.len() {
+                        self.line.clear();
+                        self.stream_started = true;
+                    }
+                    continue;
+                }
+                self.stream_started = true;
+                self.size = self.line.len();
+            }
             if self.after_cr {
                 self.after_cr = false;
                 if byte == b'\n' {
@@ -615,4 +631,65 @@ pub(super) fn validated_sse_with_tools(
         yield Err(io::Error::other(failure.category()));
     };
     Body::from_stream(stream)
+}
+
+#[cfg(test)]
+mod decoder_tests {
+    use super::{MAX_EVENT_BYTES, SseDecoder};
+
+    #[test]
+    fn strips_one_leading_bom_across_chunks_only_at_stream_start() {
+        let mut decoder = SseDecoder::default();
+        assert!(
+            decoder
+                .next_event(&mut b"\xef".as_slice())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            decoder
+                .next_event(&mut b"\xbb".as_slice())
+                .unwrap()
+                .is_none()
+        );
+        let mut input = b"\xbfdata: first\r\n\r\n\xef\xbb\xbfdata: later\n\n".as_slice();
+        let event = decoder.next_event(&mut input).unwrap().unwrap();
+        assert_eq!(event.data.as_deref(), Some(b"first".as_slice()));
+        let event = decoder.next_event(&mut input).unwrap().unwrap();
+        assert!(event.data.is_none());
+
+        let mut decoder = SseDecoder::default();
+        let mut input = b"\xef\xbb\xbf\xef\xbb\xbfdata: double\n\n".as_slice();
+        assert!(
+            decoder
+                .next_event(&mut input)
+                .unwrap()
+                .unwrap()
+                .data
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn leading_bom_only_line_is_empty_and_partial_matches_are_not_discarded() {
+        let mut decoder = SseDecoder::default();
+        let mut input = b"\xef\xbb\xbf\r\n\r\n".as_slice();
+        assert!(decoder.next_event(&mut input).unwrap().is_none());
+
+        let mut decoder = SseDecoder::default();
+        let mut input = b"\xef\xbb\xbe: value\n\n".as_slice();
+        let event = decoder.next_event(&mut input).unwrap().unwrap();
+        assert_eq!(event.fields, b"\xef\xbb\xbe: value\n");
+    }
+
+    #[test]
+    fn leading_bom_does_not_change_event_byte_limit() {
+        let mut frame = b"\xef\xbb\xbfdata: ".to_vec();
+        let payload_len = MAX_EVENT_BYTES - b"data: \n\n".len();
+        frame.extend(std::iter::repeat_n(b'x', payload_len));
+        frame.extend_from_slice(b"\n\n");
+        let mut decoder = SseDecoder::default();
+        let event = decoder.next_event(&mut frame.as_slice()).unwrap().unwrap();
+        assert_eq!(event.data.unwrap().len(), payload_len);
+    }
 }
