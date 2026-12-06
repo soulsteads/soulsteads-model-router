@@ -385,7 +385,7 @@ pub(super) fn valid_chat(payload: &Value, model: &str) -> bool {
                                         })
                                     })
                                     && message.get("tool_calls").is_none_or(|calls| {
-                                        calls.as_array().is_some_and(|calls| {
+                                        calls.is_null() || calls.as_array().is_some_and(|calls| {
                                             calls.iter().all(|call| {
                                                 call.is_object()
                                                     && call
@@ -601,3 +601,7 @@ fn valid_embeddings(payload: &Value, model: &str, count: usize, base64: bool) ->
     }
     true
 }
+
+#[cfg(test)]
+#[path = "chat_null_tool_calls_test.rs"]
+mod chat_null_tool_calls_test;
