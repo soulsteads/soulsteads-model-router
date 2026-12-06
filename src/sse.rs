@@ -302,6 +302,9 @@ impl SseEvent {
 fn valid_chat_chunk(payload: &Value, model: &str) -> bool {
     valid_envelope(payload, model, false)
         && payload
+            .get("usage")
+            .is_none_or(|usage| usage.is_null() || valid_chat_usage(usage))
+        && payload
             .get("object")
             .is_none_or(|object| object.as_str() == Some("chat.completion.chunk"))
         && payload
