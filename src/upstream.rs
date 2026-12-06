@@ -128,6 +128,7 @@ pub(super) async fn forward_validated(
     affinity: Option<&[u8; 32]>,
     started: Instant,
     contract: ResponseContract,
+    mut selection: Option<&mut super::model_routing::Selection>,
 ) -> Result<(usize, OwnedSemaphorePermit, ValidatedBody), Response> {
     let mut tried = Vec::new();
     let mut last_failure: Option<UpstreamFailure> = None;
@@ -214,6 +215,13 @@ pub(super) async fn forward_validated(
         if let Some(key) = &candidate.key {
             outbound = outbound.bearer_auth(String::from_utf8_lossy(key).as_ref());
         }
+        let outbound = outbound.build();
+        // A permit and a valid outbound request are both necessary before a
+        // first request can commit its session pin. Nothing awaits here, and
+        // the pin lock is released before the HTTP client is polled.
+        if let (Ok(_), Some(selection)) = (&outbound, selection.as_deref_mut()) {
+            selection.admit(runtime)?;
+        }
         let mut http_status = None;
         let mut attempt = crate::audit::Attempt::new(runtime, idx);
         let attempt_started = tokio::time::Instant::now();
@@ -227,10 +235,11 @@ pub(super) async fn forward_validated(
             None
         };
         let send = async {
+            let outbound = outbound.map_err(|_| UpstreamFailure::Transport)?;
             if let Some(seconds) = first {
                 tokio::time::timeout_at(
                     attempt_started + Duration::from_secs(seconds).min(stream_hard_timeout),
-                    outbound.send(),
+                    runtime.client.execute(outbound),
                 )
                 .await
                 .map_err(|_| {
@@ -248,7 +257,7 @@ pub(super) async fn forward_validated(
                     }
                 })
             } else {
-                outbound.send().await.map_err(|error| {
+                runtime.client.execute(outbound).await.map_err(|error| {
                     if error.is_timeout() {
                         UpstreamFailure::Timeout
                     } else {
