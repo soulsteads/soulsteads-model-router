@@ -456,6 +456,9 @@ async fn responses_inner(
             if let Err(reason) = tool_projection.restore_response(&mut payload) {
                 return json_error(StatusCode::BAD_GATEWAY, "invalid_tool_output", reason);
             }
+            if let Some(outcome) = responses_json_backend_outcome(&payload) {
+                crate::audit::backend(outcome);
+            }
             runtime.route_completions[route_idx].fetch_add(1, Ordering::Relaxed);
             mark_success(&runtime, route_idx);
             drop((route_permit, class_permit));
@@ -626,12 +629,48 @@ pub(super) async fn embeddings(
     let ValidatedBody::Json(mut payload) = prepared else {
         unreachable!()
     };
+    if !embedding_dimensions_match(&payload, &request) {
+        return json_error(
+            StatusCode::BAD_GATEWAY,
+            "invalid_embedding_dimensions",
+            "Embedding vector length did not match requested dimensions",
+        );
+    }
     payload["model"] = Value::String(alias_name.into());
     runtime.route_completions[idx].fetch_add(1, Ordering::Relaxed);
     mark_success(&runtime, idx);
     info!(alias=crate::audit::label(alias_name),route=crate::audit::label(&runtime.policy.routes[idx].config.name),class=crate::audit::label(&credential.class),latency_ms=%started.elapsed().as_millis(),"embedding routed");
     drop((permit, class_permit));
     normalized_json(payload)
+}
+
+fn responses_json_backend_outcome(payload: &Value) -> Option<&'static str> {
+    match payload.get("status").and_then(Value::as_str) {
+        Some("incomplete") => Some("incomplete"),
+        Some("completed") => Some("complete"),
+        _ => None,
+    }
+}
+
+fn embedding_dimensions_match(response: &Value, request: &Value) -> bool {
+    let Some(expected) = request
+        .get("dimensions")
+        .and_then(Value::as_u64)
+        .filter(|dimensions| *dimensions > 0)
+    else {
+        return true;
+    };
+
+    response
+        .get("data")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter().all(|row| {
+                row.get("embedding")
+                    .and_then(Value::as_array)
+                    .is_some_and(|vector| u64::try_from(vector.len()).ok() == Some(expected))
+            })
+        })
 }
 
 fn normalized_json(payload: Value) -> Response {
@@ -644,4 +683,48 @@ fn normalized_json(payload: Value) -> Response {
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     result
+}
+
+#[cfg(test)]
+mod issue_regression_tests {
+    use super::{embedding_dimensions_match, responses_json_backend_outcome};
+    use serde_json::json;
+
+    #[test]
+    fn incomplete_json_responses_are_not_audited_as_complete() {
+        assert_eq!(
+            responses_json_backend_outcome(&json!({"status":"incomplete"})),
+            Some("incomplete")
+        );
+        assert_eq!(
+            responses_json_backend_outcome(&json!({"status":"completed"})),
+            Some("complete")
+        );
+        assert_eq!(
+            responses_json_backend_outcome(&json!({"status":"queued"})),
+            None
+        );
+    }
+
+    #[test]
+    fn requested_embedding_dimensions_are_enforced_only_for_valid_positive_integer() {
+        let response = json!({"data":[{"embedding":[0.1,0.2,0.3]}]});
+        assert!(embedding_dimensions_match(&response, &json!({})));
+        assert!(embedding_dimensions_match(
+            &response,
+            &json!({"dimensions":3})
+        ));
+        assert!(!embedding_dimensions_match(
+            &response,
+            &json!({"dimensions":2})
+        ));
+        assert!(embedding_dimensions_match(
+            &response,
+            &json!({"dimensions":0})
+        ));
+        assert!(embedding_dimensions_match(
+            &response,
+            &json!({"dimensions":2.5})
+        ));
+    }
 }
