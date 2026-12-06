@@ -176,6 +176,7 @@ impl ToolProjection {
         ToolStream {
             projection: self,
             custom_items: BTreeMap::new(),
+            function_items: BTreeMap::new(),
         }
     }
 }
@@ -184,6 +185,7 @@ pub(crate) struct ToolStream {
     projection: ToolProjection,
     // Only identities, never an unbounded accumulation of argument deltas.
     custom_items: BTreeMap<String, ()>,
+    function_items: BTreeMap<String, String>,
 }
 
 impl ToolStream {
@@ -224,6 +226,27 @@ impl ToolStream {
                         .filter(|s| s.len() <= 128)
                         .ok_or("invalid custom item ID")?;
                     self.custom_items.insert(id.to_owned(), ());
+                } else if let Some(name) = item["name"].as_str()
+                    && self
+                        .projection
+                        .bindings
+                        .get(name)
+                        .is_some_and(|b| b.namespace.is_some())
+                {
+                    let id = item["id"]
+                        .as_str()
+                        .filter(|id| id.len() <= 128)
+                        .ok_or("invalid namespaced function item ID")?;
+                    if let Some(previous) = self.function_items.get(id) {
+                        if previous != name {
+                            return Err("conflicting namespaced function item binding");
+                        }
+                    } else {
+                        if self.function_items.len() >= 128 {
+                            return Err("too many namespaced function calls");
+                        }
+                        self.function_items.insert(id.to_owned(), name.to_owned());
+                    }
                 }
             }
             self.projection
@@ -249,12 +272,18 @@ impl ToolStream {
                 event["input"] = json!(input);
             }
         } else if kind == "response.function_call_arguments.done" {
-            if let Some(binding) = event["name"]
+            if let Some(binding) = event["item_id"]
                 .as_str()
+                .and_then(|id| self.function_items.get(id))
                 .and_then(|name| self.projection.bindings.get(name))
-                .filter(|binding| binding.namespace.is_some() && !binding.custom)
             {
                 event["name"] = json!(binding.name);
+            } else if event["name"]
+                .as_str()
+                .and_then(|name| self.projection.bindings.get(name))
+                .is_some_and(|binding| binding.namespace.is_some())
+            {
+                return Err("missing namespaced function item binding");
             }
         } else if let Some(response) = event.get_mut("response") {
             self.projection.restore_response(response)?;
@@ -493,5 +522,32 @@ mod tests {
         let terminal = stream.restore(terminal).unwrap();
         assert!(terminal.ends_with(b"data: [DONE]\n\n"));
         assert_eq!(decode(terminal)["response"]["output"][0]["name"], "exec");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn arguments_done_keeps_the_item_function() {
+    let (p, _) = ToolProjection::catalog(vec![json!({"type":"namespace","name":"warehouse","tools":[{"type":"function","name":"lookup"},{"type":"function","name":"list"}]})]).unwrap();
+    let lookup = p
+        .local_name("lookup", Some("warehouse"))
+        .unwrap()
+        .to_owned();
+    let list = p.local_name("list", Some("warehouse")).unwrap().to_owned();
+    let mut stream = p.stream();
+    let add = json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"item1","call_id":"call1","name":lookup,"arguments":""}});
+    stream
+        .restore(format!("data: {add}\n\n").into_bytes())
+        .unwrap();
+    let done = json!({"type":"response.function_call_arguments.done","output_index":0,"item_id":"item1","name":list,"arguments":"{}"});
+    let bytes = stream
+        .restore(format!("data: {done}\n\n").into_bytes())
+        .unwrap();
+    {
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let event: Value =
+            serde_json::from_str(text.lines().find_map(|l| l.strip_prefix("data: ")).unwrap())
+                .unwrap();
+        assert_eq!(event["name"], "lookup");
     }
 }
