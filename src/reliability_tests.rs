@@ -111,9 +111,9 @@ async fn remediation_terminal_only_fails() {
 #[tokio::test]
 async fn remediation_choice_bearing_tool_and_length_streams_succeed() {
     for choice in [
-        json!({"error":null,"message":{"error":null},"delta":{"tool_calls":[{"index":0,"id":"call_echo","type":"function","function":{"name":"echo","arguments":"{\"error\":\"model-generated\"}"}}]},"finish_reason":"tool_calls"}),
-        json!({"delta":{},"finish_reason":"length"}),
-        json!({"delta":{"content":"{\"error\":\"model-generated\"}"}}),
+        json!({"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_echo","type":"function","function":{"name":"echo","arguments":"{\"error\":\"model-generated\"}"}}]},"finish_reason":"tool_calls"}),
+        json!({"index":0,"delta":{},"finish_reason":"length"}),
+        json!({"index":0,"delta":{"content":"{\"error\":\"model-generated\"}"},"finish_reason":"stop"}),
     ] {
         let bytes = format!("data:{}\n\ndata:[DONE]\n\n", json!({"choices":[choice]}));
         let routes = vec![
@@ -134,6 +134,27 @@ async fn remediation_choice_bearing_tool_and_length_streams_succeed() {
         assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 1);
         assert_eq!(runtime.upstream_errors.load(Ordering::Relaxed), 0);
     }
+}
+
+#[tokio::test]
+async fn managed_chat_stream_requires_all_requested_choices_before_done() {
+    let bytes = format!(
+        "data:{}\n\ndata:[DONE]\n\n",
+        json!({"choices":[{"index":0,"delta":{"content":"one"},"finish_reason":"stop"}]})
+    );
+    let routes = vec![
+        mock_http(
+            StatusCode::OK,
+            "text/event-stream",
+            Bytes::from(bytes),
+            true,
+        )
+        .await,
+    ];
+    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let response = invoke(runtime, headers, "chat", json!({"stream":true,"n":2})).await;
+    let body = axum::body::to_bytes(response.into_body(), 4096).await;
+    assert!(body.is_err(), "one choice must not satisfy n=2");
 }
 
 struct MockRoute {
@@ -405,7 +426,7 @@ async fn terminal_sse_releases_permits_before_delivery_without_eof() {
         mock_http(
             StatusCode::OK,
             "text/event-stream",
-            Bytes::from_static(b"data:{\"choices\":[{\"delta\":{}}]}\n\ndata: [DONE]\n\n"),
+            Bytes::from_static(b"data:{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
             true,
         )
         .await,
@@ -442,7 +463,7 @@ async fn sse_framing_and_errors_are_validated_without_replay() {
     for (bytes, valid) in [
         ("data:[DONE]\r\n\r\n", false),
         (
-            "data: {\r\ndata:\"model\":\"fixture\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\r\n\r\ndata:[DONE]\r\n\r\n",
+            "data: {\r\ndata:\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\r\n\r\ndata:[DONE]\r\n\r\n",
             true,
         ),
         (

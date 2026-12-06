@@ -137,3 +137,62 @@ fn every_contiguous_chat_choice_must_finish_before_done() {
 
     assert!(result.is_ok());
 }
+
+#[test]
+fn requested_choice_count_must_be_complete_before_done() {
+    let payload = json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "model",
+        "choices": [
+            {"index": 0, "delta": {}, "finish_reason": "stop"},
+            {"index": 1, "delta": {}, "finish_reason": "stop"}
+        ]
+    });
+    let mut tools = ChatToolFragments {
+        expected_choices: Some(2),
+        ..ChatToolFragments::default()
+    };
+    tools.absorb(&payload).unwrap();
+    let event = SseEvent {
+        data: Some(b"[DONE]".to_vec()),
+        fields: Vec::new(),
+        event: None,
+    };
+
+    let result = normalize_event(
+        event, "alias", "model", false, false, &mut false, &mut tools,
+    );
+
+    assert!(result.is_ok());
+}
+
+#[test]
+fn done_is_rejected_when_requested_choice_is_missing() {
+    let payload = json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "model",
+        "choices": [
+            {"index": 0, "delta": {}, "finish_reason": "stop"}
+        ]
+    });
+    let mut tools = ChatToolFragments {
+        expected_choices: Some(2),
+        ..ChatToolFragments::default()
+    };
+    tools.absorb(&payload).unwrap();
+    let event = SseEvent {
+        data: Some(b"[DONE]".to_vec()),
+        fields: Vec::new(),
+        event: None,
+    };
+
+    let result = normalize_event(
+        event, "alias", "model", false, false, &mut false, &mut tools,
+    );
+
+    assert!(result.is_err());
+}
