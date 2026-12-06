@@ -287,6 +287,7 @@ pub(super) async fn forward_validated(
                                 response,
                                 clock,
                                 handed_off: tokio::time::Instant::now(),
+                                expected_choices: request["n"].as_u64().unwrap_or(1),
                             }),
                         ));
                     }

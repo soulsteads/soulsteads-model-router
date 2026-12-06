@@ -8,7 +8,7 @@ fn hard_deadline_policy() -> Value {
     json!({"class_timeout_budgets":{"test":{"attempt_seconds":1,"total_seconds":2}}})
 }
 
-const PRODUCTIVE: &[u8] = b"data:{\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\ndata:{\"choices\":[{\"delta\":{\"content\":\"two\"}}]}\n\ndata:[DONE]\n\n";
+const PRODUCTIVE: &[u8] = b"data:{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"one\"}}]}\n\ndata:{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"two\"},\"finish_reason\":\"stop\"}]}\n\ndata:[DONE]\n\n";
 
 #[tokio::test]
 async fn progress_backpressure_pause_is_not_idle_but_hard_limit_still_applies() {

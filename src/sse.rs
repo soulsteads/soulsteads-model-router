@@ -41,6 +41,7 @@ pub(super) struct PreparedStream {
     pub response: reqwest::Response,
     pub clock: Option<ProgressClock>,
     pub handed_off: tokio::time::Instant,
+    pub expected_choices: u64,
 }
 
 pub(super) struct ProgressClock {
@@ -105,6 +106,7 @@ struct ChatToolFragments {
     calls: std::collections::BTreeMap<(u64, u64), Value>,
     choices: std::collections::BTreeSet<u64>,
     finished_choices: std::collections::BTreeSet<u64>,
+    expected_choices: Option<u64>,
 }
 
 impl ChatToolFragments {
@@ -171,16 +173,35 @@ impl ChatToolFragments {
         Ok(())
     }
     fn complete(&self, model: &str) -> bool {
-        self.calls.values().all(|call| valid_chat(&json!({"model":model,"choices":[{"message":{"role":"assistant","tool_calls":[call]}}]}),model))
+        self.calls.iter().all(|((choice_index, _), call)| {
+            valid_chat(
+                &json!({
+                    "model": model,
+                    "choices": [{
+                        "index": choice_index,
+                        "message": {"role": "assistant", "tool_calls": [call]}
+                    }]
+                }),
+                model,
+            )
+        })
     }
     fn choices_complete(&self) -> bool {
-        !self.choices.is_empty()
-            && self.choices == self.finished_choices
-            && self
-                .choices
-                .iter()
-                .next_back()
-                .is_some_and(|max| self.choices.len() == *max as usize + 1)
+        if let Some(expected) = self.expected_choices {
+            expected > 0
+                && u64::try_from(self.choices.len()).ok() == Some(expected)
+                && self.choices == self.finished_choices
+                && self.choices.first() == Some(&0)
+                && self.choices.last() == Some(&(expected - 1))
+        } else {
+            !self.choices.is_empty()
+                && self.choices == self.finished_choices
+                && self
+                    .choices
+                    .iter()
+                    .next_back()
+                    .is_some_and(|max| self.choices.len() == *max as usize + 1)
+        }
     }
 }
 
@@ -510,11 +531,12 @@ pub(super) fn validated_sse_with_tools(
     let stream = async_stream::stream! {
         let mut permits = Some((route_permit, class_permit));
         let mut clock = prepared.clock;
+        let expected_choices = prepared.expected_choices;
         if let Some(clock) = &mut clock { clock.pause(prepared.handed_off.elapsed()); }
         let mut upstream = Some(Box::pin(prepared.response.bytes_stream()));
         let mut decoder = SseDecoder::default();
         let mut saw_completed = false;
-        let mut tools = ChatToolFragments::default();
+        let mut tools = ChatToolFragments { expected_choices: Some(expected_choices), ..ChatToolFragments::default() };
         let mut saw_chat_choices = false;
         let mut projection = projection.map(|p| p.stream());
         let failure = 'upstream: loop {

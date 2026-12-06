@@ -170,7 +170,7 @@ async fn decision_handler(
                 "data:{}\n\ndata:[DONE]\n\n",
                 json!({
                     "model":request["model"],
-                    "choices":[{"delta":{"content":"target served"}}]
+                    "choices":[{"index":0,"delta":{"content":"target served"},"finish_reason":"stop"}]
                 })
             )
         };
