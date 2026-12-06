@@ -989,6 +989,85 @@ async fn oversized_nonstream_body_is_bounded_and_fails_over() {
 }
 
 #[tokio::test]
+async fn managed_embedding_replies_fill_missing_object_tags() {
+    for (omit_list, omit_item, base64) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let vector = if base64 {
+            json!("zczMPc3MTD4=")
+        } else {
+            json!([0.1, 0.2])
+        };
+        // Keep the upstream order, even when it differs from input order.
+        let mut expected = json!({
+            "object":"list", "model":"test",
+            "data":[
+                {"object":"embedding", "index":1, "embedding":vector},
+                {"object":"embedding", "index":0, "embedding":vector}
+            ]
+        });
+        if !base64 {
+            expected["usage"] = json!({"prompt_tokens":4, "total_tokens":4});
+        }
+        let mut upstream = expected.clone();
+        upstream["model"] = json!("fixture");
+        if omit_list {
+            upstream.as_object_mut().unwrap().remove("object");
+        }
+        if omit_item {
+            upstream["data"][1]
+                .as_object_mut()
+                .unwrap()
+                .remove("object");
+        }
+        let routes = [mock_route(upstream).await];
+        let (_dir, runtime, headers) = fixture(&routes, "embedding");
+        let encoding = if base64 { "base64" } else { "float" };
+        let response = invoke(
+            runtime.clone(),
+            headers,
+            "embedding",
+            json!({"encoding_format":encoding}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+        assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+        assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test]
+async fn managed_embedding_replies_fail_over_on_incorrect_object_tags() {
+    let valid = json!({
+        "object":"list", "model":"fixture",
+        "data":[
+            {"object":"embedding", "index":0, "embedding":[0.1]},
+            {"object":"embedding", "index":1, "embedding":[0.2]}
+        ]
+    });
+    for path in ["/object", "/data/1/object"] {
+        for invalid in [json!("wrong"), Value::Null] {
+            let mut primary = valid.clone();
+            *primary.pointer_mut(path).unwrap() = invalid;
+            let routes = [mock_route(primary).await, mock_route(valid.clone()).await];
+            let (_dir, runtime, headers) = fixture(&routes, "embedding");
+            let response = invoke(runtime.clone(), headers, "embedding", json!({})).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+            assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+            assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
+            assert_eq!(runtime.route_completions[1].load(Ordering::Relaxed), 1);
+        }
+    }
+}
+
+#[tokio::test]
 async fn managed_embedding_usage_is_checked_on_loopback() {
     for (usage, expected_status) in [
         (None, StatusCode::OK),
