@@ -1,5 +1,109 @@
 use super::*;
 
+fn managed_contract_choice(index: u64, content: &str) -> Value {
+    json!({"index":index,"message":{"role":"assistant","content":content},"finish_reason":"stop"})
+}
+
+#[tokio::test]
+async fn reported_chat_contract_requires_requested_choice_count() {
+    let primary = json!({"model":"fixture","choices":[managed_contract_choice(0, "partial")]});
+    let fallback = json!({"model":"fixture","choices":[managed_contract_choice(1, "second"), managed_contract_choice(0, "first")]});
+    let routes = [mock_route(primary.clone()).await];
+    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let response = invoke(runtime, headers, "chat", json!({})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let routes = [mock_route(primary).await, mock_route(fallback).await];
+    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let response = invoke(runtime, headers, "chat", json!({"n":2})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["choices"].as_array().unwrap().len(), 2);
+    assert_eq!(body["choices"][0]["index"], 1);
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+    assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn reported_chat_contract_requires_exact_choice_indexes() {
+    for bad_indexes in [[0, 0], [0, 2]] {
+        let primary = json!({"model":"fixture","choices":bad_indexes.map(|i| managed_contract_choice(i, "invalid"))});
+        let routes = [mock_route(primary).await];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(runtime, headers, "chat", json!({"n":2})).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_GATEWAY,
+            "{bad_indexes:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reported_chat_contract_rejects_invalid_json_usage() {
+    let valid = json!({"prompt_tokens":2,"completion_tokens":3,"total_tokens":5,"prompt_tokens_details":{"cached_tokens":1}});
+    for invalid in [
+        json!({"prompt_tokens":"unknown","completion_tokens":3,"total_tokens":5}),
+        json!({"prompt_tokens":2,"completion_tokens":-1,"total_tokens":5}),
+        json!({"prompt_tokens":2,"completion_tokens":3}),
+        json!([]),
+    ] {
+        let primary = json!({"model":"fixture","choices":[managed_contract_choice(0,"primary")],"usage":invalid});
+        let fallback = json!({"model":"fixture","choices":[managed_contract_choice(0,"fallback")],"usage":valid});
+        let routes = [mock_route(primary).await, mock_route(fallback).await];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(runtime, headers, "chat", json!({})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["usage"], valid);
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test]
+async fn reported_chat_contract_validates_usage_after_sse_output() {
+    let good = json!({"prompt_tokens":2,"completion_tokens":0,"total_tokens":2});
+    for (usage, accepted) in [
+        (good, true),
+        (
+            json!({"prompt_tokens":"unknown","completion_tokens":0,"total_tokens":2}),
+            false,
+        ),
+        (Value::Null, false),
+    ] {
+        let bytes = format!(
+            "data:{}\n\ndata:{}\n\ndata:[DONE]\n\n",
+            json!({"choices":[{"index":0,"delta":{"content":"one"},"finish_reason":"stop"}],"usage":null}),
+            json!({"choices":[],"usage":usage})
+        );
+        let routes = [mock_http(StatusCode::OK,"text/event-stream",Bytes::from(bytes),true).await,
+            mock_route(json!({"model":"fixture","choices":[managed_contract_choice(0,"unexpected fallback")]})).await];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(
+            runtime,
+            headers,
+            "chat",
+            json!({"stream":true,"stream_options":{"include_usage":true}}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await;
+        assert_eq!(body.is_ok(), accepted, "{usage}");
+        if let Ok(body) = body {
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("\"completion_tokens\":0"));
+            assert!(text.contains("[DONE]"));
+        }
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
+    }
+}
+
 #[path = "stream_progress_integration_tests.rs"]
 mod stream_progress_integration_tests;
 

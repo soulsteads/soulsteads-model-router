@@ -25,7 +25,7 @@ async fn audit_sse_first_meaningful_not_role_heartbeat_and_usage_reused() {
         let mut tools=ChatToolFragments::default();let mut completed=false;
         let mut normalize=|value:Value| normalize_event(SseEvent{fields:Vec::new(),event:None,data:Some(value.to_string().into_bytes())},"alias","backend",false,false,&mut completed,&mut tools).unwrap();
         normalize(json!({"choices":[{"delta":{"role":"assistant","content":""}}]}));
-        normalize(json!({"choices":[],"usage":{"prompt_tokens":8}}));
+        normalize(json!({"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":0,"total_tokens":8}}));
         assert!(!std::str::from_utf8(&capture.0.lock().unwrap()).unwrap().contains("request first output"));
         normalize(json!({"choices":[{"delta":{"reasoning_content":"PRIVATE_REASONING"}}]}));
         normalize(json!({"choices":[{"delta":{"content":"PRIVATE_TEXT"}}]}));

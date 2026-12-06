@@ -10,7 +10,7 @@ fn validated_progress_classification_excludes_decoys_and_snapshots() {
         ),
         (
             false,
-            json!({"choices":[],"usage":{"output_tokens":1}}),
+            json!({"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":1,"total_tokens":1}}),
             false,
         ),
         (false, json!({"choices":[{"delta":{"content":"x"}}]}), true),
