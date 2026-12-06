@@ -140,27 +140,6 @@ pub(crate) async fn policy_target(
             None,
         ),
     };
-    if let Some(key) = session {
-        // A concurrent request may install a pin while the judge is awaited.
-        // Check the winner under the same lock before any target dispatch.
-        let mut pins = runtime.pins.lock().unwrap();
-        let now = Instant::now();
-        pins.put_if_absent(
-            key,
-            crate::session_pin::owner_id(&credential.config.name),
-            &target,
-            now,
-        );
-        if pins.get(&key, now).as_deref() != Some(target.as_str()) {
-            info!(
-                policy = crate::audit::label(requested),
-                refused = "pin_conflict",
-                session = session_id.as_deref(),
-                "routing policy refused"
-            );
-            return Err(failure(StatusCode::CONFLICT, "pin_conflict"));
-        }
-    }
     // Internal, unstable measurement record: see docs/ROUTING.md "Decision records".
     info!(
         policy = crate::audit::label(requested),
@@ -189,6 +168,10 @@ pub(crate) async fn policy_target(
         mode: policy.mode,
         version: policy.version.clone(),
         hash: policy_hash(&runtime.policy.config, requested),
+        pin: session,
+        pin_owner: crate::session_pin::owner_id(&credential.config.name),
+        policy: requested.to_owned(),
+        session_id: session_id.clone(),
     }))
 }
 /// When every target this credential may use is a local route and the request itself cannot
@@ -307,6 +290,27 @@ async fn decide(
 }
 
 impl Selection {
+    pub(crate) fn admit(&mut self, runtime: &Runtime) -> Result<(), Response> {
+        let Some(key) = self.pin.take() else {
+            return Ok(());
+        };
+        // Commit atomically at the last local validation boundary. Never hold
+        // this lock while dispatching the request upstream.
+        let mut pins = runtime.pins.lock().unwrap();
+        let now = Instant::now();
+        pins.put_if_absent(key, self.pin_owner, &self.target, now);
+        if pins.get(&key, now).as_deref() != Some(self.target.as_str()) {
+            info!(
+                policy = crate::audit::label(&self.policy),
+                refused = "pin_conflict",
+                session = self.session_id.as_deref(),
+                "routing policy refused"
+            );
+            return Err(failure(StatusCode::CONFLICT, "pin_conflict"));
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn reason(&self) -> &'static str {
         self.reason
@@ -320,6 +324,10 @@ pub(crate) struct Selection {
     mode: config::RoutingMode,
     version: Option<String>,
     hash: String,
+    pin: Option<crate::session_pin::PinKey>,
+    pin_owner: [u8; 8],
+    policy: String,
+    session_id: Option<String>,
 }
 pub(crate) fn policy_hash(config: &config::Config, name: &str) -> String {
     let projection = json!({"schema":1,"alias":name,
@@ -411,6 +419,10 @@ mod provenance_tests {
             mode: config::RoutingMode::Active,
             version: Some("v".repeat(64)),
             hash: "a".repeat(64),
+            pin: None,
+            pin_owner: [0; 8],
+            policy: String::new(),
+            session_id: None,
         };
         let upstream = || {
             let mut response = Response::new(Body::empty());
