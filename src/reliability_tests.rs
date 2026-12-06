@@ -232,6 +232,137 @@ async fn remediation_stream_errors_and_premature_done_fail_without_replay() {
 }
 
 #[tokio::test]
+async fn managed_chat_finish_reason_rejects_unknown_and_empty_reasons() {
+    check_managed_chat_finish_reasons(false).await;
+}
+
+#[tokio::test]
+async fn managed_chat_finish_reason_rejects_reopened_choices() {
+    check_managed_chat_finish_reasons(true).await;
+}
+
+async fn check_managed_chat_finish_reasons(reopened: bool) {
+    let frame = |choice: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({"model":"fixture", "choices":[choice]})
+        )
+    };
+    for (case, before_rejected, rejected, expect_error) in [
+        (
+            "unknown",
+            None,
+            json!({"index":0,"delta":{},"finish_reason":"unknown-reason"}),
+            true,
+        ),
+        (
+            "empty",
+            None,
+            json!({"index":0,"delta":{},"finish_reason":""}),
+            true,
+        ),
+        (
+            "wrong type",
+            None,
+            json!({"index":0,"delta":{},"finish_reason":false}),
+            true,
+        ),
+        (
+            "reopened",
+            Some("stop"),
+            json!({"index":0,"delta":{"content":"late-delta"},"finish_reason":null}),
+            true,
+        ),
+        (
+            "finished twice",
+            Some("stop"),
+            json!({"index":0,"delta":{},"finish_reason":"stop"}),
+            true,
+        ),
+        (
+            "stop",
+            None,
+            json!({"index":0,"delta":{},"finish_reason":"stop"}),
+            false,
+        ),
+        (
+            "length",
+            None,
+            json!({"index":0,"delta":{},"finish_reason":"length"}),
+            false,
+        ),
+        (
+            "content_filter",
+            None,
+            json!({"index":0,"delta":{},"finish_reason":"content_filter"}),
+            false,
+        ),
+    ] {
+        if reopened != before_rejected.is_some() {
+            continue;
+        }
+        let first = json!({"index":0,"delta":{"content":"first-delta"},"finish_reason":null});
+        let mut upstream = frame(first);
+        if let Some(reason) = before_rejected {
+            upstream.push_str(&frame(json!({"index":0,"delta":{},"finish_reason":reason})));
+        }
+        upstream.push_str(&frame(rejected));
+        upstream.push_str("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":5}}\n\ndata: [DONE]\n\n");
+        let routes = [
+            mock_http(
+                StatusCode::OK,
+                "text/event-stream",
+                Bytes::from(upstream),
+                true,
+            )
+            .await,
+            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"replayed"}}]}))
+                .await,
+        ];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(runtime.clone(), headers, "chat", json!({"stream":true})).await;
+        assert_eq!(response.status(), StatusCode::OK, "{case}");
+        let mut stream = response.into_body().into_data_stream();
+        let mut frames = Vec::new();
+        let mut failed = false;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .unwrap()
+        {
+            match chunk {
+                Ok(chunk) => frames.push(String::from_utf8(chunk.to_vec()).unwrap()),
+                Err(_) => failed = true,
+            }
+        }
+        assert!(frames[0].contains("first-delta"), "{case}");
+        assert_eq!(failed, expect_error, "{case}");
+        assert_eq!(
+            frames.iter().any(|frame| frame.contains("[DONE]")),
+            !expect_error,
+            "{case}"
+        );
+        assert_eq!(
+            frames.len(),
+            if expect_error {
+                1 + usize::from(before_rejected.is_some())
+            } else {
+                4
+            },
+            "{case}"
+        );
+        assert_eq!(
+            runtime.route_completions[0].load(Ordering::Relaxed),
+            u64::from(!expect_error)
+        );
+        assert_eq!(
+            runtime.upstream_errors.load(Ordering::Relaxed),
+            u64::from(expect_error)
+        );
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
 async fn remediation_terminal_only_fails() {
     let routes = vec![
         mock_http(
