@@ -483,13 +483,30 @@ pub(super) fn responses_semantic_error(payload: &Value) -> bool {
     visit(payload, 0)
 }
 
+fn valid_incomplete_details(payload: &Value) -> bool {
+    payload.get("incomplete_details").is_none_or(|details| {
+        details.is_null()
+            || details.as_object().is_some_and(|details| {
+                details.get("reason").is_none_or(|reason| {
+                    reason.is_null()
+                        || matches!(
+                            reason.as_str(),
+                            Some("max_output_tokens" | "content_filter")
+                        )
+                })
+            })
+    })
+}
+
 pub(super) fn valid_responses(payload: &Value, model: &str, require_output: bool) -> bool {
     valid_envelope(payload, model, true)
         && !responses_semantic_error(payload)
         && payload.get("object").and_then(Value::as_str) == Some("response")
-        && payload
-            .get("status")
-            .is_some_and(|status| matches!(status.as_str(), Some("completed" | "incomplete")))
+        && match payload.get("status").and_then(Value::as_str) {
+            Some("completed") => true,
+            Some("incomplete") => valid_incomplete_details(payload),
+            _ => false,
+        }
         && match payload.get("output") {
             None => !require_output,
             Some(output) => output.as_array().is_some_and(|items| {

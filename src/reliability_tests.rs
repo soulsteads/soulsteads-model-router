@@ -727,6 +727,90 @@ async fn total_deadline_covers_body_reads_for_every_endpoint() {
     }
 }
 
+fn incomplete_response(details: Value) -> Value {
+    json!({"object":"response", "model":"fixture", "status":"incomplete",
+        "output":[], "incomplete_details":details})
+}
+
+#[tokio::test]
+async fn managed_responses_incomplete_reason_json_falls_back_on_unknown_reason() {
+    let routes = [
+        mock_route(incomplete_response(json!({"reason":"unknown_reason"}))).await,
+        mock_route(incomplete_response(json!({"reason":"content_filter"}))).await,
+    ];
+    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let response = invoke(runtime.clone(), headers, "responses", json!({})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["status"], "incomplete");
+    assert_eq!(body["incomplete_details"]["reason"], "content_filter");
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+    assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+    assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn managed_responses_incomplete_reason_sse_checks_reported_reason() {
+    for (details, valid) in [
+        (json!({"reason":"unknown_reason"}), false),
+        (json!({"reason":42}), false),
+        (json!("max_output_tokens"), false),
+        (json!({"reason":"max_output_tokens"}), true),
+        (json!({"reason":"content_filter"}), true),
+        (json!({"reason":null}), true),
+        (json!({}), true),
+        (Value::Null, true),
+    ] {
+        let prefix = json!({"type":"response.output_text.delta", "delta":"visible-prefix"});
+        let terminal =
+            json!({"type":"response.incomplete", "response":incomplete_response(details.clone())});
+        let upstream = format!("data: {prefix}\n\ndata: {terminal}\n\n");
+        let routes = [
+            mock_http(
+                StatusCode::OK,
+                "text/event-stream",
+                Bytes::from(upstream),
+                true,
+            )
+            .await,
+            mock_route(incomplete_response(Value::Null)).await,
+        ];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(
+            runtime.clone(),
+            headers,
+            "responses",
+            json!({"stream":true}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        let mut text = String::new();
+        let mut errors = 0;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .unwrap()
+        {
+            match chunk {
+                Ok(chunk) => text.push_str(std::str::from_utf8(&chunk).unwrap()),
+                Err(_) => errors += 1,
+            }
+        }
+        assert!(text.contains("visible-prefix"));
+        assert_eq!(errors, u64::from(!valid), "{details}");
+        assert_eq!(text.contains("\"response.incomplete\""), valid, "{details}");
+        assert_eq!(
+            runtime.route_completions[0].load(Ordering::Relaxed),
+            u64::from(valid)
+        );
+        assert_eq!(runtime.upstream_errors.load(Ordering::Relaxed), errors);
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
+    }
+}
+
 #[tokio::test]
 async fn oversized_nonstream_body_is_bounded_and_fails_over() {
     let routes = vec![
