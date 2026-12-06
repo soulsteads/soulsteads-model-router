@@ -402,13 +402,19 @@ fn valid_chat_chunk(payload: &Value, model: &str) -> bool {
             })
 }
 
+#[derive(Default)]
+struct ResponseStreamState {
+    id: Option<String>,
+    saw_completed: bool,
+}
+
 fn normalize_event(
     event: SseEvent,
     alias: &str,
     model: &str,
     responses: bool,
     needs_tail: bool,
-    saw_completed: &mut bool,
+    response_state: &mut ResponseStreamState,
     tools: &mut ChatToolFragments,
 ) -> Result<(Vec<u8>, bool, bool, bool), &'static str> {
     if matches!(
@@ -452,6 +458,16 @@ fn normalize_event(
         {
             return Err("Upstream Responses event failed");
         }
+        // Track response envelope IDs, not item or tool call IDs. Omitting an
+        // ID does not reset the identity established by an earlier event.
+        if let Some(id) = value.get("response").and_then(|r| r.get("id")) {
+            let id = id.as_str().ok_or("Invalid Responses ID")?;
+            match response_state.id.as_deref() {
+                Some(previous) if previous != id => return Err("Responses ID changed"),
+                Some(_) => {}
+                None => response_state.id = Some(id.to_owned()),
+            }
+        }
         for key in ["item", "part", "message"] {
             if value
                 .get(key)
@@ -467,7 +483,7 @@ fn normalize_event(
                 .get("response")
                 .ok_or("Missing terminal Responses object")?;
             let valid_terminal = if kind == "response.done" {
-                *saw_completed
+                response_state.saw_completed
                     && valid_envelope(response, model, true)
                     && response.get("object").and_then(Value::as_str) == Some("response")
             } else {
@@ -483,12 +499,12 @@ fn normalize_event(
                 return Err("Invalid terminal Responses object");
             }
             if kind == "response.done" {
-                if !needs_tail || !*saw_completed {
+                if !needs_tail || !response_state.saw_completed {
                     return Err("Responses tail out of order");
                 }
                 terminal = true;
             } else {
-                *saw_completed = true;
+                response_state.saw_completed = true;
                 terminal = !needs_tail;
             }
         }
@@ -577,7 +593,7 @@ pub(super) fn validated_sse_with_tools(
         if let Some(clock) = &mut clock { clock.pause(prepared.handed_off.elapsed()); }
         let mut upstream = Some(Box::pin(prepared.response.bytes_stream()));
         let mut decoder = SseDecoder::default();
-        let mut saw_completed = false;
+        let mut response_state = ResponseStreamState::default();
         let mut tools = ChatToolFragments { expected_choices: Some(expected_choices), ..ChatToolFragments::default() };
         let mut saw_chat_choices = false;
         let mut projection = projection.map(|p| p.stream());
@@ -602,7 +618,7 @@ pub(super) fn validated_sse_with_tools(
                     Ok(None) => break,
                     Err(error) => break 'upstream StreamFailure::Invalid(error),
                 };
-                match normalize_event(event, &alias, &model, responses, needs_tail, &mut saw_completed, &mut tools) {
+                match normalize_event(event, &alias, &model, responses, needs_tail, &mut response_state, &mut tools) {
                     Ok((bytes, terminal, choice_bearing, progress)) => {
                         let bytes = match projection.as_mut().map(|p| p.restore(bytes.clone())) {
                             Some(Ok(bytes)) => bytes,

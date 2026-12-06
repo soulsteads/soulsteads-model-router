@@ -71,7 +71,7 @@ fn validated_progress_classification_excludes_decoys_and_snapshots() {
             "backend",
             responses,
             false,
-            &mut false,
+            &mut ResponseStreamState::default(),
             &mut ChatToolFragments::default(),
         )
         .unwrap();
@@ -87,7 +87,7 @@ fn validated_progress_classification_excludes_decoys_and_snapshots() {
         "backend",
         false,
         false,
-        &mut false,
+        &mut ResponseStreamState::default(),
         &mut ChatToolFragments::default(),
     )
     .unwrap();
@@ -104,7 +104,7 @@ fn validated_progress_classification_excludes_decoys_and_snapshots() {
             "backend",
             false,
             false,
-            &mut false,
+            &mut ResponseStreamState::default(),
             &mut ChatToolFragments::default()
         )
         .is_err()
@@ -125,7 +125,7 @@ fn partial_event_bytes_are_not_validated_progress() {
             "backend",
             false,
             false,
-            &mut false,
+            &mut ResponseStreamState::default(),
             &mut ChatToolFragments::default()
         )
         .unwrap()

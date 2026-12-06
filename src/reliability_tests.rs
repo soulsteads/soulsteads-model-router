@@ -1499,6 +1499,85 @@ fn response_tool_identity_is_continuable() {
 }
 
 #[tokio::test]
+async fn managed_responses_stream_keeps_one_response_id() {
+    let original = "resp_fixture_original";
+    let changed = "resp_fixture_changed";
+    for (status, terminal_id) in [
+        ("completed", changed),
+        ("incomplete", changed),
+        ("completed", original),
+        ("incomplete", original),
+    ] {
+        let created = json!({"type":"response.created", "response":{
+            "id":original, "object":"response", "model":"fixture", "status":"in_progress", "output":[]
+        }});
+        let delta = json!({"type":"response.output_text.delta", "item_id":"msg_fixture", "output_index":0,
+            "content_index":0, "delta":"visible-prefix"});
+        let mut terminal = json!({"type":format!("response.{status}"), "response":{
+            "id":terminal_id, "object":"response", "model":"fixture", "status":status, "output":[]
+        }});
+        if status == "incomplete" {
+            terminal["response"]["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        }
+        let upstream = format!("data: {created}\n\ndata: {delta}\n\ndata: {terminal}\n\n");
+        let routes = [
+            mock_http(
+                StatusCode::OK,
+                "text/event-stream",
+                Bytes::from(upstream),
+                true,
+            )
+            .await,
+            mock_route(
+                json!({"object":"response","model":"fixture","status":"completed","output":[]}),
+            )
+            .await,
+        ];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(
+            runtime.clone(),
+            headers,
+            "responses",
+            json!({"stream":true}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        let mut chunks = Vec::new();
+        let mut errors = 0;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .unwrap()
+        {
+            match chunk {
+                Ok(chunk) => chunks.push(String::from_utf8(chunk.to_vec()).unwrap()),
+                Err(error) => {
+                    assert!(!error.to_string().contains(changed));
+                    errors += 1;
+                }
+            }
+        }
+        let invalid = terminal_id != original;
+        assert_eq!(errors, u64::from(invalid), "{status}");
+        assert_eq!(chunks.len(), if invalid { 2 } else { 3 }, "{status}");
+        assert!(chunks[0].contains(original));
+        assert!(chunks[1].contains("visible-prefix"));
+        assert!(chunks.iter().all(|chunk| !chunk.contains(changed)));
+        if !invalid {
+            assert!(
+                chunks[2].contains(&format!("response.{status}")) && chunks[2].contains(original)
+            );
+        }
+        assert_eq!(
+            runtime.route_completions[0].load(Ordering::Relaxed),
+            u64::from(!invalid)
+        );
+        assert_eq!(runtime.upstream_errors.load(Ordering::Relaxed), errors);
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
 async fn responses_event_content_errors_are_rejected_before_exposure() {
     let bad = json!({"type":"message","content":[{"type":"output_text","error":{"message":"private-nested-event"}}]});
     for event in [
