@@ -265,7 +265,10 @@ pub(super) async fn forward_validated(
                         .headers()
                         .get(header::CONTENT_TYPE)
                         .and_then(|value| value.to_str().ok())
-                        .is_some_and(|value| value.starts_with("text/event-stream"))
+                        .is_some_and(|value| {
+                            let media_type = value.split_once(';').map_or(value, |(kind, _)| kind);
+                            media_type.trim().eq_ignore_ascii_case("text/event-stream")
+                        })
                     {
                         attempt.finish("stream_headers", http_status);
                         crate::audit::backend("unavailable");
