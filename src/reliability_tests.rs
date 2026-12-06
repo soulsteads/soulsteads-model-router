@@ -1,5 +1,45 @@
 use super::*;
 
+#[tokio::test]
+async fn reported_finish_reason_requires_a_recognized_json_value() {
+    let reply = |text, reason: Option<Value>| {
+        let mut choice = json!({"index":0,"message":{"role":"assistant","content":text}});
+        if let Some(reason) = reason {
+            choice["finish_reason"] = reason;
+        }
+        json!({"model":"fixture","choices":[choice]})
+    };
+    for reason in [
+        None,
+        Some(Value::Null),
+        Some(json!("unexpected")),
+        Some(json!(17)),
+    ] {
+        let routes = [
+            mock_route(reply("primary", reason.clone())).await,
+            mock_route(reply("fallback", Some(json!("length")))).await,
+        ];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(runtime, headers, "chat", json!({})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body["choices"][0]["message"]["content"], "fallback",
+            "{reason:?}"
+        );
+        assert_eq!(body["choices"][0]["finish_reason"], "length");
+        assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+    }
+    let routes = [mock_route(reply("invalid", Some(Value::Null))).await];
+    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let response = invoke(runtime, headers, "chat", json!({})).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+}
+
 fn managed_contract_choice(index: u64, content: &str) -> Value {
     json!({"index":index,"message":{"role":"assistant","content":content},"finish_reason":"stop"})
 }
@@ -113,12 +153,12 @@ mod qualification_load_tests;
 #[tokio::test]
 async fn remediation_nonstream_choice_errors_fail_over_without_exposure() {
     for choice in [
-        json!({"error":{"message":"private-upstream-text"},"message":{"content":"ok"}}),
-        json!({"message":{"error":{"message":"private-upstream-text"},"content":"ok"}}),
+        json!({"finish_reason":"stop","error":{"message":"private-upstream-text"},"message":{"content":"ok"}}),
+        json!({"finish_reason":"stop","message":{"error":{"message":"private-upstream-text"},"content":"ok"}}),
     ] {
         let routes = vec![
             mock_route(json!({"model":"fixture","choices":[choice]})).await,
-            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"safe"}}]})).await,
+            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"safe"},"finish_reason":"stop"}]})).await,
         ];
         let (_dir, runtime, headers) = fixture(&routes, "chat");
         let response = invoke(runtime.clone(), headers, "chat", json!({})).await;
@@ -149,7 +189,7 @@ async fn remediation_stream_errors_and_premature_done_fail_without_replay() {
                 true,
             )
             .await,
-            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"replayed"}}]}))
+            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"replayed"},"finish_reason":"stop"}]}))
                 .await,
         ];
         let (_dir, runtime, headers) = fixture(&routes, "chat");
@@ -404,7 +444,7 @@ async fn malformed_nonstream_is_safe_and_not_a_success() {
     for payload in [
         json!({"error":{"message":"private-upstream-text"},"model":"wrong"}),
         json!(7),
-        json!({"model":"wrong","choices":[{"message":{"content":"ok"}}]}),
+        json!({"model":"wrong","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}),
         json!({"model":"fixture","choices":[]}),
     ] {
         let routes = vec![mock_route(payload).await];
@@ -617,7 +657,7 @@ async fn sse_framing_and_errors_are_validated_without_replay() {
                 true,
             )
             .await,
-            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"replayed"}}]}))
+            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"replayed"},"finish_reason":"stop"}]}))
                 .await,
         ];
         let (_dir, runtime, headers) = fixture(&routes, "chat");
@@ -703,7 +743,7 @@ async fn retries_reach_third_distinct_route_for_every_endpoint() {
     for (endpoint, payload) in [
         (
             "chat",
-            json!({"model":"fixture","choices":[{"message":{"content":"third"}}]}),
+            json!({"model":"fixture","choices":[{"message":{"content":"third"},"finish_reason":"stop"}]}),
         ),
         (
             "responses",
@@ -841,7 +881,7 @@ async fn oversized_nonstream_body_is_bounded_and_fails_over() {
             true,
         )
         .await,
-        mock_route(json!({"model":"fixture","choices":[{"message":{"content":"ok"}}]})).await,
+        mock_route(json!({"model":"fixture","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]})).await,
     ];
     let (_dir, runtime, headers) = fixture(&routes, "chat");
     let response = invoke(runtime.clone(), headers, "chat", json!({})).await;
@@ -1097,7 +1137,7 @@ async fn chat_null_function_call_preserves_text_and_modern_tools_without_failove
         let payload = json!({"object":"chat.completion","model":"fixture","choices":[{"index":0,"message":message,"finish_reason":"stop"}]});
         let routes = vec![
             mock_route(payload.clone()).await,
-            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"fallback"}}]}))
+            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"fallback"},"finish_reason":"stop"}]}))
                 .await,
         ];
         let (_dir, runtime, headers) = fixture(&routes, "chat");
@@ -1339,7 +1379,7 @@ async fn timeout_fix_retry_floor_prevents_late_replay_and_releases_permits() {
             true,
         )
         .await,
-        mock_route(json!({"model":"fixture","choices":[{"message":{"content":"ok"}}]})).await,
+        mock_route(json!({"model":"fixture","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]})).await,
     ];
     let (_dir, runtime, headers) = fixture_with_policy(
         &routes,
@@ -1414,7 +1454,7 @@ async fn timeout_fix_early_failures_still_retry_with_sufficient_budget() {
     ] {
         let routes = vec![
             mock_http(code, "application/json", Bytes::from_static(b"{}"), false).await,
-            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"ok"}}]})).await,
+            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]})).await,
         ];
         let (_dir, runtime, headers) = fixture_with_policy(
             &routes,
@@ -1451,7 +1491,7 @@ async fn timeout_fix_retry_floor_is_disabled_by_default() {
                 true,
             )
             .await,
-            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"ok"}}]})).await,
+            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]})).await,
         ];
         let (_dir, runtime, headers) = fixture_with_policy(&routes, "chat", policy);
         let response = invoke(runtime.clone(), headers, "chat", json!({})).await;

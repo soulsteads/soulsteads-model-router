@@ -289,7 +289,7 @@ async fn audit_attempt_timeline_successful_recovery_and_metrics() {
         .unwrap()
     });
     let success = tokio::spawn(async move {
-        axum::serve(second,Router::new().route("/v1/chat/completions",post(||async {axum::Json(json!({"model":"qwen38","choices":[{"message":{"content":"PRIVATE"}}],"usage":{"prompt_tokens":9,"completion_tokens":1,"total_tokens":10}}))}))).await.unwrap()
+        axum::serve(second,Router::new().route("/v1/chat/completions",post(||async {axum::Json(json!({"model":"qwen38","choices":[{"message":{"content":"PRIVATE"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":1,"total_tokens":10}}))}))).await.unwrap()
     });
     let (_dir, app) = capacity_test_app();
     let mut policy = config::load(&app.path).unwrap();
