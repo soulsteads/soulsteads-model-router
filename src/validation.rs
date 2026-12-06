@@ -1074,11 +1074,21 @@ pub(crate) fn validate_responses_request_with_prompt_sizing(
                                 "Unsupported Responses content part",
                             )
                         })?;
-                        if !item.keys().all(|k| k == "type" || k == "text")
+                        if !item
+                            .keys()
+                            .all(|k| k == "type" || k == "text" || k == "annotations")
                             || !item
                                 .get("type")
                                 .and_then(Value::as_str)
                                 .is_some_and(|t| t == "input_text" || t == "output_text")
+                            || item.get("annotations").is_some_and(|annotations| {
+                                role != "assistant"
+                                    || item.get("type").and_then(Value::as_str)
+                                        != Some("output_text")
+                                    || !annotations
+                                        .as_array()
+                                        .is_some_and(|annotations| annotations.is_empty())
+                            })
                         {
                             return Err(json_error(
                                 StatusCode::BAD_REQUEST,
@@ -1196,3 +1206,7 @@ pub(crate) fn validate_responses_request_with_prompt_sizing(
         needs_responses_json_object,
     ))
 }
+
+#[cfg(test)]
+#[path = "validation_tests.rs"]
+mod validation_tests;
