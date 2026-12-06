@@ -717,6 +717,42 @@ pub(super) fn validate_responses_tools(
 
 // Keep Axum Response as the direct validation error contract.
 #[allow(clippy::result_large_err)]
+fn valid_responses_logprobs(value: &Value) -> bool {
+    fn valid_token(value: &Value, top_level: bool) -> bool {
+        value.as_object().is_some_and(|token| {
+            token.keys().all(|key| {
+                matches!(key.as_str(), "token" | "bytes" | "logprob")
+                    || (top_level && key == "top_logprobs")
+            }) && token.get("token").and_then(Value::as_str).is_some()
+                && token
+                    .get("logprob")
+                    .and_then(Value::as_f64)
+                    .is_some_and(f64::is_finite)
+                && token
+                    .get("bytes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|bytes| {
+                        bytes
+                            .iter()
+                            .all(|byte| byte.as_u64().is_some_and(|byte| byte <= u8::MAX.into()))
+                    })
+                && (!top_level
+                    || token
+                        .get("top_logprobs")
+                        .and_then(Value::as_array)
+                        .is_some_and(|alternatives| {
+                            alternatives
+                                .iter()
+                                .all(|alternative| valid_token(alternative, false))
+                        }))
+        })
+    }
+    value.is_null()
+        || value
+            .as_array()
+            .is_some_and(|tokens| tokens.iter().all(|token| valid_token(token, true)))
+}
+
 pub(super) fn validate_responses_request(
     request: &Value,
     alias: &config::Alias,
@@ -1074,13 +1110,12 @@ pub(crate) fn validate_responses_request_with_prompt_sizing(
                                 "Unsupported Responses content part",
                             )
                         })?;
-                        if !item
-                            .keys()
-                            .all(|k| k == "type" || k == "text" || k == "annotations")
-                            || !item
-                                .get("type")
-                                .and_then(Value::as_str)
-                                .is_some_and(|t| t == "input_text" || t == "output_text")
+                        if !item.keys().all(|k| {
+                            matches!(k.as_str(), "type" | "text" | "annotations" | "logprobs")
+                        }) || !item
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| t == "input_text" || t == "output_text")
                             || item.get("annotations").is_some_and(|annotations| {
                                 role != "assistant"
                                     || item.get("type").and_then(Value::as_str)
@@ -1088,6 +1123,12 @@ pub(crate) fn validate_responses_request_with_prompt_sizing(
                                     || !annotations
                                         .as_array()
                                         .is_some_and(|annotations| annotations.is_empty())
+                            })
+                            || item.get("logprobs").is_some_and(|logprobs| {
+                                role != "assistant"
+                                    || item.get("type").and_then(Value::as_str)
+                                        != Some("output_text")
+                                    || !valid_responses_logprobs(logprobs)
                             })
                         {
                             return Err(json_error(

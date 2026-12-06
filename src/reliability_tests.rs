@@ -335,6 +335,67 @@ async fn malformed_nonstream_fails_over_before_alias_normalization() {
 }
 
 #[tokio::test]
+async fn managed_responses_replays_assistant_output_with_logprobs() {
+    let part = json!({"type":"output_text","text":"a","annotations":[],"logprobs":[
+        {"token":"a","bytes":[97],"logprob":-0.1,"top_logprobs":[{"token":"a","bytes":[97],"logprob":-0.1}]}
+    ]});
+    let routes = [mock_route(
+        json!({"object":"response","model":"fixture","status":"completed",
+        "output":[{"type":"message","role":"assistant","content":[part]}]}),
+    )
+    .await];
+    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let first = invoke(
+        runtime.clone(),
+        headers.clone(),
+        "responses",
+        json!({"store":false}),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let data = axum::body::to_bytes(first.into_body(), 4096).await.unwrap();
+    let response: Value = serde_json::from_slice(&data).unwrap();
+    let history = &response["output"][0];
+    assert_eq!(history["content"][0], part);
+    let next = invoke(
+        runtime.clone(),
+        headers.clone(),
+        "responses",
+        json!({"store":false,
+        "input":[history,{"role":"user","content":"Continue"}]}),
+    )
+    .await;
+    assert_eq!(next.status(), StatusCode::OK);
+    for (field, invalid) in [
+        ("bytes", json!([256])),
+        ("logprob", json!("-0.1")),
+        ("top_logprobs", json!({})),
+    ] {
+        let mut history = history.clone();
+        history["content"][0]["logprobs"][0][field] = invalid;
+        let next = invoke(
+            runtime.clone(),
+            headers.clone(),
+            "responses",
+            json!({"input":[history]}),
+        )
+        .await;
+        assert_eq!(next.status(), StatusCode::BAD_REQUEST, "{field}");
+    }
+    let mut part = part;
+    part["type"] = json!("input_text");
+    let next = invoke(
+        runtime,
+        headers,
+        "responses",
+        json!({"input":[{"role":"user","content":[part]}]}),
+    )
+    .await;
+    assert_eq!(next.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
 async fn responses_and_embeddings_reject_invalid_envelopes() {
     for (endpoint, payload) in [
         (
