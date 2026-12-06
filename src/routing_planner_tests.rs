@@ -997,7 +997,7 @@ async fn place(
     request: &Value,
 ) -> Result<(String, &'static str), StatusCode> {
     let credential = runtime.auth.read().unwrap().credentials[credential].clone();
-    model_routing::policy_target(
+    let mut selection = model_routing::policy_target(
         runtime,
         &credential,
         "smart",
@@ -1006,11 +1006,10 @@ async fn place(
         request.to_string().len(),
     )
     .await
-    .map(|selection| {
-        let selection = selection.unwrap();
-        (selection.target.clone(), selection.reason())
-    })
-    .map_err(|error| error.status())
+    .map_err(|error| error.status())?
+    .unwrap();
+    selection.admit(runtime).map_err(|error| error.status())?;
+    Ok((selection.target.clone(), selection.reason()))
 }
 
 fn mixed_policy() -> Value {

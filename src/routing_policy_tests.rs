@@ -480,6 +480,66 @@ async fn invoke(fixture: &Fixture, endpoint: &str, body: Value) -> Response {
 }
 
 #[tokio::test]
+async fn rejected_response_request_does_not_pin_a_session_before_admission() {
+    let upstream = decision_upstream().await;
+    let fixture = fixture_with_custom_config(
+        &upstream,
+        json!({"default_target":"target"}),
+        Some(true),
+        true,
+        |config| {
+            config["credentials"][0]["requests_per_minute"] = json!(10);
+            config["credentials"][0]["burst"] = json!(10);
+        },
+        |_| {},
+    );
+    let rejected = invoke(
+        &fixture,
+        "responses",
+        json!({"model":"smart","prompt_cache_key":"issue-39","input":"hello","max_output_tokens":0}),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let runtime = fixture.app.current();
+    let key = crate::session_pin::pin_key("fixture", "smart", "pck:issue-39");
+    assert!(
+        runtime
+            .pins
+            .lock()
+            .unwrap()
+            .get(&key, Instant::now())
+            .is_none()
+    );
+
+    let accepted = invoke(
+        &fixture,
+        "responses",
+        json!({"model":"smart","prompt_cache_key":"issue-39","input":"hello","max_output_tokens":16}),
+    )
+    .await;
+    let accepted_status = accepted.status();
+    let accepted_body = axum::body::to_bytes(accepted.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        accepted_status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&accepted_body)
+    );
+    assert_eq!(upstream.state.target_calls.load(AtomicOrdering::Relaxed), 1);
+    assert_eq!(
+        runtime
+            .pins
+            .lock()
+            .unwrap()
+            .get(&key, Instant::now())
+            .as_deref(),
+        Some("target")
+    );
+}
+
+#[tokio::test]
 async fn concurrent_session_placement_cannot_dispatch_a_different_judge_target() {
     let upstream = decision_upstream().await;
     let release = Arc::new(tokio::sync::Notify::new());
