@@ -643,7 +643,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let [flag] = args.as_slice() {
         match flag.as_str() {
-            "--help" => {
+            "--help" | "-h" => {
                 println!("{CLI_HELP}");
                 return Ok(());
             }
