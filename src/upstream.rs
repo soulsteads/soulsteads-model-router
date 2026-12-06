@@ -522,6 +522,7 @@ pub(super) fn responses_semantic_error(payload: &Value) -> bool {
 
 pub(super) fn valid_responses(payload: &Value, model: &str, require_output: bool) -> bool {
     valid_envelope(payload, model, true)
+        && valid_responses_usage(payload)
         && !responses_semantic_error(payload)
         && payload.get("object").and_then(Value::as_str) == Some("response")
         && payload
@@ -612,6 +613,17 @@ mod embedding_dimensions_tests {
             }
         }
     }
+}
+
+pub(super) fn valid_responses_usage(payload: &Value) -> bool {
+    payload.get("usage").is_none_or(|usage| {
+        usage.is_null()
+            || usage.as_object().is_some_and(|usage| {
+                ["input_tokens", "output_tokens", "total_tokens"]
+                    .iter()
+                    .all(|key| usage.get(*key).and_then(Value::as_u64).is_some())
+            })
+    })
 }
 
 fn valid_embeddings(

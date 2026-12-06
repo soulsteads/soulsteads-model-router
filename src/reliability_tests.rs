@@ -837,6 +837,178 @@ async fn responses_sse_preserves_qualified_tails_and_incomplete_outputs() {
 }
 
 #[tokio::test]
+async fn managed_responses_usage_json_rejects_malformed_counters() {
+    let good = json!({"object":"response","model":"fixture","status":"completed","output":[],
+        "usage":{"input_tokens":24,"output_tokens":16,"total_tokens":40}});
+    for (field, value) in [
+        ("input_tokens", json!("24")),
+        ("output_tokens", json!(-1)),
+        ("total_tokens", json!(1.5)),
+        ("input_tokens", Value::Null),
+    ] {
+        let mut malformed = good.clone();
+        malformed["usage"][field] = value;
+        let routes = [mock_route(malformed).await, mock_route(good.clone()).await];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(runtime.clone(), headers, "responses", json!({})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["usage"], good["usage"], "{field}");
+        assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+        assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
+        assert_eq!(runtime.route_completions[1].load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test]
+async fn managed_responses_usage_sse_rejects_malformed_terminal_counters() {
+    for (usage, accepted) in [
+        (
+            Some(json!({"input_tokens":"24","output_tokens":16,"total_tokens":40})),
+            false,
+        ),
+        (Some(json!({"input_tokens":24,"output_tokens":16})), false),
+        (Some(json!(40)), false),
+        (
+            Some(json!({"input_tokens":0,"output_tokens":0,"total_tokens":0})),
+            true,
+        ),
+        (Some(Value::Null), true),
+        (None, true),
+    ] {
+        let mut terminal = json!({"type":"response.completed","response":{
+            "object":"response","model":"fixture","status":"completed","output":[]
+        }});
+        if let Some(usage) = &usage {
+            terminal["response"]["usage"] = usage.clone();
+        }
+        let prefix = json!({"type":"response.output_text.delta","delta":"visible-prefix"});
+        let frames = format!("data: {prefix}\n\ndata: {terminal}\n\n");
+        let routes = [
+            mock_http(
+                StatusCode::OK,
+                "text/event-stream",
+                Bytes::from(frames),
+                true,
+            )
+            .await,
+            mock_route(
+                json!({"object":"response","model":"fixture","status":"completed","output":[]}),
+            )
+            .await,
+        ];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(
+            runtime.clone(),
+            headers,
+            "responses",
+            json!({"stream":true}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        let mut forwarded = Vec::new();
+        let mut errors = 0;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .unwrap()
+        {
+            match chunk {
+                Ok(chunk) => forwarded.push(chunk),
+                Err(_) => errors += 1,
+            }
+        }
+        assert!(
+            std::str::from_utf8(&forwarded[0])
+                .unwrap()
+                .contains("visible-prefix")
+        );
+        assert_eq!(errors, u64::from(!accepted), "{usage:?}");
+        assert_eq!(forwarded.len(), if accepted { 2 } else { 1 });
+        if accepted {
+            let event = std::str::from_utf8(&forwarded[1])
+                .unwrap()
+                .strip_prefix("data: ")
+                .unwrap();
+            let event: Value = serde_json::from_str(event).unwrap();
+            assert_eq!(event["type"], "response.completed");
+            assert_eq!(event["response"].get("usage"), usage.as_ref());
+        }
+        assert_eq!(
+            runtime.route_completions[0].load(Ordering::Relaxed),
+            u64::from(accepted)
+        );
+        assert_eq!(runtime.upstream_errors.load(Ordering::Relaxed), errors);
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn managed_responses_usage_rejects_malformed_adapter_tail() {
+    let completed = json!({"type":"response.completed","response":{
+        "object":"response","model":"fixture","status":"completed","output":[]
+    }});
+    let done = json!({"type":"response.done","response":{
+        "object":"response","model":"fixture","usage":{"input_tokens":"24","output_tokens":16,"total_tokens":40}
+    }});
+    let frames = format!("data: {completed}\n\ndata: {done}\n\n");
+    let routes = [mock_http(
+        StatusCode::OK,
+        "text/event-stream",
+        Bytes::from(frames),
+        true,
+    )
+    .await];
+    let (dir, _runtime, headers) = fixture(&routes, "chat");
+    let mut policy = config::load(&dir.path().join("config.json")).unwrap();
+    policy.routes[0].config.responses_done_tail = true;
+    let runtime = make_runtime(policy, None).unwrap();
+    for obs in runtime.observations.lock().unwrap().iter_mut() {
+        obs.status = RouteStatus::Serving;
+        obs.checked = Some(Instant::now());
+        obs.qualified = Some(Instant::now());
+    }
+    let response = invoke(
+        runtime.clone(),
+        headers,
+        "responses",
+        json!({"stream":true}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let first = tokio::time::timeout(Duration::from_millis(500), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&first)
+            .unwrap()
+            .contains("response.completed")
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
+    assert_eq!(runtime.upstream_errors.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn retries_reach_third_distinct_route_for_every_endpoint() {
     for (endpoint, payload) in [
         (
