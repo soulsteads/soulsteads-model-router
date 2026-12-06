@@ -10,6 +10,10 @@ mod audit_sse_tests;
 #[path = "stream_progress_tests.rs"]
 mod stream_progress_tests;
 
+#[cfg(test)]
+#[path = "managed_chat_stream_tests.rs"]
+mod managed_chat_stream_tests;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StreamFailure {
     FirstOutput,
@@ -97,7 +101,11 @@ impl ProgressClock {
 }
 
 #[derive(Default)]
-struct ChatToolFragments(std::collections::BTreeMap<(u64, u64), Value>);
+struct ChatToolFragments {
+    calls: std::collections::BTreeMap<(u64, u64), Value>,
+    choices: std::collections::BTreeSet<u64>,
+    finished_choices: std::collections::BTreeSet<u64>,
+}
 
 impl ChatToolFragments {
     fn absorb(&mut self, value: &Value) -> Result<(), &'static str> {
@@ -105,6 +113,14 @@ impl ChatToolFragments {
             let choice_index = choice.get("index").and_then(Value::as_u64).unwrap_or(0);
             if choice_index >= 128 {
                 return Err("Invalid choice index");
+            }
+            self.choices.insert(choice_index);
+            if choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .is_some()
+            {
+                self.finished_choices.insert(choice_index);
             }
             if let Some(calls) = choice["delta"].get("tool_calls") {
                 for fragment in calls.as_array().ok_or("Invalid tools")? {
@@ -115,11 +131,11 @@ impl ChatToolFragments {
                     if index >= 128 || fragment.as_object().is_none_or(|v| v.len() < 2) {
                         return Err("Invalid tool fragment");
                     }
-                    if !self.0.contains_key(&(choice_index, index)) && self.0.len() >= 128 {
+                    if !self.calls.contains_key(&(choice_index, index)) && self.calls.len() >= 128 {
                         return Err("Too many assembled tools");
                     }
                     let call = self
-                        .0
+                        .calls
                         .entry((choice_index, index))
                         .or_insert_with(|| json!({"id":"","function":{"name":""}}));
                     for (key, bound) in [("id", 128), ("name", 64), ("arguments", 65536)] {
@@ -128,7 +144,7 @@ impl ChatToolFragments {
                         } else {
                             fragment.get("function").and_then(|f| f.get(key))
                         };
-                        if let Some(part) = part {
+                        if let Some(part) = part.filter(|part| !part.is_null()) {
                             let part = part.as_str().ok_or("Invalid tool fragment field")?;
                             let target = if key == "id" {
                                 &mut call[key]
@@ -155,7 +171,16 @@ impl ChatToolFragments {
         Ok(())
     }
     fn complete(&self, model: &str) -> bool {
-        self.0.values().all(|call| valid_chat(&json!({"model":model,"choices":[{"message":{"role":"assistant","tool_calls":[call]}}]}),model))
+        self.calls.values().all(|call| valid_chat(&json!({"model":model,"choices":[{"message":{"role":"assistant","tool_calls":[call]}}]}),model))
+    }
+    fn choices_complete(&self) -> bool {
+        !self.choices.is_empty()
+            && self.choices == self.finished_choices
+            && self
+                .choices
+                .iter()
+                .next_back()
+                .is_some_and(|max| self.choices.len() == *max as usize + 1)
     }
 }
 
@@ -288,13 +313,20 @@ fn valid_chat_chunk(payload: &Value, model: &str) -> bool {
                                                     && call.get("type").is_none_or(|kind| {
                                                         kind.as_str() == Some("function")
                                                     })
-                                                    && call.get("id").is_none_or(Value::is_string)
+                                                    && call.get("id").is_none_or(|id| {
+                                                        id.is_null() || id.is_string()
+                                                    })
                                                     && call.get("function").is_none_or(|function| {
                                                         function.is_object()
                                                             && ["name", "arguments"].iter().all(
                                                                 |key| {
                                                                     function.get(key).is_none_or(
-                                                                        Value::is_string,
+                                                                        |value| {
+                                                                            value.is_string()
+                                                                                || (key == &"name"
+                                                                                    && value
+                                                                                        .is_null())
+                                                                        },
                                                                     )
                                                                 },
                                                             )
@@ -331,6 +363,9 @@ fn normalize_event(
         }
         if !tools.complete(model) {
             return Err("Incomplete tool calls");
+        }
+        if !tools.choices_complete() {
+            return Err("Missing choice finish reason");
         }
         return Ok((event.encode(Some(b"[DONE]")), true, false, false));
     }
