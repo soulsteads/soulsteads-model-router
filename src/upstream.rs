@@ -582,6 +582,16 @@ fn valid_embeddings(
     {
         return false;
     }
+    if let Some(usage) = payload.get("usage") {
+        let Some(usage) = usage.as_object() else {
+            return false;
+        };
+        for field in ["prompt_tokens", "total_tokens"] {
+            if usage.get(field).and_then(Value::as_u64).is_none() {
+                return false;
+            }
+        }
+    }
     let Some(data) = payload.get("data").and_then(Value::as_array) else {
         return false;
     };
@@ -651,3 +661,47 @@ fn valid_embeddings(
 #[cfg(test)]
 #[path = "chat_null_tool_calls_test.rs"]
 mod chat_null_tool_calls_test;
+
+#[cfg(test)]
+mod managed_embedding_usage_contract_tests {
+    use super::valid_embeddings;
+    use serde_json::json;
+
+    fn response(usage: Option<serde_json::Value>) -> serde_json::Value {
+        let mut payload = json!({
+            "object": "list",
+            "model": "model",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}]
+        });
+        if let Some(usage) = usage {
+            payload["usage"] = usage;
+        }
+        payload
+    }
+
+    #[test]
+    fn managed_embedding_usage_is_optional_and_validated() {
+        assert!(valid_embeddings(&response(None), "model", 1, false, None));
+        assert!(valid_embeddings(
+            &response(Some(json!({"prompt_tokens": 3, "total_tokens": 4}))),
+            "model",
+            1,
+            false,
+            None
+        ));
+
+        for malformed in [
+            json!("not-an-object"),
+            json!({"prompt_tokens": 3}),
+            json!({"prompt_tokens": -1, "total_tokens": 4}),
+            json!({"prompt_tokens": 3, "total_tokens": -1}),
+            json!({"prompt_tokens": 3.5, "total_tokens": 4}),
+            json!({"prompt_tokens": 3, "total_tokens": "4"}),
+        ] {
+            assert!(
+                !valid_embeddings(&response(Some(malformed.clone())), "model", 1, false, None),
+                "accepted malformed usage: {malformed}"
+            );
+        }
+    }
+}

@@ -747,6 +747,53 @@ async fn oversized_nonstream_body_is_bounded_and_fails_over() {
 }
 
 #[tokio::test]
+async fn managed_embedding_usage_is_checked_on_loopback() {
+    for (usage, expected_status) in [
+        (None, StatusCode::OK),
+        (
+            Some(json!({"prompt_tokens": 3, "total_tokens": 4})),
+            StatusCode::OK,
+        ),
+        (Some(json!("not-an-object")), StatusCode::BAD_GATEWAY),
+        (Some(json!({"prompt_tokens": 3})), StatusCode::BAD_GATEWAY),
+        (
+            Some(json!({"prompt_tokens": -1, "total_tokens": 4})),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            Some(json!({"prompt_tokens": 3, "total_tokens": -1})),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            Some(json!({"prompt_tokens": 3.5, "total_tokens": 4})),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            Some(json!({"prompt_tokens": 3, "total_tokens": "4"})),
+            StatusCode::BAD_GATEWAY,
+        ),
+    ] {
+        let mut response = json!({
+            "object": "list",
+            "model": "fixture",
+            "data": [
+                {"object": "embedding", "index": 0, "embedding": [0.1, 0.2]},
+                {"object": "embedding", "index": 1, "embedding": [0.3, 0.4]}
+            ]
+        });
+        if let Some(usage) = usage {
+            response["usage"] = usage;
+        }
+        let routes = vec![mock_route(response).await];
+        let (_dir, runtime, headers) = fixture(&routes, "embedding");
+        let actual = invoke(runtime.clone(), headers, "embedding", json!({}))
+            .await
+            .status();
+        assert_eq!(actual, expected_status);
+    }
+}
+
+#[tokio::test]
 async fn embedding_vectors_encoding_dimensions_and_indices_are_checked() {
     for (vectors, extra) in [
         (
