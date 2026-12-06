@@ -1067,6 +1067,24 @@ pub(crate) fn validate_responses_request_with_prompt_sizing(
                 } else if let Some(parts) = content.as_array() {
                     let mut text = String::new();
                     for part in parts {
+                        if part.get("type").and_then(Value::as_str) == Some("refusal") {
+                            let refusal = part
+                                .as_object()
+                                .filter(|item| role == "assistant" && item.len() == 2)
+                                .and_then(|item| item.get("refusal"))
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    json_error(
+                                        StatusCode::BAD_REQUEST,
+                                        "unsupported_modality",
+                                        "Unsupported Responses content part",
+                                    )
+                                })?;
+                            // Size the refusal as text without changing the upstream request.
+                            text.push_str(refusal);
+                            text.push('\n');
+                            continue;
+                        }
                         let item = part.as_object().ok_or_else(|| {
                             json_error(
                                 StatusCode::BAD_REQUEST,
