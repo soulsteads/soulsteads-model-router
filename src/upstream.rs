@@ -400,7 +400,7 @@ pub(super) fn valid_chat(payload: &Value, model: &str) -> bool {
                                     && message.get("content").is_none_or(|content| {
                                         content.is_null() || content.is_string()
                                     })
-                                    && ["reasoning", "reasoning_content"].iter().all(|key| {
+                                    && ["reasoning", "reasoning_content", "refusal"].iter().all(|key| {
                                         message.get(key).is_none_or(|value| {
                                             value.is_null() || value.is_string()
                                         })
@@ -442,8 +442,9 @@ pub(super) fn valid_chat(payload: &Value, model: &str) -> bool {
                                     && message.get("function_call").is_none_or(|function| {
                                         function.is_null() || valid_function(function)
                                     })
-                                    && ([
-                                        "content",
+                                    && (message.get("content").is_some_and(Value::is_string)
+                                        || message.get("refusal").and_then(Value::as_str).is_some_and(|refusal| !refusal.trim().is_empty())
+                                        || [
                                         "tool_calls",
                                         "function_call",
                                         "reasoning",
