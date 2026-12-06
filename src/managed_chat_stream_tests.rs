@@ -1,0 +1,139 @@
+use super::*;
+
+#[test]
+fn later_tool_fragment_with_null_id_and_name_is_valid() {
+    let payload = json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "model",
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": null,
+                    "type": "function",
+                    "function": {"name": null, "arguments": "{}"}
+                }]
+            },
+            "finish_reason": null
+        }]
+    });
+
+    assert!(valid_chat_chunk(&payload, "model"));
+}
+
+#[test]
+fn later_null_tool_identity_fragment_preserves_earlier_metadata() {
+    let mut tools = ChatToolFragments::default();
+    let initial = json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"tool_calls": [{
+                "index": 0,
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": "{"}
+            }]}
+        }]
+    });
+    let later = json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"tool_calls": [{
+                "index": 0,
+                "id": null,
+                "type": "function",
+                "function": {"name": null, "arguments": "}"}
+            }]},
+            "finish_reason": "tool_calls"
+        }]
+    });
+
+    tools.absorb(&initial).unwrap();
+    tools.absorb(&later).unwrap();
+
+    assert!(tools.choices_complete());
+    assert!(tools.complete("model"));
+}
+
+#[test]
+fn chat_done_without_choice_finish_reason_is_rejected() {
+    let payload = json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "model",
+        "choices": [{
+            "index": 0,
+            "delta": {"content": "hello"},
+            "finish_reason": null
+        }]
+    });
+    let mut tools = ChatToolFragments::default();
+    tools.absorb(&payload).unwrap();
+    let event = SseEvent {
+        data: Some(b"[DONE]".to_vec()),
+        fields: Vec::new(),
+        event: None,
+    };
+    let result = normalize_event(
+        event, "alias", "model", false, false, &mut false, &mut tools,
+    );
+
+    assert!(result.is_err());
+}
+
+#[test]
+fn chat_done_with_non_contiguous_choice_indexes_is_rejected() {
+    let payload = json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "model",
+        "choices": [{
+            "index": 1,
+            "delta": {"content": "hello"},
+            "finish_reason": "stop"
+        }]
+    });
+    let mut tools = ChatToolFragments::default();
+    tools.absorb(&payload).unwrap();
+    let event = SseEvent {
+        data: Some(b"[DONE]".to_vec()),
+        fields: Vec::new(),
+        event: None,
+    };
+    let result = normalize_event(
+        event, "alias", "model", false, false, &mut false, &mut tools,
+    );
+
+    assert!(result.is_err());
+}
+
+#[test]
+fn every_contiguous_chat_choice_must_finish_before_done() {
+    let payload = json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "model",
+        "choices": [
+            {"index": 0, "delta": {"content": "a"}, "finish_reason": "stop"},
+            {"index": 1, "delta": {"content": "b"}, "finish_reason": "stop"}
+        ]
+    });
+    let mut tools = ChatToolFragments::default();
+    tools.absorb(&payload).unwrap();
+    let event = SseEvent {
+        data: Some(b"[DONE]".to_vec()),
+        fields: Vec::new(),
+        event: None,
+    };
+    let result = normalize_event(
+        event, "alias", "model", false, false, &mut false, &mut tools,
+    );
+
+    assert!(result.is_ok());
+}
