@@ -440,6 +440,7 @@ fn normalize_event(
                 *saw_completed
                     && valid_envelope(response, model, true)
                     && response.get("object").and_then(Value::as_str) == Some("response")
+                    && super::upstream::valid_responses_usage(response)
             } else {
                 valid_responses(response, model, true)
                     && response.get("status").and_then(Value::as_str)
