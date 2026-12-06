@@ -449,6 +449,73 @@ async fn mock_http(
 }
 
 #[tokio::test]
+async fn managed_responses_replays_assistant_refusal_unchanged() {
+    let refusal = json!({"type":"refusal","refusal":"I don't have access to that record."});
+    let reply = json!({"object":"response","model":"fixture","status":"completed","output":[
+        {"type":"message","role":"assistant","status":"completed","content":[refusal]}
+    ]});
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback(axum::routing::post(
+        move |axum::Json(body): axum::Json<Value>| {
+            seen.lock().unwrap().push(body);
+            std::future::ready(axum::Json(reply.clone()))
+        },
+    ));
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let routes = [MockRoute {
+        address,
+        task,
+        calls: Arc::new(AtomicU64::new(0)),
+    }];
+    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let first = invoke(
+        runtime.clone(),
+        headers.clone(),
+        "responses",
+        json!({"store":false}),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(first.into_body(), 4096).await.unwrap();
+    let response: Value = serde_json::from_slice(&bytes).unwrap();
+    let history = &response["output"][0];
+    assert_eq!(history["content"][0], refusal);
+    let next = invoke(
+        runtime.clone(),
+        headers.clone(),
+        "responses",
+        json!({"store":false,
+        "input":[history,{"role":"user","content":"How can I request access?"}]}),
+    )
+    .await;
+    assert_eq!(next.status(), StatusCode::OK);
+    assert_eq!(requests.lock().unwrap()[1]["input"][0], *history);
+    for (role, content) in [
+        ("user", refusal),
+        ("assistant", json!({"type":"refusal","refusal":42})),
+        (
+            "assistant",
+            json!({"type":"refusal","refusal":"No access","text":"extra"}),
+        ),
+    ] {
+        let denied = invoke(
+            runtime.clone(),
+            headers.clone(),
+            "responses",
+            json!({"input":[
+                {"type":"message","role":role,"content":[content]}
+            ]}),
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn terminal_sse_releases_permits_before_delivery_without_eof() {
     let routes = vec![
         mock_http(
