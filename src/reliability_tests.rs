@@ -370,6 +370,89 @@ async fn responses_and_embeddings_reject_invalid_envelopes() {
 }
 
 #[tokio::test]
+async fn managed_embeddings_reject_invalid_dimensions_before_dispatch() {
+    let routes = [mock_route(json!({
+        "object":"list", "model":"fixture",
+        "data":[{"object":"embedding", "index":0, "embedding":[0.1,0.2]}]
+    }))
+    .await];
+    let (_dir, runtime, headers) = fixture(&routes, "embedding");
+    for dimensions in [
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!(2.0),
+        json!("2"),
+        json!(true),
+        json!(null),
+    ] {
+        let response = invoke(
+            runtime.clone(),
+            headers.clone(),
+            "embedding",
+            json!({"input":"hello", "dimensions":dimensions}),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "dimensions={dimensions}"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("dimensions"));
+        assert_eq!(routes[0].calls.load(Ordering::Relaxed), 0);
+    }
+
+    for (extra, expected) in [
+        (json!({"input":"hello"}), StatusCode::OK),
+        (json!({"input":"hello", "dimensions":2}), StatusCode::OK),
+        (
+            json!({"input":"hello", "dimensions":1}),
+            StatusCode::BAD_GATEWAY,
+        ),
+    ] {
+        let response = invoke(runtime.clone(), headers.clone(), "embedding", extra).await;
+        assert_eq!(response.status(), expected);
+    }
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 3);
+    assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn managed_embeddings_reject_empty_text_without_filtering_batches() {
+    for (input, expected_status) in [
+        (json!(""), StatusCode::BAD_REQUEST),
+        (json!([""]), StatusCode::BAD_REQUEST),
+        (json!(["hello", ""]), StatusCode::BAD_REQUEST),
+        (json!(["", "hello"]), StatusCode::BAD_REQUEST),
+        // Whitespace-only text remains accepted as an element of the batch.
+        (json!(["hello", " \t"]), StatusCode::OK),
+    ] {
+        let count = input.as_array().map_or(1, Vec::len);
+        let data: Vec<_> = (0..count)
+            .map(|index| json!({"object":"embedding", "index":index, "embedding":[0.1]}))
+            .collect();
+        let routes = [mock_route(json!({"object":"list", "model":"fixture", "data":data})).await];
+        let (_dir, runtime, headers) = fixture(&routes, "embedding");
+        let response = invoke(runtime, headers, "embedding", json!({"input":input})).await;
+        assert_eq!(response.status(), expected_status, "input={input}");
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        if expected_status == StatusCode::OK {
+            let reply: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(reply["data"].as_array().unwrap().len(), count);
+            assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+        } else {
+            assert!(String::from_utf8_lossy(&body).contains("empty"));
+            assert_eq!(routes[0].calls.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn nonstream_contracts_preserve_valid_endpoint_shapes() {
     for (endpoint, payload, extra) in [
         (

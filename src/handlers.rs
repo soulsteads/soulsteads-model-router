@@ -598,6 +598,26 @@ pub(super) async fn embeddings(
             "Embedding input must be text",
         );
     };
+    if inputs.iter().any(|text| text.is_empty()) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Embedding input must not contain empty strings",
+        );
+    }
+    let dimensions = match request.get("dimensions") {
+        None => None,
+        Some(value) => match value.as_u64().filter(|&n| n > 0) {
+            Some(width) => Some(width),
+            None => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Embedding dimensions must be a positive integer",
+                );
+            }
+        },
+    };
     let needed = embedding_batch_context_tokens(&inputs);
     if needed > alias.context_limit as u64 {
         return json_error(
@@ -621,10 +641,7 @@ pub(super) async fn embeddings(
         ResponseContract::Embeddings {
             count: inputs.len(),
             base64: request.get("encoding_format").and_then(Value::as_str) == Some("base64"),
-            dimensions: request
-                .get("dimensions")
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0),
+            dimensions,
         },
         None,
     )
