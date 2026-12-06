@@ -637,6 +637,19 @@ pub(super) async fn embeddings(
         unreachable!()
     };
     payload["model"] = Value::String(alias_name.into());
+    // The embedding validator tolerates omitted tags, but rejects wrong ones.
+    // Supply the required literals only after the rest of the reply is valid.
+    if payload.get("object").is_none() {
+        payload["object"] = Value::String("list".into());
+    }
+    for item in payload["data"]
+        .as_array_mut()
+        .expect("validated embeddings")
+    {
+        if item.get("object").is_none() {
+            item["object"] = Value::String("embedding".into());
+        }
+    }
     runtime.route_completions[idx].fetch_add(1, Ordering::Relaxed);
     mark_success(&runtime, idx);
     info!(alias=crate::audit::label(alias_name),route=crate::audit::label(&runtime.policy.routes[idx].config.name),class=crate::audit::label(&credential.class),latency_ms=%started.elapsed().as_millis(),"embedding routed");
