@@ -7,7 +7,11 @@ pub(super) const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub(super) enum ResponseContract {
     Chat,
     Responses,
-    Embeddings { count: usize, base64: bool },
+    Embeddings {
+        count: usize,
+        base64: bool,
+        dimensions: Option<u64>,
+    },
 }
 
 impl ResponseContract {
@@ -23,7 +27,11 @@ impl ResponseContract {
         match self {
             Self::Chat => valid_chat(payload, model),
             Self::Responses => valid_responses(payload, model, true),
-            Self::Embeddings { count, base64 } => valid_embeddings(payload, model, count, base64),
+            Self::Embeddings {
+                count,
+                base64,
+                dimensions,
+            } => valid_embeddings(payload, model, count, base64, dimensions),
         }
     }
 }
@@ -532,7 +540,37 @@ pub(super) fn valid_responses(payload: &Value, model: &str, require_output: bool
         }
 }
 
-fn valid_embeddings(payload: &Value, model: &str, count: usize, base64: bool) -> bool {
+#[cfg(test)]
+mod embedding_dimensions_tests {
+    use super::*;
+
+    #[test]
+    fn requested_dimensions_match_float_and_base64_vectors() {
+        for (base64, vector) in [(false, json!([1.0, 2.0])), (true, json!("AACAPwAAAEA="))] {
+            let payload = json!({"model":"m", "object":"list", "data":[{"object":"embedding", "index":0, "embedding":vector}]});
+            for (dimensions, accepted) in [(None, true), (Some(2), true), (Some(3), false)] {
+                let contract = ResponseContract::Embeddings {
+                    count: 1,
+                    base64,
+                    dimensions,
+                };
+                assert_eq!(
+                    contract.valid(&payload, "m"),
+                    accepted,
+                    "base64={base64}, dimensions={dimensions:?}"
+                );
+            }
+        }
+    }
+}
+
+fn valid_embeddings(
+    payload: &Value,
+    model: &str,
+    count: usize,
+    base64: bool,
+    requested_dimensions: Option<u64>,
+) -> bool {
     if !valid_envelope(payload, model, true)
         || !payload
             .get("object")
@@ -594,7 +632,11 @@ fn valid_embeddings(payload: &Value, model: &str, count: usize, base64: bool) ->
             }
             vector.len()
         };
-        if length == 0 || dimensions.is_some_and(|previous| previous != length) {
+        if length == 0
+            || dimensions.is_some_and(|previous| previous != length)
+            || requested_dimensions
+                .is_some_and(|expected| u64::try_from(length).ok() != Some(expected))
+        {
             return false;
         }
         dimensions = Some(length);
