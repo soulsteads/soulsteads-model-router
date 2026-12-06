@@ -112,7 +112,13 @@ struct ChatToolFragments {
 impl ChatToolFragments {
     fn absorb(&mut self, value: &Value) -> Result<(), &'static str> {
         for choice in value["choices"].as_array().ok_or("Invalid choices")? {
-            let choice_index = choice.get("index").and_then(Value::as_u64).unwrap_or(0);
+            let choice_index = match choice.get("index").and_then(Value::as_u64) {
+                Some(index) => index,
+                None if self.expected_choices.is_some_and(|count| count > 1) => {
+                    return Err("Missing choice index in multi-choice stream");
+                }
+                None => 0,
+            };
             if choice_index >= 128 {
                 return Err("Invalid choice index");
             }

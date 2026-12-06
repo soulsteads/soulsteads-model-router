@@ -196,3 +196,29 @@ fn done_is_rejected_when_requested_choice_is_missing() {
 
     assert!(result.is_err());
 }
+
+#[test]
+fn multi_choice_stream_requires_an_explicit_zero_index() {
+    let mut tools = ChatToolFragments {
+        expected_choices: Some(2),
+        ..ChatToolFragments::default()
+    };
+    let chunk = json!({"model":"model","choices":[{"delta":{},"finish_reason":"stop"},{"index":1,"delta":{},"finish_reason":"stop"}]});
+    let result = normalize_event(
+        SseEvent {
+            data: Some(chunk.to_string().into_bytes()),
+            fields: Vec::new(),
+            event: None,
+        },
+        "alias",
+        "model",
+        false,
+        false,
+        &mut false,
+        &mut tools,
+    );
+    assert!(
+        result.is_err(),
+        "accepted a multi-choice chunk with an omitted index"
+    );
+}
