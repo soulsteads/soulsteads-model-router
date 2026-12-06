@@ -22,7 +22,7 @@ async fn audit_sse_first_meaningful_not_role_heartbeat_and_usage_reused() {
         .finish();
     let context = crate::audit::context(Instant::now(), "chat");
     crate::audit::CURRENT.scope(context.clone(),async {
-        let mut tools=ChatToolFragments::default();let mut completed=false;
+        let mut tools=ChatToolFragments::default();let mut completed=ResponseStreamState::default();
         let mut normalize=|value:Value| normalize_event(SseEvent{fields:Vec::new(),event:None,data:Some(value.to_string().into_bytes())},"alias","backend",false,false,&mut completed,&mut tools).unwrap();
         normalize(json!({"choices":[{"delta":{"role":"assistant","content":""}}]}));
         normalize(json!({"choices":[],"usage":{"prompt_tokens":8}}));

@@ -79,7 +79,13 @@ fn chat_done_without_choice_finish_reason_is_rejected() {
         event: None,
     };
     let result = normalize_event(
-        event, "alias", "model", false, false, &mut false, &mut tools,
+        event,
+        "alias",
+        "model",
+        false,
+        false,
+        &mut ResponseStreamState::default(),
+        &mut tools,
     );
 
     assert!(result.is_err());
@@ -106,7 +112,13 @@ fn chat_done_with_non_contiguous_choice_indexes_is_rejected() {
         event: None,
     };
     let result = normalize_event(
-        event, "alias", "model", false, false, &mut false, &mut tools,
+        event,
+        "alias",
+        "model",
+        false,
+        false,
+        &mut ResponseStreamState::default(),
+        &mut tools,
     );
 
     assert!(result.is_err());
@@ -132,7 +144,13 @@ fn every_contiguous_chat_choice_must_finish_before_done() {
         event: None,
     };
     let result = normalize_event(
-        event, "alias", "model", false, false, &mut false, &mut tools,
+        event,
+        "alias",
+        "model",
+        false,
+        false,
+        &mut ResponseStreamState::default(),
+        &mut tools,
     );
 
     assert!(result.is_ok());
@@ -162,7 +180,13 @@ fn requested_choice_count_must_be_complete_before_done() {
     };
 
     let result = normalize_event(
-        event, "alias", "model", false, false, &mut false, &mut tools,
+        event,
+        "alias",
+        "model",
+        false,
+        false,
+        &mut ResponseStreamState::default(),
+        &mut tools,
     );
 
     assert!(result.is_ok());
@@ -191,7 +215,13 @@ fn done_is_rejected_when_requested_choice_is_missing() {
     };
 
     let result = normalize_event(
-        event, "alias", "model", false, false, &mut false, &mut tools,
+        event,
+        "alias",
+        "model",
+        false,
+        false,
+        &mut ResponseStreamState::default(),
+        &mut tools,
     );
 
     assert!(result.is_err());
@@ -214,7 +244,7 @@ fn multi_choice_stream_requires_an_explicit_zero_index() {
         "model",
         false,
         false,
-        &mut false,
+        &mut ResponseStreamState::default(),
         &mut tools,
     );
     assert!(
@@ -229,7 +259,7 @@ fn release_managed_stream_accepts_null_tool_call_container() {
         expected_choices: Some(1),
         ..ChatToolFragments::default()
     };
-    let mut saw_output = false;
+    let mut response_state = ResponseStreamState::default();
     let chunk = json!({"model":"model","choices":[{"index":0,"delta":{"content":"Inventory is ready.","tool_calls":null},"finish_reason":"stop"}]});
     let result = normalize_event(
         SseEvent {
@@ -241,7 +271,7 @@ fn release_managed_stream_accepts_null_tool_call_container() {
         "model",
         false,
         false,
-        &mut saw_output,
+        &mut response_state,
         &mut tools,
     );
     assert!(
@@ -258,7 +288,7 @@ fn release_managed_stream_accepts_null_tool_call_container() {
         "model",
         false,
         false,
-        &mut saw_output,
+        &mut response_state,
         &mut tools,
     );
     assert!(terminal.is_ok(), "normal text completion did not finish");
