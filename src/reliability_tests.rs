@@ -296,6 +296,95 @@ async fn invoke(
 }
 
 #[tokio::test]
+async fn managed_responses_completed_output_json_rejects_in_progress_items() {
+    let item = |status| {
+        json!({"type":"message","role":"assistant","status":status,
+        "content":[{"type":"output_text","text":"fixture text","annotations":[]}]})
+    };
+    let reply = |status| {
+        json!({"object":"response","model":"fixture","status":"completed",
+        "output":[item("completed"), item(status)]})
+    };
+    let routes = [
+        mock_route(reply("in_progress")).await,
+        mock_route(reply("completed")).await,
+    ];
+    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let response = invoke(runtime.clone(), headers, "responses", json!({})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["output"][1]["status"], "completed");
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+    assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+    assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
+    assert_eq!(runtime.route_completions[1].load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn managed_responses_completed_output_sse_rejects_in_progress_terminal_items() {
+    let item = |status| {
+        json!({"id":"msg_fixture","type":"message","role":"assistant","status":status,
+        "content":[{"type":"output_text","text":"fixture text","annotations":[]}]})
+    };
+    for (response_status, item_status, valid) in [
+        ("completed", "in_progress", false),
+        ("completed", "completed", true),
+    ] {
+        let added = json!({"type":"response.output_item.added", "output_index":0,
+            "item":item("in_progress")});
+        let terminal = json!({"type":format!("response.{response_status}"),"response":{
+            "object":"response","model":"fixture","status":response_status,"output":[item(item_status)]}});
+        let upstream = format!("data: {added}\n\ndata: {terminal}\n\n");
+        let routes = [
+            mock_http(
+                StatusCode::OK,
+                "text/event-stream",
+                Bytes::from(upstream),
+                true,
+            )
+            .await,
+            mock_route(
+                json!({"object":"response","model":"fixture","status":"completed","output":[]}),
+            )
+            .await,
+        ];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(
+            runtime.clone(),
+            headers,
+            "responses",
+            json!({"stream":true}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        let mut text = String::new();
+        let mut errors = 0;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .unwrap()
+        {
+            match chunk {
+                Ok(chunk) => text.push_str(std::str::from_utf8(&chunk).unwrap()),
+                Err(_) => errors += 1,
+            }
+        }
+        assert!(text.contains("response.output_item.added") && text.contains("in_progress"));
+        assert_eq!(errors, u64::from(!valid), "{item_status}");
+        assert_eq!(text.contains("response.completed"), valid);
+        assert_eq!(
+            runtime.route_completions[0].load(Ordering::Relaxed),
+            u64::from(valid)
+        );
+        assert_eq!(runtime.upstream_errors.load(Ordering::Relaxed), errors);
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
 async fn malformed_nonstream_is_safe_and_not_a_success() {
     for payload in [
         json!({"error":{"message":"private-upstream-text"},"model":"wrong"}),

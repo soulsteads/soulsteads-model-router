@@ -496,6 +496,7 @@ pub(super) fn valid_responses(payload: &Value, model: &str, require_output: bool
                 let mut call_ids = std::collections::HashSet::new();
                 items.iter().all(|item| {
                     item.is_object()
+                        && !(payload["status"] == "completed" && item["status"] == "in_progress")
                         && item.get("error").is_none_or(Value::is_null)
                         && match item.get("type").and_then(Value::as_str) {
                             Some("message") => {
