@@ -13,6 +13,7 @@ struct Binding {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ToolProjection {
     bindings: BTreeMap<String, Binding>,
+    caller_catalog: Option<Vec<Value>>,
 }
 
 impl ToolProjection {
@@ -27,7 +28,7 @@ impl ToolProjection {
         let mut projection = Self::default();
         let mut flattened = BTreeMap::new();
         let mut pending = Vec::new();
-        for tool in tools {
+        for tool in &tools {
             if tool["type"] == "namespace" {
                 let ns = tool["name"]
                     .as_str()
@@ -43,7 +44,7 @@ impl ToolProjection {
                     pending.push((Some(ns.to_owned()), child.clone()));
                 }
             } else {
-                pending.push((None, tool));
+                pending.push((None, tool.clone()));
             }
             if pending.len() > 128 {
                 return Err("at most 128 projected tools are supported");
@@ -92,6 +93,9 @@ impl ToolProjection {
             }
             projection.bindings.insert(local_name.clone(), binding);
             flattened.insert(local_name, tool);
+        }
+        if projection.translates() {
+            projection.caller_catalog = Some(tools);
         }
         Ok((projection, flattened.into_values().collect()))
     }
@@ -158,6 +162,12 @@ impl ToolProjection {
             for item in items {
                 self.restore_item(item, false)?;
             }
+        }
+        // Output calls and their catalog must be replayable in the same caller-visible form.
+        if let Some(catalog) = &self.caller_catalog
+            && let Some(tools) = response.get_mut("tools")
+        {
+            *tools = json!(catalog);
         }
         Ok(())
     }
@@ -238,6 +248,14 @@ impl ToolStream {
                 event["type"] = json!("response.custom_tool_call_input.done");
                 event["input"] = json!(input);
             }
+        } else if kind == "response.function_call_arguments.done" {
+            if let Some(binding) = event["name"]
+                .as_str()
+                .and_then(|name| self.projection.bindings.get(name))
+                .filter(|binding| binding.namespace.is_some() && !binding.custom)
+            {
+                event["name"] = json!(binding.name);
+            }
         } else if let Some(response) = event.get_mut("response") {
             self.projection.restore_response(response)?;
         }
@@ -258,12 +276,76 @@ impl ToolStream {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reported_response_catalog_replays_as_caller_visible_tools() {
+        let source = vec![json!({
+            "type": "namespace", "name": "warehouse", "description": "Inventory",
+            "tools": [{"type":"function", "name":"lookup", "parameters":{"type":"object"}}]
+        })];
+        let (projection, flattened) = ToolProjection::catalog(source.clone()).unwrap();
+        let response = json!({
+            "tools": flattened,
+            "output": [{"type":"function_call", "name":flattened[0]["name"],
+                "call_id":"call_1", "arguments":"{}"}]
+        });
+        let mut restored = response.clone();
+        projection.restore_response(&mut restored).unwrap();
+        assert_eq!(restored["tools"], json!(source));
+        assert_eq!(restored["output"][0]["namespace"], "warehouse");
+        let (_, replay) =
+            ToolProjection::catalog(restored["tools"].as_array().unwrap().clone()).unwrap();
+        assert_eq!(replay, flattened);
+
+        let mut stream = projection.stream();
+        let event = json!({"type":"response.completed", "response": response});
+        let encoded = stream
+            .restore(format!("data: {event}\n\n").into_bytes())
+            .unwrap();
+        let body = std::str::from_utf8(&encoded).unwrap().trim();
+        let data = body
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let streamed: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(streamed["response"], restored);
+    }
+
     fn tools() -> (ToolProjection, Vec<Value>) {
         ToolProjection::catalog(vec![json!({"type":"namespace","name":"functions","tools":[
             {"type":"custom","name":"exec","description":"Run code"},
             {"type":"function","name":"read","parameters":{"type":"object"}}
         ]})])
         .unwrap()
+    }
+
+    #[test]
+    fn reported_arguments_done_uses_the_caller_visible_name() {
+        let (projection, flattened) = ToolProjection::catalog(vec![json!({
+            "type":"namespace", "name":"warehouse",
+            "tools":[{"type":"function", "name":"lookup"}]
+        })])
+        .unwrap();
+        let mut stream = projection.stream();
+        let backend_name = &flattened[0]["name"];
+        let added = json!({"type":"response.output_item.added", "output_index":0,
+            "item":{"type":"function_call", "id":"item1", "call_id":"call1", "name":backend_name, "arguments":""}});
+        stream
+            .restore(format!("data: {added}\n\n").into_bytes())
+            .unwrap();
+        let done = json!({"type":"response.function_call_arguments.done", "output_index":0,
+            "item_id":"item1", "name":backend_name, "arguments":"{}"});
+        let bytes = stream
+            .restore(format!("data: {done}\n\n").into_bytes())
+            .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let data = text
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let event: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(event["name"], "lookup");
+        assert_eq!(event["item_id"], "item1");
+        assert_eq!(event["arguments"], "{}");
     }
 
     #[test]

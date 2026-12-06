@@ -227,10 +227,24 @@ pub(crate) fn prepare_local(request: &mut Value) -> Result<Report, Response> {
         if tools.is_empty() {
             object.remove("tools");
             object.remove("parallel_tool_calls");
-            if object.get("tool_choice").is_some_and(Value::is_string) {
+            if matches!(
+                object.get("tool_choice").and_then(Value::as_str),
+                Some("auto" | "none")
+            ) {
                 object.remove("tool_choice");
             }
         }
+    }
+    if object.get("tool_choice").and_then(Value::as_str) == Some("required")
+        && !object
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty())
+    {
+        return Err(refuse(
+            "unsupported_tool_choice",
+            "tool_choice is required but no local tools are available".into(),
+        ));
     }
     if let Some(choice) = object.get_mut("tool_choice")
         && let Some(map) = choice.as_object_mut()
@@ -349,6 +363,27 @@ mod tests {
     fn run(mut request: Value) -> (Result<Report, Response>, Value) {
         let result = prepare_local(&mut request);
         (result, request)
+    }
+
+    #[test]
+    fn reported_required_tool_choice_needs_a_usable_tool() {
+        for tools in [Value::Null, json!([]), json!([{"type": "web_search"}])] {
+            let mut request = json!({"input": "hello", "tool_choice": "required"});
+            if !tools.is_null() {
+                request["tools"] = tools;
+            }
+            let (result, _) = run(request);
+            assert_eq!(
+                result.err().expect("no usable tools").status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let (result, request) = run(json!({
+            "input": "hello", "tool_choice": "required",
+            "tools": [{"type":"function", "name":"lookup"}]
+        }));
+        assert!(result.is_ok());
+        assert_eq!(request["tool_choice"], "required");
     }
 
     #[test]
