@@ -122,14 +122,22 @@ impl ChatToolFragments {
             if choice_index >= 128 {
                 return Err("Invalid choice index");
             }
-            self.choices.insert(choice_index);
-            if choice
-                .get("finish_reason")
-                .and_then(Value::as_str)
-                .is_some()
-            {
-                self.finished_choices.insert(choice_index);
+            if self.finished_choices.contains(&choice_index) {
+                return Err("Chat choice already finished");
             }
+            let finished = match choice.get("finish_reason") {
+                None | Some(Value::Null) => false,
+                Some(reason)
+                    if matches!(
+                        reason.as_str(),
+                        Some("stop" | "length" | "tool_calls" | "content_filter" | "function_call")
+                    ) =>
+                {
+                    true
+                }
+                Some(_) => return Err("Invalid Chat finish reason"),
+            };
+            self.choices.insert(choice_index);
             if let Some(calls) = choice["delta"]
                 .get("tool_calls")
                 .filter(|calls| !calls.is_null())
@@ -177,6 +185,9 @@ impl ChatToolFragments {
                         call["type"] = Value::String("function".into());
                     }
                 }
+            }
+            if finished {
+                self.finished_choices.insert(choice_index);
             }
         }
         Ok(())
