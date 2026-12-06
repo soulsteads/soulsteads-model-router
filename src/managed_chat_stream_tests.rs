@@ -222,3 +222,44 @@ fn multi_choice_stream_requires_an_explicit_zero_index() {
         "accepted a multi-choice chunk with an omitted index"
     );
 }
+
+#[test]
+fn release_managed_stream_accepts_null_tool_call_container() {
+    let mut tools = ChatToolFragments {
+        expected_choices: Some(1),
+        ..ChatToolFragments::default()
+    };
+    let mut saw_output = false;
+    let chunk = json!({"model":"model","choices":[{"index":0,"delta":{"content":"Inventory is ready.","tool_calls":null},"finish_reason":"stop"}]});
+    let result = normalize_event(
+        SseEvent {
+            data: Some(chunk.to_string().into_bytes()),
+            fields: Vec::new(),
+            event: None,
+        },
+        "alias",
+        "model",
+        false,
+        false,
+        &mut saw_output,
+        &mut tools,
+    );
+    assert!(
+        result.is_ok(),
+        "valid null tool-call container was rejected"
+    );
+    let terminal = normalize_event(
+        SseEvent {
+            data: Some(b"[DONE]".to_vec()),
+            fields: Vec::new(),
+            event: None,
+        },
+        "alias",
+        "model",
+        false,
+        false,
+        &mut saw_output,
+        &mut tools,
+    );
+    assert!(terminal.is_ok(), "normal text completion did not finish");
+}

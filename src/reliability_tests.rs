@@ -137,6 +137,34 @@ async fn remediation_choice_bearing_tool_and_length_streams_succeed() {
 }
 
 #[tokio::test]
+async fn release_managed_stream_accepts_mixed_case_content_type() {
+    for choice in [
+        json!({"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_echo","type":"function","function":{"name":"echo","arguments":"{\"error\":\"model-generated\"}"}}]},"finish_reason":"tool_calls"}),
+        json!({"index":0,"delta":{},"finish_reason":"length"}),
+        json!({"index":0,"delta":{"content":"{\"error\":\"model-generated\"}"},"finish_reason":"stop"}),
+    ] {
+        let bytes = format!("data:{}\n\ndata:[DONE]\n\n", json!({"choices":[choice]}));
+        let routes = vec![
+            mock_http(
+                StatusCode::OK,
+                "Text/Event-Stream; charset=utf-8",
+                Bytes::from(bytes),
+                true,
+            )
+            .await,
+        ];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(runtime.clone(), headers, "chat", json!({"stream":true})).await;
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("[DONE]"));
+        assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 1);
+        assert_eq!(runtime.upstream_errors.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
 async fn managed_chat_stream_requires_all_requested_choices_before_done() {
     let bytes = format!(
         "data:{}\n\ndata:[DONE]\n\n",

@@ -130,7 +130,10 @@ impl ChatToolFragments {
             {
                 self.finished_choices.insert(choice_index);
             }
-            if let Some(calls) = choice["delta"].get("tool_calls") {
+            if let Some(calls) = choice["delta"]
+                .get("tool_calls")
+                .filter(|calls| !calls.is_null())
+            {
                 for fragment in calls.as_array().ok_or("Invalid tools")? {
                     let index = fragment
                         .get("index")
@@ -331,6 +334,9 @@ fn valid_chat_chunk(payload: &Value, model: &str) -> bool {
                                         },
                                     )
                                     && delta.get("tool_calls").is_none_or(|calls| {
+                                        if calls.is_null() {
+                                            return true;
+                                        }
                                         calls.as_array().is_some_and(|calls| {
                                             calls.iter().all(|call| {
                                                 call.is_object()
