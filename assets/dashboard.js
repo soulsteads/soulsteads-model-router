@@ -28,6 +28,7 @@
   let activeController = null;
   let payload = null;
   let selectedRoute = null;
+const routingPreviews = new Map();
 
   // These are server-defined status vocabulary, not arbitrary identifiers.
   const healthLabels = new Set(["unknown", "unreachable", "reachable", "advertised", "ready", "serving", "stale", "cooling_down"]);
@@ -92,6 +93,7 @@
 
   function clearData(message) {
     payload = null;
+    routingPreviews.clear();
     empty(summary, "No router status loaded.");
     empty(routesNode, "No route data loaded.");
     empty(probesNode, "No probe data loaded.");
@@ -482,6 +484,7 @@
 
       // Simulate the deterministic part of rule evaluation locally; the router
       // is never called and the policy regex stays server-side.
+      const preview = routingPreviews.get(name);
       const controls = element("div", undefined, "routing-sim");
       const classSelect = element("select");
       classSelect.setAttribute("aria-label", `Credential class for ${name} simulation`);
@@ -495,6 +498,7 @@
         option.value = cls;
         classSelect.append(option);
       }
+      if (preview && classes.includes(preview.credentialClass)) classSelect.value = preview.credentialClass;
       const endpointSelect = element("select");
       endpointSelect.setAttribute("aria-label", `Endpoint for ${name} simulation`);
       for (const endpoint of ["chat", "responses"]) {
@@ -502,10 +506,11 @@
         option.value = endpoint;
         endpointSelect.append(option);
       }
+      if (preview) endpointSelect.value = preview.endpoint;
       const bytesInput = element("input");
       bytesInput.type = "number";
       bytesInput.min = "0";
-      bytesInput.value = "1024";
+      bytesInput.value = preview?.bytes ?? "1024";
       bytesInput.setAttribute("aria-label", `Input size in bytes for ${name} simulation`);
       const makeToggle = (label, initial) => {
         const labelNode = element("label", undefined, "routing-sim-toggle");
@@ -515,9 +520,9 @@
         labelNode.append(box, document.createTextNode(` ${label} for ${name} simulation`));
         return { labelNode, box };
       };
-      const stream = makeToggle("streaming", false);
-      const tools = makeToggle("tools", false);
-      const image = makeToggle("image", false);
+      const stream = makeToggle("streaming", preview?.stream ?? false);
+      const tools = makeToggle("tools", preview?.tools ?? false);
+      const image = makeToggle("image", preview?.image ?? false);
       const result = element("p", "Set a shape to preview rule evaluation.", "routing-sim-result");
       const rerun = () => {
         clear(result);
@@ -529,6 +534,10 @@
           image: image.box.checked,
           inputBytes: Number.isSafeInteger(Number(bytesInput.value)) && Number(bytesInput.value) >= 0 ? Number(bytesInput.value) : 0,
         };
+        routingPreviews.set(name, {
+          credentialClass: classSelect.value, endpoint: shape.endpoint, bytes: bytesInput.value,
+          stream: shape.stream, tools: shape.tools, image: shape.image,
+        });
         const outcome = simulateRouting(projection, shape);
         const shadow = projection.mode === "shadow";
         if (shadow) {
@@ -558,6 +567,7 @@
       controls.append(element("span", "Preview rule evaluation", "routing-sim-heading"), classSelect, endpointSelect, bytesInput, stream.labelNode, tools.labelNode, image.labelNode);
       controls.append(result);
       item.append(controls);
+      if (preview) rerun();
 
       // Alias grants alone do not establish target or endpoint reachability.
       const grants = policy.credential_grants && typeof policy.credential_grants === "object" && !Array.isArray(policy.credential_grants) ? policy.credential_grants : {};
