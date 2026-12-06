@@ -271,6 +271,7 @@ async fn decide(
         None,
         Instant::now(),
         ResponseContract::Chat,
+        None,
     );
     let (idx, permit, result) = tokio::time::timeout(
         Duration::from_secs(policy.decision_timeout_seconds),
@@ -294,7 +295,7 @@ impl Selection {
         let Some(key) = self.pin.take() else {
             return Ok(());
         };
-        // Commit atomically at the last local validation boundary. Never hold
+        // Commit atomically after target capacity is reserved. Never hold
         // this lock while dispatching the request upstream.
         let mut pins = runtime.pins.lock().unwrap();
         let now = Instant::now();

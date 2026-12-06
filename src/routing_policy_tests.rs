@@ -1745,3 +1745,62 @@ async fn routing_shadow_denied_advisory_is_absent_and_denied_baseline_never_judg
         );
     }
 }
+
+#[tokio::test]
+async fn capacity_rejected_first_request_does_not_pin_a_session() {
+    let upstream = decision_upstream().await;
+    let fixture = fixture_with_custom_config(
+        &upstream,
+        json!({"default_target":"target"}),
+        Some(true),
+        true,
+        |config| {
+            config["credentials"][0]["requests_per_minute"] = json!(10);
+            config["credentials"][0]["burst"] = json!(10);
+        },
+        |_| {},
+    );
+
+    let runtime = fixture.app.current();
+    let permits: Vec<_> = runtime
+        .semaphores
+        .iter()
+        .flat_map(|s| {
+            (0..s.available_permits())
+                .filter_map(|_| s.clone().try_acquire_owned().ok())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(!permits.is_empty());
+    let request = json!({"model":"smart","prompt_cache_key":"review-capacity","input":"hello","max_output_tokens":16});
+    let rejected = invoke(&fixture, "responses", request.clone()).await;
+    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(rejected.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("no_serving_capacity"));
+    assert_eq!(upstream.state.target_calls.load(AtomicOrdering::Relaxed), 0);
+    let key = crate::session_pin::pin_key("fixture", "smart", "pck:review-capacity");
+    assert!(
+        runtime
+            .pins
+            .lock()
+            .unwrap()
+            .get(&key, Instant::now())
+            .is_none(),
+        "busy first request pinned a target without dispatch"
+    );
+    drop(permits);
+    let admitted = invoke(&fixture, "responses", request).await;
+    assert_eq!(admitted.status(), StatusCode::OK);
+    assert_eq!(upstream.state.target_calls.load(AtomicOrdering::Relaxed), 1);
+    assert_eq!(
+        runtime
+            .pins
+            .lock()
+            .unwrap()
+            .get(&key, Instant::now())
+            .as_deref(),
+        Some("target")
+    );
+}

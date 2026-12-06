@@ -184,11 +184,6 @@ async fn chat_inner(
             return error;
         }
     };
-    if let Some(selection) = selection.as_mut() {
-        if let Err(error) = selection.admit(&runtime) {
-            return error;
-        }
-    }
     let started = Instant::now();
     let (route_idx, route_permit, prepared) = match forward_validated(
         &runtime,
@@ -202,6 +197,7 @@ async fn chat_inner(
         affinity_key.as_ref(),
         started,
         ResponseContract::Chat,
+        selection.as_mut(),
     )
     .await
     {
@@ -429,11 +425,6 @@ async fn responses_inner(
             return error;
         }
     };
-    if let Some(selection) = selection.as_mut() {
-        if let Err(error) = selection.admit(&runtime) {
-            return error;
-        }
-    }
     let started = Instant::now();
     let (route_idx, route_permit, prepared) = match forward_validated(
         &runtime,
@@ -453,6 +444,7 @@ async fn responses_inner(
         affinity_key.as_ref(),
         started,
         ResponseContract::Responses,
+        selection.as_mut(),
     )
     .await
     {
@@ -634,6 +626,7 @@ pub(super) async fn embeddings(
                 .and_then(Value::as_u64)
                 .filter(|&n| n > 0),
         },
+        None,
     )
     .await
     {
