@@ -1356,3 +1356,84 @@ async fn timeout_fix_retry_floor_is_disabled_by_default() {
         assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
     }
 }
+
+#[tokio::test]
+async fn managed_chat_stream_keeps_one_completion_id() {
+    let ids = ("chatcmpl-original", "chatcmpl-changed");
+    for (case, change_at) in [
+        ("delta", Some(2)),
+        ("terminal", Some(3)),
+        ("usage", Some(4)),
+        ("non-string ID", Some(2)),
+        ("stable", None),
+    ] {
+        let mut upstream = String::new();
+        for (idx, mut event) in [
+            json!({"choices":[{"index":0,"delta":{"content":"prefix"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"without-id"}}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"suffix"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}),
+        ].into_iter().enumerate() {
+            event["model"] = json!("fixture");
+            if case == "non-string ID" && change_at == Some(idx) {
+                event["id"] = Value::Null;
+            } else if idx != 1 {
+                event["id"] = json!(if change_at == Some(idx) { ids.1 } else { ids.0 });
+            }
+            upstream.push_str(&format!("data: {event}\n\n"));
+        }
+        upstream.push_str("data: [DONE]\n\n");
+        let routes = [
+            mock_http(
+                StatusCode::OK,
+                "text/event-stream",
+                Bytes::from(upstream),
+                true,
+            )
+            .await,
+            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"replayed"}}]}))
+                .await,
+        ];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(runtime.clone(), headers, "chat", json!({"stream":true})).await;
+        assert_eq!(response.status(), StatusCode::OK, "{case}");
+        let mut stream = response.into_body().into_data_stream();
+        let mut frames = Vec::new();
+        let mut failures = 0;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .unwrap()
+        {
+            match chunk {
+                Ok(chunk) => frames.push(String::from_utf8(chunk.to_vec()).unwrap()),
+                Err(error) => {
+                    assert!(!error.to_string().contains(ids.1));
+                    failures += 1;
+                }
+            }
+        }
+        assert_eq!(failures, u64::from(change_at.is_some()), "{case}");
+        assert_eq!(frames.len(), change_at.unwrap_or(6), "{case}");
+        assert!(
+            frames[0].contains("prefix") && frames[0].contains(ids.0),
+            "{case}"
+        );
+        assert!(
+            frames[1].contains("without-id") && !frames[1].contains(ids.0),
+            "{case}"
+        );
+        assert!(frames.iter().all(|frame| !frame.contains(ids.1)), "{case}");
+        assert_eq!(
+            frames.iter().any(|frame| frame.contains("[DONE]")),
+            change_at.is_none(),
+            "{case}"
+        );
+        assert_eq!(
+            runtime.route_completions[0].load(Ordering::Relaxed),
+            u64::from(change_at.is_none())
+        );
+        assert_eq!(runtime.upstream_errors.load(Ordering::Relaxed), failures);
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
+    }
+}

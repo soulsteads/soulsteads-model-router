@@ -103,6 +103,7 @@ impl ProgressClock {
 
 #[derive(Default)]
 struct ChatToolFragments {
+    completion_id: Option<String>,
     calls: std::collections::BTreeMap<(u64, u64), Value>,
     choices: std::collections::BTreeSet<u64>,
     finished_choices: std::collections::BTreeSet<u64>,
@@ -111,6 +112,16 @@ struct ChatToolFragments {
 
 impl ChatToolFragments {
     fn absorb(&mut self, value: &Value) -> Result<(), &'static str> {
+        // A missing ID is allowed for compatible upstreams, but it must not
+        // reset the ID established by an earlier chunk.
+        if let Some(id) = value.get("id") {
+            let id = id.as_str().ok_or("Invalid Chat completion ID")?;
+            match self.completion_id.as_deref() {
+                Some(previous) if previous != id => return Err("Chat completion ID changed"),
+                Some(_) => {}
+                None => self.completion_id = Some(id.to_owned()),
+            }
+        }
         for choice in value["choices"].as_array().ok_or("Invalid choices")? {
             let choice_index = match choice.get("index").and_then(Value::as_u64) {
                 Some(index) => index,
