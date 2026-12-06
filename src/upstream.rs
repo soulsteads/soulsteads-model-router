@@ -26,7 +26,9 @@ impl ResponseContract {
     fn valid(self, payload: &Value, model: &str, expected_choices: u64) -> bool {
         match self {
             Self::Chat => {
-                valid_chat(payload, model) && valid_chat_choice_indexes(payload, expected_choices)
+                valid_chat(payload, model)
+                    && valid_chat_choice_indexes(payload, expected_choices)
+                    && valid_chat_finish_reasons(payload)
             }
             Self::Responses => valid_responses(payload, model, true),
             Self::Embeddings {
@@ -380,6 +382,20 @@ fn valid_function_with_limit(function: &Value, arguments_limit: usize) -> bool {
             .get("arguments")
             .and_then(Value::as_str)
             .is_some_and(|args| args.len() <= arguments_limit)
+}
+
+fn valid_chat_finish_reasons(payload: &Value) -> bool {
+    payload
+        .get("choices")
+        .and_then(Value::as_array)
+        .is_some_and(|choices| {
+            choices.iter().all(|choice| {
+                matches!(
+                    choice.get("finish_reason").and_then(Value::as_str),
+                    Some("stop" | "length" | "tool_calls" | "content_filter" | "function_call")
+                )
+            })
+        })
 }
 
 fn valid_chat_choice_indexes(payload: &Value, expected: u64) -> bool {

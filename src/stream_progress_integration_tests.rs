@@ -108,7 +108,7 @@ async fn progress_timeout_does_not_replay_or_clear_fresh_qualification() {
             task,
             calls,
         },
-        mock_route(json!({"model":"fixture","choices":[{"message":{"content":"replayed"}}]})).await,
+        mock_route(json!({"model":"fixture","choices":[{"message":{"content":"replayed"},"finish_reason":"stop"}]})).await,
     ];
     let (_dir, runtime, headers) = fixture_with_policy(&routes, "chat", progress_policy(3));
     let qualified = runtime.observations.lock().unwrap()[0].qualified;
@@ -156,7 +156,7 @@ async fn hard_deadline_without_progress_clock_is_local_timeout() {
             task,
             calls,
         },
-        mock_route(json!({"model":"fixture","choices":[{"message":{"content":"replayed"}}]})).await,
+        mock_route(json!({"model":"fixture","choices":[{"message":{"content":"replayed"},"finish_reason":"stop"}]})).await,
     ];
     let (_dir, runtime, headers) = fixture_with_policy(&routes, "chat", hard_deadline_policy());
     let qualified = runtime.observations.lock().unwrap()[0].qualified;

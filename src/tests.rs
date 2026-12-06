@@ -1467,7 +1467,7 @@ async fn timeout_fix_qualification_probe_restores_serving_from_invalidated_state
                     "/v1/chat/completions",
                     post(|| async {
                         axum::Json(
-                            json!({"model":"qwen38","choices":[{"message":{"content":"ok"}}]}),
+                            json!({"model":"qwen38","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}),
                         )
                     }),
                 ),

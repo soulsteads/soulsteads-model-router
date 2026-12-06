@@ -192,7 +192,7 @@ async fn decision_handler(
     }
     let mut payload = json!({
         "model": request["model"],
-        "choices": [{"message": {"content": "target served"}}]
+        "choices": [{"message": {"content": "target served"},"finish_reason":"stop"}]
     });
     if let Some(usage) = state.target_usage.lock().unwrap().clone() {
         payload["usage"] = usage;
