@@ -2,6 +2,56 @@
 use axum::{body::Body, extract::Request, middleware::Next, response::Response};
 use futures_util::StreamExt;
 use tracing::{Instrument, info, warn};
+
+/// Internal evidence that no upstream received this request. Backends cannot
+/// supply the corresponding response header.
+#[derive(Clone)]
+pub(crate) struct PreDispatchRateLimit;
+
+fn mark_local_admission(response: &mut Response) {
+    const HEADER: &str = "x-soulsteads-admission";
+    if response
+        .extensions()
+        .get::<PreDispatchRateLimit>()
+        .is_some()
+    {
+        response
+            .headers_mut()
+            .insert(HEADER, axum::http::HeaderValue::from_static("rate-limit"));
+    } else {
+        response.headers_mut().remove(HEADER);
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_429_has_retry_hint_and_reserved_marker() {
+        let mut response = crate::rate_limited(5);
+        mark_local_admission(&mut response);
+        assert_eq!(response.status(), 429);
+        assert_eq!(response.headers()["retry-after"], "5");
+        assert_eq!(response.headers()["x-soulsteads-admission"], "rate-limit");
+        let bytes = axum::body::to_bytes(response.into_body(), 2048)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "rate_limit_exceeded");
+    }
+
+    #[test]
+    fn strips_reserved_marker_from_backend_responses() {
+        let mut response = Response::new(Body::empty());
+        response.headers_mut().insert(
+            "x-soulsteads-admission",
+            axum::http::HeaderValue::from_static("rate-limit"),
+        );
+        mark_local_admission(&mut response);
+        assert!(!response.headers().contains_key("x-soulsteads-admission"));
+    }
+}
 #[cfg(test)]
 #[path = "audit_timing_tests.rs"]
 mod audit_timing_tests;
@@ -87,6 +137,7 @@ pub(crate) async fn correlate(mut request: Request, next: Next) -> Response {
     .instrument(span.clone())
     .await;
     response.headers_mut().insert("x-request-id", id);
+    mark_local_admission(&mut response);
     let (parts, body) = response.into_parts();
     // SSE is consumed after the handler future returns. Instrument each poll,
     // not just response construction, so stream and route-failure logs retain ID.
