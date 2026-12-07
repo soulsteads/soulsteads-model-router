@@ -364,9 +364,9 @@ fn valid_chat_chunk(payload: &Value, model: &str) -> bool {
                                 .is_none_or(|reason| reason.is_null() || reason.is_string())
                             && choice.get("delta").is_some_and(|delta| {
                                 valid_envelope(delta, model, false)
-                                    && delta
-                                        .get("role")
-                                        .is_none_or(|role| role.as_str() == Some("assistant"))
+                                    && delta.get("role").is_none_or(|role| {
+                                        role.is_null() || role.as_str() == Some("assistant")
+                                    })
                                     && ["content", "reasoning", "reasoning_content"].iter().all(
                                         |key| {
                                             delta.get(key).is_none_or(|value| {
@@ -730,5 +730,27 @@ mod decoder_tests {
         let mut decoder = SseDecoder::default();
         let event = decoder.next_event(&mut frame.as_slice()).unwrap().unwrap();
         assert_eq!(event.data.unwrap().len(), payload_len);
+    }
+}
+
+#[cfg(test)]
+mod qwen4_stream_role_tests {
+    use super::*;
+
+    #[test]
+    fn qwen4_null_role_tool_delta_is_valid() {
+        let mut frame = serde_json::json!({
+            "object": "chat.completion.chunk", "model": "qwen4",
+            "choices": [{"index": 0, "finish_reason": null, "delta": {
+                "role": null, "content": null,
+                "tool_calls": [{"index": 0, "id": "call_fixture", "type": "function",
+                                "function": {"name": "record_probe", "arguments": "{}"}}]
+            }}]
+        });
+        assert!(valid_chat_chunk(&frame, "qwen4"));
+        for invalid in [serde_json::json!("user"), serde_json::json!(0)] {
+            frame["choices"][0]["delta"]["role"] = invalid;
+            assert!(!valid_chat_chunk(&frame, "qwen4"));
+        }
     }
 }
