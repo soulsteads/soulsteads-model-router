@@ -413,7 +413,7 @@ async fn authenticate(
     }
     Ok(found)
 }
-fn rate_check(credential: &CredentialState) -> bool {
+fn rate_check(credential: &CredentialState) -> Result<(), u64> {
     let mut rate = credential.rate.lock().unwrap();
     let now = Instant::now();
     rate.tokens = (rate.tokens
@@ -422,11 +422,29 @@ fn rate_check(credential: &CredentialState) -> bool {
         .min(credential.burst as f64);
     rate.last = now;
     if rate.tokens < 1.0 {
-        false
+        // Valid policies refill at a positive rate. Round up so a client
+        // following the hint does not retry before a token can be available.
+        Err(((1.0 - rate.tokens) * 60.0 / f64::from(credential.requests_per_minute)).ceil() as u64)
     } else {
         rate.tokens -= 1.0;
-        true
+        Ok(())
     }
+}
+
+fn rate_limited(retry_after_secs: u64) -> Response {
+    let mut response = json_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limit_exceeded",
+        "Rate limit exceeded",
+    );
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from(retry_after_secs),
+    );
+    response
+        .extensions_mut()
+        .insert(request_logging::PreDispatchRateLimit);
+    response
 }
 fn matcher_id(
     runtime: &Runtime,
@@ -468,12 +486,8 @@ async fn authorize(
     }) {
         return Err(unauthorized());
     }
-    if !rate_check(&cfg) {
-        return Err(json_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limit_exceeded",
-            "Rate limit exceeded",
-        ));
+    if let Err(retry_after_secs) = rate_check(&cfg) {
+        return Err(rate_limited(retry_after_secs));
     }
     Ok(cfg)
 }

@@ -554,6 +554,42 @@ fn routing_status_reports_projected_policies_without_prompt_material() {
     );
 }
 
+#[tokio::test]
+async fn credential_rate_limit_rejects_before_dispatch_with_retry_after() {
+    let (_dir, app) = capacity_test_app();
+    let runtime = app.current();
+    let credential = runtime.auth.read().unwrap().credentials["operator"].clone();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer local-test-operator-key-1234567890"),
+    );
+    assert!(authorize(&runtime, &headers).await.is_ok());
+
+    {
+        let mut bucket = credential.rate.lock().unwrap();
+        bucket.tokens = 0.0;
+        bucket.last = Instant::now();
+    }
+    let response = match authorize(&runtime, &headers).await {
+        Ok(_) => panic!("empty bucket admitted a request"),
+        Err(response) => response,
+    };
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let seconds: u64 = response.headers()[header::RETRY_AFTER]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=60_u64.div_ceil(u64::from(credential.requests_per_minute))).contains(&seconds));
+    assert!(
+        response
+            .extensions()
+            .get::<request_logging::PreDispatchRateLimit>()
+            .is_some()
+    );
+}
+
 fn capacity_test_app() -> (tempfile::TempDir, AppState) {
     let dir = tempfile::tempdir().unwrap();
     let key = dir.path().join("operator.key");
