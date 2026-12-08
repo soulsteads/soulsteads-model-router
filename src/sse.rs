@@ -103,6 +103,7 @@ impl ProgressClock {
 
 #[derive(Default)]
 struct ChatToolFragments {
+    completion_id: Option<String>,
     calls: std::collections::BTreeMap<(u64, u64), Value>,
     choices: std::collections::BTreeSet<u64>,
     finished_choices: std::collections::BTreeSet<u64>,
@@ -111,6 +112,16 @@ struct ChatToolFragments {
 
 impl ChatToolFragments {
     fn absorb(&mut self, value: &Value) -> Result<(), &'static str> {
+        // A missing ID is allowed for compatible upstreams, but it must not
+        // reset the ID established by an earlier chunk.
+        if let Some(id) = value.get("id") {
+            let id = id.as_str().ok_or("Invalid Chat completion ID")?;
+            match self.completion_id.as_deref() {
+                Some(previous) if previous != id => return Err("Chat completion ID changed"),
+                Some(_) => {}
+                None => self.completion_id = Some(id.to_owned()),
+            }
+        }
         for choice in value["choices"].as_array().ok_or("Invalid choices")? {
             let choice_index = match choice.get("index").and_then(Value::as_u64) {
                 Some(index) => index,
@@ -122,14 +133,22 @@ impl ChatToolFragments {
             if choice_index >= 128 {
                 return Err("Invalid choice index");
             }
-            self.choices.insert(choice_index);
-            if choice
-                .get("finish_reason")
-                .and_then(Value::as_str)
-                .is_some()
-            {
-                self.finished_choices.insert(choice_index);
+            if self.finished_choices.contains(&choice_index) {
+                return Err("Chat choice already finished");
             }
+            let finished = match choice.get("finish_reason") {
+                None | Some(Value::Null) => false,
+                Some(reason)
+                    if matches!(
+                        reason.as_str(),
+                        Some("stop" | "length" | "tool_calls" | "content_filter" | "function_call")
+                    ) =>
+                {
+                    true
+                }
+                Some(_) => return Err("Invalid Chat finish reason"),
+            };
+            self.choices.insert(choice_index);
             if let Some(calls) = choice["delta"]
                 .get("tool_calls")
                 .filter(|calls| !calls.is_null())
@@ -178,6 +197,9 @@ impl ChatToolFragments {
                     }
                 }
             }
+            if finished {
+                self.finished_choices.insert(choice_index);
+            }
         }
         Ok(())
     }
@@ -222,6 +244,7 @@ pub(super) struct SseDecoder {
     event: Option<String>,
     size: usize,
     after_cr: bool,
+    stream_started: bool,
 }
 
 pub(super) struct SseEvent {
@@ -237,6 +260,21 @@ impl SseDecoder {
     ) -> Result<Option<SseEvent>, &'static str> {
         while let Some((&byte, rest)) = input.split_first() {
             *input = rest;
+            if !self.stream_started {
+                // SSE ignores one leading UTF-8 BOM. Hold a possible prefix
+                // across chunks, and count those bytes only if it isn't a BOM.
+                const BOM: &[u8] = b"\xef\xbb\xbf";
+                if BOM.get(self.line.len()) == Some(&byte) {
+                    self.line.push(byte);
+                    if self.line.len() == BOM.len() {
+                        self.line.clear();
+                        self.stream_started = true;
+                    }
+                    continue;
+                }
+                self.stream_started = true;
+                self.size = self.line.len();
+            }
             if self.after_cr {
                 self.after_cr = false;
                 if byte == b'\n' {
@@ -302,6 +340,9 @@ impl SseEvent {
 fn valid_chat_chunk(payload: &Value, model: &str) -> bool {
     valid_envelope(payload, model, false)
         && payload
+            .get("usage")
+            .is_none_or(|usage| usage.is_null() || valid_chat_usage(usage))
+        && payload
             .get("object")
             .is_none_or(|object| object.as_str() == Some("chat.completion.chunk"))
         && payload
@@ -323,9 +364,9 @@ fn valid_chat_chunk(payload: &Value, model: &str) -> bool {
                                 .is_none_or(|reason| reason.is_null() || reason.is_string())
                             && choice.get("delta").is_some_and(|delta| {
                                 valid_envelope(delta, model, false)
-                                    && delta
-                                        .get("role")
-                                        .is_none_or(|role| role.as_str() == Some("assistant"))
+                                    && delta.get("role").is_none_or(|role| {
+                                        role.is_null() || role.as_str() == Some("assistant")
+                                    })
                                     && ["content", "reasoning", "reasoning_content"].iter().all(
                                         |key| {
                                             delta.get(key).is_none_or(|value| {
@@ -372,13 +413,19 @@ fn valid_chat_chunk(payload: &Value, model: &str) -> bool {
             })
 }
 
+#[derive(Default)]
+struct ResponseStreamState {
+    id: Option<String>,
+    saw_completed: bool,
+}
+
 fn normalize_event(
     event: SseEvent,
     alias: &str,
     model: &str,
     responses: bool,
     needs_tail: bool,
-    saw_completed: &mut bool,
+    response_state: &mut ResponseStreamState,
     tools: &mut ChatToolFragments,
 ) -> Result<(Vec<u8>, bool, bool, bool), &'static str> {
     if matches!(
@@ -422,6 +469,16 @@ fn normalize_event(
         {
             return Err("Upstream Responses event failed");
         }
+        // Track response envelope IDs, not item or tool call IDs. Omitting an
+        // ID does not reset the identity established by an earlier event.
+        if let Some(id) = value.get("response").and_then(|r| r.get("id")) {
+            let id = id.as_str().ok_or("Invalid Responses ID")?;
+            match response_state.id.as_deref() {
+                Some(previous) if previous != id => return Err("Responses ID changed"),
+                Some(_) => {}
+                None => response_state.id = Some(id.to_owned()),
+            }
+        }
         for key in ["item", "part", "message"] {
             if value
                 .get(key)
@@ -437,9 +494,10 @@ fn normalize_event(
                 .get("response")
                 .ok_or("Missing terminal Responses object")?;
             let valid_terminal = if kind == "response.done" {
-                *saw_completed
+                response_state.saw_completed
                     && valid_envelope(response, model, true)
                     && response.get("object").and_then(Value::as_str) == Some("response")
+                    && super::upstream::valid_responses_usage(response)
             } else {
                 valid_responses(response, model, true)
                     && response.get("status").and_then(Value::as_str)
@@ -453,12 +511,12 @@ fn normalize_event(
                 return Err("Invalid terminal Responses object");
             }
             if kind == "response.done" {
-                if !needs_tail || !*saw_completed {
+                if !needs_tail || !response_state.saw_completed {
                     return Err("Responses tail out of order");
                 }
                 terminal = true;
             } else {
-                *saw_completed = true;
+                response_state.saw_completed = true;
                 terminal = !needs_tail;
             }
         }
@@ -547,7 +605,7 @@ pub(super) fn validated_sse_with_tools(
         if let Some(clock) = &mut clock { clock.pause(prepared.handed_off.elapsed()); }
         let mut upstream = Some(Box::pin(prepared.response.bytes_stream()));
         let mut decoder = SseDecoder::default();
-        let mut saw_completed = false;
+        let mut response_state = ResponseStreamState::default();
         let mut tools = ChatToolFragments { expected_choices: Some(expected_choices), ..ChatToolFragments::default() };
         let mut saw_chat_choices = false;
         let mut projection = projection.map(|p| p.stream());
@@ -572,7 +630,7 @@ pub(super) fn validated_sse_with_tools(
                     Ok(None) => break,
                     Err(error) => break 'upstream StreamFailure::Invalid(error),
                 };
-                match normalize_event(event, &alias, &model, responses, needs_tail, &mut saw_completed, &mut tools) {
+                match normalize_event(event, &alias, &model, responses, needs_tail, &mut response_state, &mut tools) {
                     Ok((bytes, terminal, choice_bearing, progress)) => {
                         let bytes = match projection.as_mut().map(|p| p.restore(bytes.clone())) {
                             Some(Ok(bytes)) => bytes,
@@ -612,4 +670,87 @@ pub(super) fn validated_sse_with_tools(
         yield Err(io::Error::other(failure.category()));
     };
     Body::from_stream(stream)
+}
+
+#[cfg(test)]
+mod decoder_tests {
+    use super::{MAX_EVENT_BYTES, SseDecoder};
+
+    #[test]
+    fn strips_one_leading_bom_across_chunks_only_at_stream_start() {
+        let mut decoder = SseDecoder::default();
+        assert!(
+            decoder
+                .next_event(&mut b"\xef".as_slice())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            decoder
+                .next_event(&mut b"\xbb".as_slice())
+                .unwrap()
+                .is_none()
+        );
+        let mut input = b"\xbfdata: first\r\n\r\n\xef\xbb\xbfdata: later\n\n".as_slice();
+        let event = decoder.next_event(&mut input).unwrap().unwrap();
+        assert_eq!(event.data.as_deref(), Some(b"first".as_slice()));
+        let event = decoder.next_event(&mut input).unwrap().unwrap();
+        assert!(event.data.is_none());
+
+        let mut decoder = SseDecoder::default();
+        let mut input = b"\xef\xbb\xbf\xef\xbb\xbfdata: double\n\n".as_slice();
+        assert!(
+            decoder
+                .next_event(&mut input)
+                .unwrap()
+                .unwrap()
+                .data
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn leading_bom_only_line_is_empty_and_partial_matches_are_not_discarded() {
+        let mut decoder = SseDecoder::default();
+        let mut input = b"\xef\xbb\xbf\r\n\r\n".as_slice();
+        assert!(decoder.next_event(&mut input).unwrap().is_none());
+
+        let mut decoder = SseDecoder::default();
+        let mut input = b"\xef\xbb\xbe: value\n\n".as_slice();
+        let event = decoder.next_event(&mut input).unwrap().unwrap();
+        assert_eq!(event.fields, b"\xef\xbb\xbe: value\n");
+    }
+
+    #[test]
+    fn leading_bom_does_not_change_event_byte_limit() {
+        let mut frame = b"\xef\xbb\xbfdata: ".to_vec();
+        let payload_len = MAX_EVENT_BYTES - b"data: \n\n".len();
+        frame.extend(std::iter::repeat_n(b'x', payload_len));
+        frame.extend_from_slice(b"\n\n");
+        let mut decoder = SseDecoder::default();
+        let event = decoder.next_event(&mut frame.as_slice()).unwrap().unwrap();
+        assert_eq!(event.data.unwrap().len(), payload_len);
+    }
+}
+
+#[cfg(test)]
+mod qwen4_stream_role_tests {
+    use super::*;
+
+    #[test]
+    fn qwen4_null_role_tool_delta_is_valid() {
+        let mut frame = serde_json::json!({
+            "object": "chat.completion.chunk", "model": "qwen4",
+            "choices": [{"index": 0, "finish_reason": null, "delta": {
+                "role": null, "content": null,
+                "tool_calls": [{"index": 0, "id": "call_fixture", "type": "function",
+                                "function": {"name": "record_probe", "arguments": "{}"}}]
+            }}]
+        });
+        assert!(valid_chat_chunk(&frame, "qwen4"));
+        for invalid in [serde_json::json!("user"), serde_json::json!(0)] {
+            frame["choices"][0]["delta"]["role"] = invalid;
+            assert!(!valid_chat_chunk(&frame, "qwen4"));
+        }
+    }
 }

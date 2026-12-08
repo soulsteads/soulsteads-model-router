@@ -103,6 +103,16 @@ chat endpoint. `float` and `base64` output formats are supported when the
 selected backend can serve them. The response must have one unique index per
 input and consistent, nonempty, finite vectors.
 
+For valid upstream replies, Router fills in missing `object` tags (`list` for
+the response and `embedding` for each result). Incorrect tags still count as an
+invalid reply and can trigger failover.
+
+Router preserves omitted `usage` rather than inventing token counts. If your
+OpenAI Python client reads `usage` or enables strict response validation, choose
+an embedding backend that returns both `usage.prompt_tokens` and
+`usage.total_tokens` as nonnegative integers. Malformed `usage` can trigger
+failover, but omitted `usage` does not.
+
 ## Context, capacity, and failure behavior
 
 - Configure total context ceilings for both alias and route. Admission accounts

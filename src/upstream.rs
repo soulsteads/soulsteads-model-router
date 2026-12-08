@@ -23,9 +23,13 @@ impl ResponseContract {
         }
     }
 
-    fn valid(self, payload: &Value, model: &str) -> bool {
+    fn valid(self, payload: &Value, model: &str, expected_choices: u64) -> bool {
         match self {
-            Self::Chat => valid_chat(payload, model),
+            Self::Chat => {
+                valid_chat(payload, model)
+                    && valid_chat_choice_indexes(payload, expected_choices)
+                    && valid_chat_finish_reasons(payload)
+            }
             Self::Responses => valid_responses(payload, model, true),
             Self::Embeddings {
                 count,
@@ -129,7 +133,8 @@ pub(super) async fn forward_validated(
     started: Instant,
     contract: ResponseContract,
     mut selection: Option<&mut super::model_routing::Selection>,
-) -> Result<(usize, OwnedSemaphorePermit, ValidatedBody), Response> {
+) -> Result<(usize, tokio::sync::OwnedSemaphorePermit, ValidatedBody), Response> {
+    let expected_choices = request["n"].as_u64().unwrap_or(1);
     let mut tried = Vec::new();
     let mut last_failure: Option<UpstreamFailure> = None;
     let policy = &runtime.policy.config.retry_policy;
@@ -299,14 +304,20 @@ pub(super) async fn forward_validated(
                                 response,
                                 clock,
                                 handed_off: tokio::time::Instant::now(),
-                                expected_choices: request["n"].as_u64().unwrap_or(1),
+                                expected_choices,
                             }),
                         ));
                     }
                     UpstreamFailure::InvalidBody
                 } else {
                     match bounded_json(response).await {
-                        Ok(payload) if contract.valid(&payload, &candidate.config.model) => {
+                        Ok(payload)
+                            if contract.valid(
+                                &payload,
+                                &candidate.config.model,
+                                expected_choices,
+                            ) =>
+                        {
                             crate::audit::observe(&payload, None);
                             crate::audit::backend("complete");
                             attempt.finish("validated", http_status);
@@ -373,8 +384,50 @@ fn valid_function_with_limit(function: &Value, arguments_limit: usize) -> bool {
             .is_some_and(|args| args.len() <= arguments_limit)
 }
 
+fn valid_chat_finish_reasons(payload: &Value) -> bool {
+    payload
+        .get("choices")
+        .and_then(Value::as_array)
+        .is_some_and(|choices| {
+            choices.iter().all(|choice| {
+                matches!(
+                    choice.get("finish_reason").and_then(Value::as_str),
+                    Some("stop" | "length" | "tool_calls" | "content_filter" | "function_call")
+                )
+            })
+        })
+}
+
+fn valid_chat_choice_indexes(payload: &Value, expected: u64) -> bool {
+    let Some(choices) = payload.get("choices").and_then(Value::as_array) else {
+        return false;
+    };
+    if u64::try_from(choices.len()).ok() != Some(expected) {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(choices.len());
+    choices.iter().all(|choice| {
+        match choice.get("index") {
+            // Retain compatibility with single-choice providers that omit index 0.
+            None => expected == 1,
+            Some(index) => index
+                .as_u64()
+                .is_some_and(|idx| idx < expected && seen.insert(idx)),
+        }
+    })
+}
+
+pub(super) fn valid_chat_usage(usage: &Value) -> bool {
+    ["prompt_tokens", "completion_tokens", "total_tokens"]
+        .into_iter()
+        .all(|key| usage.get(key).and_then(Value::as_u64).is_some())
+}
+
 pub(super) fn valid_chat(payload: &Value, model: &str) -> bool {
     valid_envelope(payload, model, true)
+        && payload
+            .get("usage")
+            .is_none_or(|usage| usage.is_null() || valid_chat_usage(usage))
         && payload
             .get("object")
             .is_none_or(|object| object.as_str() == Some("chat.completion"))
@@ -452,8 +505,10 @@ pub(super) fn valid_chat(payload: &Value, model: &str) -> bool {
                                     ]
                                     .iter()
                                     .any(|key| message.get(key).is_some())
-                                        || choice.get("finish_reason").and_then(Value::as_str)
-                                            == Some("length"))
+                                        || matches!(
+                                            choice.get("finish_reason").and_then(Value::as_str),
+                                            Some("length" | "content_filter")
+                                        ))
                             })
                     })
             })
@@ -484,19 +539,38 @@ pub(super) fn responses_semantic_error(payload: &Value) -> bool {
     visit(payload, 0)
 }
 
+fn valid_incomplete_details(payload: &Value) -> bool {
+    payload.get("incomplete_details").is_none_or(|details| {
+        details.is_null()
+            || details.as_object().is_some_and(|details| {
+                details.get("reason").is_none_or(|reason| {
+                    reason.is_null()
+                        || matches!(
+                            reason.as_str(),
+                            Some("max_output_tokens" | "content_filter")
+                        )
+                })
+            })
+    })
+}
+
 pub(super) fn valid_responses(payload: &Value, model: &str, require_output: bool) -> bool {
     valid_envelope(payload, model, true)
+        && valid_responses_usage(payload)
         && !responses_semantic_error(payload)
         && payload.get("object").and_then(Value::as_str) == Some("response")
-        && payload
-            .get("status")
-            .is_some_and(|status| matches!(status.as_str(), Some("completed" | "incomplete")))
+        && match payload.get("status").and_then(Value::as_str) {
+            Some("completed") => true,
+            Some("incomplete") => valid_incomplete_details(payload),
+            _ => false,
+        }
         && match payload.get("output") {
             None => !require_output,
             Some(output) => output.as_array().is_some_and(|items| {
                 let mut call_ids = std::collections::HashSet::new();
                 items.iter().all(|item| {
                     item.is_object()
+                        && !(payload["status"] == "completed" && item["status"] == "in_progress")
                         && item.get("error").is_none_or(Value::is_null)
                         && match item.get("type").and_then(Value::as_str) {
                             Some("message") => {
@@ -569,13 +643,24 @@ mod embedding_dimensions_tests {
                     dimensions,
                 };
                 assert_eq!(
-                    contract.valid(&payload, "m"),
+                    contract.valid(&payload, "m", 1),
                     accepted,
                     "base64={base64}, dimensions={dimensions:?}"
                 );
             }
         }
     }
+}
+
+pub(super) fn valid_responses_usage(payload: &Value) -> bool {
+    payload.get("usage").is_none_or(|usage| {
+        usage.is_null()
+            || usage.as_object().is_some_and(|usage| {
+                ["input_tokens", "output_tokens", "total_tokens"]
+                    .iter()
+                    .all(|key| usage.get(*key).and_then(Value::as_u64).is_some())
+            })
+    })
 }
 
 fn valid_embeddings(

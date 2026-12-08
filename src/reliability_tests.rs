@@ -1,5 +1,149 @@
 use super::*;
 
+#[tokio::test]
+async fn reported_finish_reason_requires_a_recognized_json_value() {
+    let reply = |text, reason: Option<Value>| {
+        let mut choice = json!({"index":0,"message":{"role":"assistant","content":text}});
+        if let Some(reason) = reason {
+            choice["finish_reason"] = reason;
+        }
+        json!({"model":"fixture","choices":[choice]})
+    };
+    for reason in [
+        None,
+        Some(Value::Null),
+        Some(json!("unexpected")),
+        Some(json!(17)),
+    ] {
+        let routes = [
+            mock_route(reply("primary", reason.clone())).await,
+            mock_route(reply("fallback", Some(json!("length")))).await,
+        ];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(runtime, headers, "chat", json!({})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body["choices"][0]["message"]["content"], "fallback",
+            "{reason:?}"
+        );
+        assert_eq!(body["choices"][0]["finish_reason"], "length");
+        assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+    }
+    let routes = [mock_route(reply("invalid", Some(Value::Null))).await];
+    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let response = invoke(runtime, headers, "chat", json!({})).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+}
+
+fn managed_contract_choice(index: u64, content: &str) -> Value {
+    json!({"index":index,"message":{"role":"assistant","content":content},"finish_reason":"stop"})
+}
+
+#[tokio::test]
+async fn reported_chat_contract_requires_requested_choice_count() {
+    let primary = json!({"model":"fixture","choices":[managed_contract_choice(0, "partial")]});
+    let fallback = json!({"model":"fixture","choices":[managed_contract_choice(1, "second"), managed_contract_choice(0, "first")]});
+    let routes = [mock_route(primary.clone()).await];
+    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let response = invoke(runtime, headers, "chat", json!({})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let routes = [mock_route(primary).await, mock_route(fallback).await];
+    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let response = invoke(runtime, headers, "chat", json!({"n":2})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["choices"].as_array().unwrap().len(), 2);
+    assert_eq!(body["choices"][0]["index"], 1);
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+    assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn reported_chat_contract_requires_exact_choice_indexes() {
+    for bad_indexes in [[0, 0], [0, 2]] {
+        let primary = json!({"model":"fixture","choices":bad_indexes.map(|i| managed_contract_choice(i, "invalid"))});
+        let routes = [mock_route(primary).await];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(runtime, headers, "chat", json!({"n":2})).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_GATEWAY,
+            "{bad_indexes:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reported_chat_contract_rejects_invalid_json_usage() {
+    let valid = json!({"prompt_tokens":2,"completion_tokens":3,"total_tokens":5,"prompt_tokens_details":{"cached_tokens":1}});
+    for invalid in [
+        json!({"prompt_tokens":"unknown","completion_tokens":3,"total_tokens":5}),
+        json!({"prompt_tokens":2,"completion_tokens":-1,"total_tokens":5}),
+        json!({"prompt_tokens":2,"completion_tokens":3}),
+        json!([]),
+    ] {
+        let primary = json!({"model":"fixture","choices":[managed_contract_choice(0,"primary")],"usage":invalid});
+        let fallback = json!({"model":"fixture","choices":[managed_contract_choice(0,"fallback")],"usage":valid});
+        let routes = [mock_route(primary).await, mock_route(fallback).await];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(runtime, headers, "chat", json!({})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["usage"], valid);
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test]
+async fn reported_chat_contract_validates_usage_after_sse_output() {
+    let good = json!({"prompt_tokens":2,"completion_tokens":0,"total_tokens":2});
+    for (usage, accepted) in [
+        (good, true),
+        (
+            json!({"prompt_tokens":"unknown","completion_tokens":0,"total_tokens":2}),
+            false,
+        ),
+        (Value::Null, false),
+    ] {
+        let bytes = format!(
+            "data:{}\n\ndata:{}\n\ndata:[DONE]\n\n",
+            json!({"choices":[{"index":0,"delta":{"content":"one"},"finish_reason":"stop"}],"usage":null}),
+            json!({"choices":[],"usage":usage})
+        );
+        let routes = [mock_http(StatusCode::OK,"text/event-stream",Bytes::from(bytes),true).await,
+            mock_route(json!({"model":"fixture","choices":[managed_contract_choice(0,"unexpected fallback")]})).await];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(
+            runtime,
+            headers,
+            "chat",
+            json!({"stream":true,"stream_options":{"include_usage":true}}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await;
+        assert_eq!(body.is_ok(), accepted, "{usage}");
+        if let Ok(body) = body {
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("\"completion_tokens\":0"));
+            assert!(text.contains("[DONE]"));
+        }
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
+    }
+}
+
 #[path = "stream_progress_integration_tests.rs"]
 mod stream_progress_integration_tests;
 
@@ -9,12 +153,12 @@ mod qualification_load_tests;
 #[tokio::test]
 async fn remediation_nonstream_choice_errors_fail_over_without_exposure() {
     for choice in [
-        json!({"error":{"message":"private-upstream-text"},"message":{"content":"ok"}}),
-        json!({"message":{"error":{"message":"private-upstream-text"},"content":"ok"}}),
+        json!({"finish_reason":"stop","error":{"message":"private-upstream-text"},"message":{"content":"ok"}}),
+        json!({"finish_reason":"stop","message":{"error":{"message":"private-upstream-text"},"content":"ok"}}),
     ] {
         let routes = vec![
             mock_route(json!({"model":"fixture","choices":[choice]})).await,
-            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"safe"}}]})).await,
+            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"safe"},"finish_reason":"stop"}]})).await,
         ];
         let (_dir, runtime, headers) = fixture(&routes, "chat");
         let response = invoke(runtime.clone(), headers, "chat", json!({})).await;
@@ -45,7 +189,7 @@ async fn remediation_stream_errors_and_premature_done_fail_without_replay() {
                 true,
             )
             .await,
-            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"replayed"}}]}))
+            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"replayed"},"finish_reason":"stop"}]}))
                 .await,
         ];
         let (_dir, runtime, headers) = fixture(&routes, "chat");
@@ -84,6 +228,137 @@ async fn remediation_stream_errors_and_premature_done_fail_without_replay() {
         assert_eq!(observations[0].failures, 3);
         assert!(observations[0].cooldown_until.is_some());
         assert!(observations[0].served.is_none());
+    }
+}
+
+#[tokio::test]
+async fn managed_chat_finish_reason_rejects_unknown_and_empty_reasons() {
+    check_managed_chat_finish_reasons(false).await;
+}
+
+#[tokio::test]
+async fn managed_chat_finish_reason_rejects_reopened_choices() {
+    check_managed_chat_finish_reasons(true).await;
+}
+
+async fn check_managed_chat_finish_reasons(reopened: bool) {
+    let frame = |choice: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({"model":"fixture", "choices":[choice]})
+        )
+    };
+    for (case, before_rejected, rejected, expect_error) in [
+        (
+            "unknown",
+            None,
+            json!({"index":0,"delta":{},"finish_reason":"unknown-reason"}),
+            true,
+        ),
+        (
+            "empty",
+            None,
+            json!({"index":0,"delta":{},"finish_reason":""}),
+            true,
+        ),
+        (
+            "wrong type",
+            None,
+            json!({"index":0,"delta":{},"finish_reason":false}),
+            true,
+        ),
+        (
+            "reopened",
+            Some("stop"),
+            json!({"index":0,"delta":{"content":"late-delta"},"finish_reason":null}),
+            true,
+        ),
+        (
+            "finished twice",
+            Some("stop"),
+            json!({"index":0,"delta":{},"finish_reason":"stop"}),
+            true,
+        ),
+        (
+            "stop",
+            None,
+            json!({"index":0,"delta":{},"finish_reason":"stop"}),
+            false,
+        ),
+        (
+            "length",
+            None,
+            json!({"index":0,"delta":{},"finish_reason":"length"}),
+            false,
+        ),
+        (
+            "content_filter",
+            None,
+            json!({"index":0,"delta":{},"finish_reason":"content_filter"}),
+            false,
+        ),
+    ] {
+        if reopened != before_rejected.is_some() {
+            continue;
+        }
+        let first = json!({"index":0,"delta":{"content":"first-delta"},"finish_reason":null});
+        let mut upstream = frame(first);
+        if let Some(reason) = before_rejected {
+            upstream.push_str(&frame(json!({"index":0,"delta":{},"finish_reason":reason})));
+        }
+        upstream.push_str(&frame(rejected));
+        upstream.push_str("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":5}}\n\ndata: [DONE]\n\n");
+        let routes = [
+            mock_http(
+                StatusCode::OK,
+                "text/event-stream",
+                Bytes::from(upstream),
+                true,
+            )
+            .await,
+            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"replayed"}}]}))
+                .await,
+        ];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(runtime.clone(), headers, "chat", json!({"stream":true})).await;
+        assert_eq!(response.status(), StatusCode::OK, "{case}");
+        let mut stream = response.into_body().into_data_stream();
+        let mut frames = Vec::new();
+        let mut failed = false;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .unwrap()
+        {
+            match chunk {
+                Ok(chunk) => frames.push(String::from_utf8(chunk.to_vec()).unwrap()),
+                Err(_) => failed = true,
+            }
+        }
+        assert!(frames[0].contains("first-delta"), "{case}");
+        assert_eq!(failed, expect_error, "{case}");
+        assert_eq!(
+            frames.iter().any(|frame| frame.contains("[DONE]")),
+            !expect_error,
+            "{case}"
+        );
+        assert_eq!(
+            frames.len(),
+            if expect_error {
+                1 + usize::from(before_rejected.is_some())
+            } else {
+                4
+            },
+            "{case}"
+        );
+        assert_eq!(
+            runtime.route_completions[0].load(Ordering::Relaxed),
+            u64::from(!expect_error)
+        );
+        assert_eq!(
+            runtime.upstream_errors.load(Ordering::Relaxed),
+            u64::from(expect_error)
+        );
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
     }
 }
 
@@ -301,11 +576,100 @@ async fn invoke(
 }
 
 #[tokio::test]
+async fn managed_responses_completed_output_json_rejects_in_progress_items() {
+    let item = |status| {
+        json!({"type":"message","role":"assistant","status":status,
+        "content":[{"type":"output_text","text":"fixture text","annotations":[]}]})
+    };
+    let reply = |status| {
+        json!({"object":"response","model":"fixture","status":"completed",
+        "output":[item("completed"), item(status)]})
+    };
+    let routes = [
+        mock_route(reply("in_progress")).await,
+        mock_route(reply("completed")).await,
+    ];
+    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let response = invoke(runtime.clone(), headers, "responses", json!({})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["output"][1]["status"], "completed");
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+    assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+    assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
+    assert_eq!(runtime.route_completions[1].load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn managed_responses_completed_output_sse_rejects_in_progress_terminal_items() {
+    let item = |status| {
+        json!({"id":"msg_fixture","type":"message","role":"assistant","status":status,
+        "content":[{"type":"output_text","text":"fixture text","annotations":[]}]})
+    };
+    for (response_status, item_status, valid) in [
+        ("completed", "in_progress", false),
+        ("completed", "completed", true),
+    ] {
+        let added = json!({"type":"response.output_item.added", "output_index":0,
+            "item":item("in_progress")});
+        let terminal = json!({"type":format!("response.{response_status}"),"response":{
+            "object":"response","model":"fixture","status":response_status,"output":[item(item_status)]}});
+        let upstream = format!("data: {added}\n\ndata: {terminal}\n\n");
+        let routes = [
+            mock_http(
+                StatusCode::OK,
+                "text/event-stream",
+                Bytes::from(upstream),
+                true,
+            )
+            .await,
+            mock_route(
+                json!({"object":"response","model":"fixture","status":"completed","output":[]}),
+            )
+            .await,
+        ];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(
+            runtime.clone(),
+            headers,
+            "responses",
+            json!({"stream":true}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        let mut text = String::new();
+        let mut errors = 0;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .unwrap()
+        {
+            match chunk {
+                Ok(chunk) => text.push_str(std::str::from_utf8(&chunk).unwrap()),
+                Err(_) => errors += 1,
+            }
+        }
+        assert!(text.contains("response.output_item.added") && text.contains("in_progress"));
+        assert_eq!(errors, u64::from(!valid), "{item_status}");
+        assert_eq!(text.contains("response.completed"), valid);
+        assert_eq!(
+            runtime.route_completions[0].load(Ordering::Relaxed),
+            u64::from(valid)
+        );
+        assert_eq!(runtime.upstream_errors.load(Ordering::Relaxed), errors);
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
 async fn malformed_nonstream_is_safe_and_not_a_success() {
     for payload in [
         json!({"error":{"message":"private-upstream-text"},"model":"wrong"}),
         json!(7),
-        json!({"model":"wrong","choices":[{"message":{"content":"ok"}}]}),
+        json!({"model":"wrong","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}),
         json!({"model":"fixture","choices":[]}),
     ] {
         let routes = vec![mock_route(payload).await];
@@ -403,9 +767,44 @@ async fn managed_chat_round_trips_structured_output_refusals() {
 }
 
 #[tokio::test]
+async fn managed_chat_preserves_content_filtered_terminal_replies_without_text() {
+    for message in [
+        json!({"role":"assistant","content":null}),
+        json!({"role":"assistant"}),
+    ] {
+        let routes = [
+            mock_route(json!({"model":"fixture","choices":[{
+                "index":0,"message":message,"finish_reason":"content_filter"
+            }]}))
+            .await,
+            mock_route(json!({"model":"fixture","choices":[{
+                "index":0,"message":{"role":"assistant","content":"Fallback reply"},
+                "finish_reason":"stop"
+            }]}))
+            .await,
+        ];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(runtime, headers, "chat", json!({})).await;
+        assert_eq!(response.status(), StatusCode::OK, "case: {message}");
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["choices"][0]["finish_reason"], "content_filter",
+            "case: {message}"
+        );
+        assert_eq!(body["choices"][0]["message"], message);
+        assert_eq!(routes[0].calls.load(Ordering::SeqCst), 1);
+        assert_eq!(routes[1].calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
 async fn managed_chat_invalid_refusal_replies_fail_over() {
     for message in [
         json!({"role":"assistant"}),
+        json!({"role":"assistant","content":null}),
         json!({"role":"assistant","content":null,"refusal":null}),
         json!({"role":"assistant","refusal":" "}),
         json!({"role":"assistant","content":"text","refusal":42}),
@@ -448,6 +847,67 @@ async fn malformed_nonstream_fails_over_before_alias_normalization() {
 }
 
 #[tokio::test]
+async fn managed_responses_replays_assistant_output_with_logprobs() {
+    let part = json!({"type":"output_text","text":"a","annotations":[],"logprobs":[
+        {"token":"a","bytes":[97],"logprob":-0.1,"top_logprobs":[{"token":"a","bytes":[97],"logprob":-0.1}]}
+    ]});
+    let routes = [mock_route(
+        json!({"object":"response","model":"fixture","status":"completed",
+        "output":[{"type":"message","role":"assistant","content":[part]}]}),
+    )
+    .await];
+    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let first = invoke(
+        runtime.clone(),
+        headers.clone(),
+        "responses",
+        json!({"store":false}),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let data = axum::body::to_bytes(first.into_body(), 4096).await.unwrap();
+    let response: Value = serde_json::from_slice(&data).unwrap();
+    let history = &response["output"][0];
+    assert_eq!(history["content"][0], part);
+    let next = invoke(
+        runtime.clone(),
+        headers.clone(),
+        "responses",
+        json!({"store":false,
+        "input":[history,{"role":"user","content":"Continue"}]}),
+    )
+    .await;
+    assert_eq!(next.status(), StatusCode::OK);
+    for (field, invalid) in [
+        ("bytes", json!([256])),
+        ("logprob", json!("-0.1")),
+        ("top_logprobs", json!({})),
+    ] {
+        let mut history = history.clone();
+        history["content"][0]["logprobs"][0][field] = invalid;
+        let next = invoke(
+            runtime.clone(),
+            headers.clone(),
+            "responses",
+            json!({"input":[history]}),
+        )
+        .await;
+        assert_eq!(next.status(), StatusCode::BAD_REQUEST, "{field}");
+    }
+    let mut part = part;
+    part["type"] = json!("input_text");
+    let next = invoke(
+        runtime,
+        headers,
+        "responses",
+        json!({"input":[{"role":"user","content":[part]}]}),
+    )
+    .await;
+    assert_eq!(next.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
 async fn responses_and_embeddings_reject_invalid_envelopes() {
     for (endpoint, payload) in [
         (
@@ -479,6 +939,89 @@ async fn responses_and_embeddings_reject_invalid_envelopes() {
         let response = invoke(runtime.clone(), headers, endpoint, json!({})).await;
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{endpoint}");
         assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn managed_embeddings_reject_invalid_dimensions_before_dispatch() {
+    let routes = [mock_route(json!({
+        "object":"list", "model":"fixture",
+        "data":[{"object":"embedding", "index":0, "embedding":[0.1,0.2]}]
+    }))
+    .await];
+    let (_dir, runtime, headers) = fixture(&routes, "embedding");
+    for dimensions in [
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!(2.0),
+        json!("2"),
+        json!(true),
+        json!(null),
+    ] {
+        let response = invoke(
+            runtime.clone(),
+            headers.clone(),
+            "embedding",
+            json!({"input":"hello", "dimensions":dimensions}),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "dimensions={dimensions}"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("dimensions"));
+        assert_eq!(routes[0].calls.load(Ordering::Relaxed), 0);
+    }
+
+    for (extra, expected) in [
+        (json!({"input":"hello"}), StatusCode::OK),
+        (json!({"input":"hello", "dimensions":2}), StatusCode::OK),
+        (
+            json!({"input":"hello", "dimensions":1}),
+            StatusCode::BAD_GATEWAY,
+        ),
+    ] {
+        let response = invoke(runtime.clone(), headers.clone(), "embedding", extra).await;
+        assert_eq!(response.status(), expected);
+    }
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 3);
+    assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn managed_embeddings_reject_empty_text_without_filtering_batches() {
+    for (input, expected_status) in [
+        (json!(""), StatusCode::BAD_REQUEST),
+        (json!([""]), StatusCode::BAD_REQUEST),
+        (json!(["hello", ""]), StatusCode::BAD_REQUEST),
+        (json!(["", "hello"]), StatusCode::BAD_REQUEST),
+        // Whitespace-only text remains accepted as an element of the batch.
+        (json!(["hello", " \t"]), StatusCode::OK),
+    ] {
+        let count = input.as_array().map_or(1, Vec::len);
+        let data: Vec<_> = (0..count)
+            .map(|index| json!({"object":"embedding", "index":index, "embedding":[0.1]}))
+            .collect();
+        let routes = [mock_route(json!({"object":"list", "model":"fixture", "data":data})).await];
+        let (_dir, runtime, headers) = fixture(&routes, "embedding");
+        let response = invoke(runtime, headers, "embedding", json!({"input":input})).await;
+        assert_eq!(response.status(), expected_status, "input={input}");
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        if expected_status == StatusCode::OK {
+            let reply: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(reply["data"].as_array().unwrap().len(), count);
+            assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+        } else {
+            assert!(String::from_utf8_lossy(&body).contains("empty"));
+            assert_eq!(routes[0].calls.load(Ordering::Relaxed), 0);
+        }
     }
 }
 
@@ -562,6 +1105,73 @@ async fn mock_http(
 }
 
 #[tokio::test]
+async fn managed_responses_replays_assistant_refusal_unchanged() {
+    let refusal = json!({"type":"refusal","refusal":"I don't have access to that record."});
+    let reply = json!({"object":"response","model":"fixture","status":"completed","output":[
+        {"type":"message","role":"assistant","status":"completed","content":[refusal]}
+    ]});
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback(axum::routing::post(
+        move |axum::Json(body): axum::Json<Value>| {
+            seen.lock().unwrap().push(body);
+            std::future::ready(axum::Json(reply.clone()))
+        },
+    ));
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let routes = [MockRoute {
+        address,
+        task,
+        calls: Arc::new(AtomicU64::new(0)),
+    }];
+    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let first = invoke(
+        runtime.clone(),
+        headers.clone(),
+        "responses",
+        json!({"store":false}),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(first.into_body(), 4096).await.unwrap();
+    let response: Value = serde_json::from_slice(&bytes).unwrap();
+    let history = &response["output"][0];
+    assert_eq!(history["content"][0], refusal);
+    let next = invoke(
+        runtime.clone(),
+        headers.clone(),
+        "responses",
+        json!({"store":false,
+        "input":[history,{"role":"user","content":"How can I request access?"}]}),
+    )
+    .await;
+    assert_eq!(next.status(), StatusCode::OK);
+    assert_eq!(requests.lock().unwrap()[1]["input"][0], *history);
+    for (role, content) in [
+        ("user", refusal),
+        ("assistant", json!({"type":"refusal","refusal":42})),
+        (
+            "assistant",
+            json!({"type":"refusal","refusal":"No access","text":"extra"}),
+        ),
+    ] {
+        let denied = invoke(
+            runtime.clone(),
+            headers.clone(),
+            "responses",
+            json!({"input":[
+                {"type":"message","role":role,"content":[content]}
+            ]}),
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn terminal_sse_releases_permits_before_delivery_without_eof() {
     let routes = vec![
         mock_http(
@@ -626,7 +1236,7 @@ async fn sse_framing_and_errors_are_validated_without_replay() {
                 true,
             )
             .await,
-            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"replayed"}}]}))
+            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"replayed"},"finish_reason":"stop"}]}))
                 .await,
         ];
         let (_dir, runtime, headers) = fixture(&routes, "chat");
@@ -652,6 +1262,61 @@ async fn sse_framing_and_errors_are_validated_without_replay() {
         assert_eq!(runtime.semaphores[0].available_permits(), 1);
         assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
     }
+}
+
+#[tokio::test]
+async fn responses_sse_rewrites_opening_model_with_or_without_leading_bom() {
+    let mut bodies = Vec::new();
+    for prefix in ["", "\u{feff}"] {
+        let mut bytes = prefix.to_owned();
+        for (kind, status) in [("created", "in_progress"), ("completed", "completed")] {
+            let event = json!({
+                "type": format!("response.{kind}"),
+                "response": {
+                    "id": "resp_fixture_test", "object": "response", "model": "fixture",
+                    "status": status, "output": []
+                }
+            });
+            bytes.push_str(&format!("data: {event}\n\n"));
+        }
+        let routes = [mock_http(
+            StatusCode::OK,
+            "text/event-stream",
+            Bytes::from(bytes),
+            true,
+        )
+        .await];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(
+            runtime.clone(),
+            headers,
+            "responses",
+            json!({"stream":true}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 1);
+        bodies.push(body);
+    }
+    assert_eq!(
+        bodies[0], bodies[1],
+        "a leading BOM must not change managed SSE"
+    );
+    let text = std::str::from_utf8(&bodies[0]).unwrap();
+    let events: Vec<Value> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["type"], "response.created");
+    assert_eq!(events[1]["type"], "response.completed");
+    let alias = events[0]["response"]["model"].as_str().unwrap();
+    assert_ne!(alias, "fixture");
+    assert_eq!(events[1]["response"]["model"], alias);
 }
 
 #[tokio::test]
@@ -708,11 +1373,183 @@ async fn responses_sse_preserves_qualified_tails_and_incomplete_outputs() {
 }
 
 #[tokio::test]
+async fn managed_responses_usage_json_rejects_malformed_counters() {
+    let good = json!({"object":"response","model":"fixture","status":"completed","output":[],
+        "usage":{"input_tokens":24,"output_tokens":16,"total_tokens":40}});
+    for (field, value) in [
+        ("input_tokens", json!("24")),
+        ("output_tokens", json!(-1)),
+        ("total_tokens", json!(1.5)),
+        ("input_tokens", Value::Null),
+    ] {
+        let mut malformed = good.clone();
+        malformed["usage"][field] = value;
+        let routes = [mock_route(malformed).await, mock_route(good.clone()).await];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(runtime.clone(), headers, "responses", json!({})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["usage"], good["usage"], "{field}");
+        assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+        assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
+        assert_eq!(runtime.route_completions[1].load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test]
+async fn managed_responses_usage_sse_rejects_malformed_terminal_counters() {
+    for (usage, accepted) in [
+        (
+            Some(json!({"input_tokens":"24","output_tokens":16,"total_tokens":40})),
+            false,
+        ),
+        (Some(json!({"input_tokens":24,"output_tokens":16})), false),
+        (Some(json!(40)), false),
+        (
+            Some(json!({"input_tokens":0,"output_tokens":0,"total_tokens":0})),
+            true,
+        ),
+        (Some(Value::Null), true),
+        (None, true),
+    ] {
+        let mut terminal = json!({"type":"response.completed","response":{
+            "object":"response","model":"fixture","status":"completed","output":[]
+        }});
+        if let Some(usage) = &usage {
+            terminal["response"]["usage"] = usage.clone();
+        }
+        let prefix = json!({"type":"response.output_text.delta","delta":"visible-prefix"});
+        let frames = format!("data: {prefix}\n\ndata: {terminal}\n\n");
+        let routes = [
+            mock_http(
+                StatusCode::OK,
+                "text/event-stream",
+                Bytes::from(frames),
+                true,
+            )
+            .await,
+            mock_route(
+                json!({"object":"response","model":"fixture","status":"completed","output":[]}),
+            )
+            .await,
+        ];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(
+            runtime.clone(),
+            headers,
+            "responses",
+            json!({"stream":true}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        let mut forwarded = Vec::new();
+        let mut errors = 0;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .unwrap()
+        {
+            match chunk {
+                Ok(chunk) => forwarded.push(chunk),
+                Err(_) => errors += 1,
+            }
+        }
+        assert!(
+            std::str::from_utf8(&forwarded[0])
+                .unwrap()
+                .contains("visible-prefix")
+        );
+        assert_eq!(errors, u64::from(!accepted), "{usage:?}");
+        assert_eq!(forwarded.len(), if accepted { 2 } else { 1 });
+        if accepted {
+            let event = std::str::from_utf8(&forwarded[1])
+                .unwrap()
+                .strip_prefix("data: ")
+                .unwrap();
+            let event: Value = serde_json::from_str(event).unwrap();
+            assert_eq!(event["type"], "response.completed");
+            assert_eq!(event["response"].get("usage"), usage.as_ref());
+        }
+        assert_eq!(
+            runtime.route_completions[0].load(Ordering::Relaxed),
+            u64::from(accepted)
+        );
+        assert_eq!(runtime.upstream_errors.load(Ordering::Relaxed), errors);
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn managed_responses_usage_rejects_malformed_adapter_tail() {
+    let completed = json!({"type":"response.completed","response":{
+        "object":"response","model":"fixture","status":"completed","output":[]
+    }});
+    let done = json!({"type":"response.done","response":{
+        "object":"response","model":"fixture","usage":{"input_tokens":"24","output_tokens":16,"total_tokens":40}
+    }});
+    let frames = format!("data: {completed}\n\ndata: {done}\n\n");
+    let routes = [mock_http(
+        StatusCode::OK,
+        "text/event-stream",
+        Bytes::from(frames),
+        true,
+    )
+    .await];
+    let (dir, _runtime, headers) = fixture(&routes, "chat");
+    let mut policy = config::load(&dir.path().join("config.json")).unwrap();
+    policy.routes[0].config.responses_done_tail = true;
+    let runtime = make_runtime(policy, None).unwrap();
+    for obs in runtime.observations.lock().unwrap().iter_mut() {
+        obs.status = RouteStatus::Serving;
+        obs.checked = Some(Instant::now());
+        obs.qualified = Some(Instant::now());
+    }
+    let response = invoke(
+        runtime.clone(),
+        headers,
+        "responses",
+        json!({"stream":true}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let first = tokio::time::timeout(Duration::from_millis(500), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&first)
+            .unwrap()
+            .contains("response.completed")
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
+    assert_eq!(runtime.upstream_errors.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn retries_reach_third_distinct_route_for_every_endpoint() {
     for (endpoint, payload) in [
         (
             "chat",
-            json!({"model":"fixture","choices":[{"message":{"content":"third"}}]}),
+            json!({"model":"fixture","choices":[{"message":{"content":"third"},"finish_reason":"stop"}]}),
         ),
         (
             "responses",
@@ -840,6 +1677,90 @@ async fn total_deadline_covers_body_reads_for_every_endpoint() {
     }
 }
 
+fn incomplete_response(details: Value) -> Value {
+    json!({"object":"response", "model":"fixture", "status":"incomplete",
+        "output":[], "incomplete_details":details})
+}
+
+#[tokio::test]
+async fn managed_responses_incomplete_reason_json_falls_back_on_unknown_reason() {
+    let routes = [
+        mock_route(incomplete_response(json!({"reason":"unknown_reason"}))).await,
+        mock_route(incomplete_response(json!({"reason":"content_filter"}))).await,
+    ];
+    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let response = invoke(runtime.clone(), headers, "responses", json!({})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["status"], "incomplete");
+    assert_eq!(body["incomplete_details"]["reason"], "content_filter");
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+    assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+    assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn managed_responses_incomplete_reason_sse_checks_reported_reason() {
+    for (details, valid) in [
+        (json!({"reason":"unknown_reason"}), false),
+        (json!({"reason":42}), false),
+        (json!("max_output_tokens"), false),
+        (json!({"reason":"max_output_tokens"}), true),
+        (json!({"reason":"content_filter"}), true),
+        (json!({"reason":null}), true),
+        (json!({}), true),
+        (Value::Null, true),
+    ] {
+        let prefix = json!({"type":"response.output_text.delta", "delta":"visible-prefix"});
+        let terminal =
+            json!({"type":"response.incomplete", "response":incomplete_response(details.clone())});
+        let upstream = format!("data: {prefix}\n\ndata: {terminal}\n\n");
+        let routes = [
+            mock_http(
+                StatusCode::OK,
+                "text/event-stream",
+                Bytes::from(upstream),
+                true,
+            )
+            .await,
+            mock_route(incomplete_response(Value::Null)).await,
+        ];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(
+            runtime.clone(),
+            headers,
+            "responses",
+            json!({"stream":true}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        let mut text = String::new();
+        let mut errors = 0;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .unwrap()
+        {
+            match chunk {
+                Ok(chunk) => text.push_str(std::str::from_utf8(&chunk).unwrap()),
+                Err(_) => errors += 1,
+            }
+        }
+        assert!(text.contains("visible-prefix"));
+        assert_eq!(errors, u64::from(!valid), "{details}");
+        assert_eq!(text.contains("\"response.incomplete\""), valid, "{details}");
+        assert_eq!(
+            runtime.route_completions[0].load(Ordering::Relaxed),
+            u64::from(valid)
+        );
+        assert_eq!(runtime.upstream_errors.load(Ordering::Relaxed), errors);
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
+    }
+}
+
 #[tokio::test]
 async fn oversized_nonstream_body_is_bounded_and_fails_over() {
     let routes = vec![
@@ -850,13 +1771,92 @@ async fn oversized_nonstream_body_is_bounded_and_fails_over() {
             true,
         )
         .await,
-        mock_route(json!({"model":"fixture","choices":[{"message":{"content":"ok"}}]})).await,
+        mock_route(json!({"model":"fixture","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]})).await,
     ];
     let (_dir, runtime, headers) = fixture(&routes, "chat");
     let response = invoke(runtime.clone(), headers, "chat", json!({})).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
     assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn managed_embedding_replies_fill_missing_object_tags() {
+    for (omit_list, omit_item, base64) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let vector = if base64 {
+            json!("zczMPc3MTD4=")
+        } else {
+            json!([0.1, 0.2])
+        };
+        // Keep the upstream order, even when it differs from input order.
+        let mut expected = json!({
+            "object":"list", "model":"test",
+            "data":[
+                {"object":"embedding", "index":1, "embedding":vector},
+                {"object":"embedding", "index":0, "embedding":vector}
+            ]
+        });
+        if !base64 {
+            expected["usage"] = json!({"prompt_tokens":4, "total_tokens":4});
+        }
+        let mut upstream = expected.clone();
+        upstream["model"] = json!("fixture");
+        if omit_list {
+            upstream.as_object_mut().unwrap().remove("object");
+        }
+        if omit_item {
+            upstream["data"][1]
+                .as_object_mut()
+                .unwrap()
+                .remove("object");
+        }
+        let routes = [mock_route(upstream).await];
+        let (_dir, runtime, headers) = fixture(&routes, "embedding");
+        let encoding = if base64 { "base64" } else { "float" };
+        let response = invoke(
+            runtime.clone(),
+            headers,
+            "embedding",
+            json!({"encoding_format":encoding}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+        assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+        assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test]
+async fn managed_embedding_replies_fail_over_on_incorrect_object_tags() {
+    let valid = json!({
+        "object":"list", "model":"fixture",
+        "data":[
+            {"object":"embedding", "index":0, "embedding":[0.1]},
+            {"object":"embedding", "index":1, "embedding":[0.2]}
+        ]
+    });
+    for path in ["/object", "/data/1/object"] {
+        for invalid in [json!("wrong"), Value::Null] {
+            let mut primary = valid.clone();
+            *primary.pointer_mut(path).unwrap() = invalid;
+            let routes = [mock_route(primary).await, mock_route(valid.clone()).await];
+            let (_dir, runtime, headers) = fixture(&routes, "embedding");
+            let response = invoke(runtime.clone(), headers, "embedding", json!({})).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+            assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+            assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
+            assert_eq!(runtime.route_completions[1].load(Ordering::Relaxed), 1);
+        }
+    }
 }
 
 #[tokio::test]
@@ -1106,7 +2106,7 @@ async fn chat_null_function_call_preserves_text_and_modern_tools_without_failove
         let payload = json!({"object":"chat.completion","model":"fixture","choices":[{"index":0,"message":message,"finish_reason":"stop"}]});
         let routes = vec![
             mock_route(payload.clone()).await,
-            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"fallback"}}]}))
+            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"fallback"},"finish_reason":"stop"}]}))
                 .await,
         ];
         let (_dir, runtime, headers) = fixture(&routes, "chat");
@@ -1291,6 +2291,85 @@ fn response_tool_identity_is_continuable() {
 }
 
 #[tokio::test]
+async fn managed_responses_stream_keeps_one_response_id() {
+    let original = "resp_fixture_original";
+    let changed = "resp_fixture_changed";
+    for (status, terminal_id) in [
+        ("completed", changed),
+        ("incomplete", changed),
+        ("completed", original),
+        ("incomplete", original),
+    ] {
+        let created = json!({"type":"response.created", "response":{
+            "id":original, "object":"response", "model":"fixture", "status":"in_progress", "output":[]
+        }});
+        let delta = json!({"type":"response.output_text.delta", "item_id":"msg_fixture", "output_index":0,
+            "content_index":0, "delta":"visible-prefix"});
+        let mut terminal = json!({"type":format!("response.{status}"), "response":{
+            "id":terminal_id, "object":"response", "model":"fixture", "status":status, "output":[]
+        }});
+        if status == "incomplete" {
+            terminal["response"]["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        }
+        let upstream = format!("data: {created}\n\ndata: {delta}\n\ndata: {terminal}\n\n");
+        let routes = [
+            mock_http(
+                StatusCode::OK,
+                "text/event-stream",
+                Bytes::from(upstream),
+                true,
+            )
+            .await,
+            mock_route(
+                json!({"object":"response","model":"fixture","status":"completed","output":[]}),
+            )
+            .await,
+        ];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(
+            runtime.clone(),
+            headers,
+            "responses",
+            json!({"stream":true}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        let mut chunks = Vec::new();
+        let mut errors = 0;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .unwrap()
+        {
+            match chunk {
+                Ok(chunk) => chunks.push(String::from_utf8(chunk.to_vec()).unwrap()),
+                Err(error) => {
+                    assert!(!error.to_string().contains(changed));
+                    errors += 1;
+                }
+            }
+        }
+        let invalid = terminal_id != original;
+        assert_eq!(errors, u64::from(invalid), "{status}");
+        assert_eq!(chunks.len(), if invalid { 2 } else { 3 }, "{status}");
+        assert!(chunks[0].contains(original));
+        assert!(chunks[1].contains("visible-prefix"));
+        assert!(chunks.iter().all(|chunk| !chunk.contains(changed)));
+        if !invalid {
+            assert!(
+                chunks[2].contains(&format!("response.{status}")) && chunks[2].contains(original)
+            );
+        }
+        assert_eq!(
+            runtime.route_completions[0].load(Ordering::Relaxed),
+            u64::from(!invalid)
+        );
+        assert_eq!(runtime.upstream_errors.load(Ordering::Relaxed), errors);
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
 async fn responses_event_content_errors_are_rejected_before_exposure() {
     let bad = json!({"type":"message","content":[{"type":"output_text","error":{"message":"private-nested-event"}}]});
     for event in [
@@ -1348,7 +2427,7 @@ async fn timeout_fix_retry_floor_prevents_late_replay_and_releases_permits() {
             true,
         )
         .await,
-        mock_route(json!({"model":"fixture","choices":[{"message":{"content":"ok"}}]})).await,
+        mock_route(json!({"model":"fixture","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]})).await,
     ];
     let (_dir, runtime, headers) = fixture_with_policy(
         &routes,
@@ -1423,7 +2502,7 @@ async fn timeout_fix_early_failures_still_retry_with_sufficient_budget() {
     ] {
         let routes = vec![
             mock_http(code, "application/json", Bytes::from_static(b"{}"), false).await,
-            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"ok"}}]})).await,
+            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]})).await,
         ];
         let (_dir, runtime, headers) = fixture_with_policy(
             &routes,
@@ -1460,12 +2539,93 @@ async fn timeout_fix_retry_floor_is_disabled_by_default() {
                 true,
             )
             .await,
-            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"ok"}}]})).await,
+            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]})).await,
         ];
         let (_dir, runtime, headers) = fixture_with_policy(&routes, "chat", policy);
         let response = invoke(runtime.clone(), headers, "chat", json!({})).await;
         assert_eq!(response.status(), StatusCode::OK);
         drop(response);
         assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test]
+async fn managed_chat_stream_keeps_one_completion_id() {
+    let ids = ("chatcmpl-original", "chatcmpl-changed");
+    for (case, change_at) in [
+        ("delta", Some(2)),
+        ("terminal", Some(3)),
+        ("usage", Some(4)),
+        ("non-string ID", Some(2)),
+        ("stable", None),
+    ] {
+        let mut upstream = String::new();
+        for (idx, mut event) in [
+            json!({"choices":[{"index":0,"delta":{"content":"prefix"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"without-id"}}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"suffix"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}),
+        ].into_iter().enumerate() {
+            event["model"] = json!("fixture");
+            if case == "non-string ID" && change_at == Some(idx) {
+                event["id"] = Value::Null;
+            } else if idx != 1 {
+                event["id"] = json!(if change_at == Some(idx) { ids.1 } else { ids.0 });
+            }
+            upstream.push_str(&format!("data: {event}\n\n"));
+        }
+        upstream.push_str("data: [DONE]\n\n");
+        let routes = [
+            mock_http(
+                StatusCode::OK,
+                "text/event-stream",
+                Bytes::from(upstream),
+                true,
+            )
+            .await,
+            mock_route(json!({"model":"fixture","choices":[{"message":{"content":"replayed"}}]}))
+                .await,
+        ];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let response = invoke(runtime.clone(), headers, "chat", json!({"stream":true})).await;
+        assert_eq!(response.status(), StatusCode::OK, "{case}");
+        let mut stream = response.into_body().into_data_stream();
+        let mut frames = Vec::new();
+        let mut failures = 0;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .unwrap()
+        {
+            match chunk {
+                Ok(chunk) => frames.push(String::from_utf8(chunk.to_vec()).unwrap()),
+                Err(error) => {
+                    assert!(!error.to_string().contains(ids.1));
+                    failures += 1;
+                }
+            }
+        }
+        assert_eq!(failures, u64::from(change_at.is_some()), "{case}");
+        assert_eq!(frames.len(), change_at.unwrap_or(6), "{case}");
+        assert!(
+            frames[0].contains("prefix") && frames[0].contains(ids.0),
+            "{case}"
+        );
+        assert!(
+            frames[1].contains("without-id") && !frames[1].contains(ids.0),
+            "{case}"
+        );
+        assert!(frames.iter().all(|frame| !frame.contains(ids.1)), "{case}");
+        assert_eq!(
+            frames.iter().any(|frame| frame.contains("[DONE]")),
+            change_at.is_none(),
+            "{case}"
+        );
+        assert_eq!(
+            runtime.route_completions[0].load(Ordering::Relaxed),
+            u64::from(change_at.is_none())
+        );
+        assert_eq!(runtime.upstream_errors.load(Ordering::Relaxed), failures);
+        assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
     }
 }

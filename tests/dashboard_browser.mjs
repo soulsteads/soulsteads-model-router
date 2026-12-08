@@ -191,6 +191,38 @@ try {
   await page.getByLabel(/Image for fixture-routing-alias simulation/i).check();
   assert.match(await sim.innerText(), /Indeterminate.*text-first.*target-large/);
   assert.doesNotMatch(await sim.innerText(), /matches →|alpha-healthy|beta-full|decision model/);
+  const activePreview = page.locator(".routing-policy").filter({ has: page.getByRole("heading", { name: /fixture-routing-alias/ }) }).locator(".routing-sim");
+  await activePreview.getByLabel(/^Credential class/).selectOption("fixture-class");
+  await activePreview.getByLabel(/^Endpoint/).selectOption("responses");
+  await activePreview.getByLabel(/^Input size/).fill("3072");
+  const toggles = activePreview.getByRole("checkbox");
+  assert.equal(await toggles.count(), 3);
+  for (const toggle of await toggles.all()) await toggle.check();
+  const readPreview = () => activePreview.locator("select, input").evaluateAll((nodes) =>
+    nodes.map((node) => node.type === "checkbox" ? node.checked : node.value));
+  const expectedPreview = ["fixture-class", "responses", "3072", true, true, true];
+  assert.deepEqual(await readPreview(), expectedPreview);
+  const verdict = await sim.innerText();
+  await routingSearch.fill("fixture-routing-alia");
+  assert.deepEqual(await readPreview(), expectedPreview, "matching policy search must preserve the preview inputs");
+  assert.equal(await sim.innerText(), verdict, "search must recompute the same verdict");
+  await routingSearch.fill("not-a-routing-fixture");
+  assert.equal(await activePreview.count(), 0);
+  await routingSearch.fill("fixture-routing-alias");
+  assert.deepEqual(await readPreview(), expectedPreview, "temporarily hidden policies keep their previews");
+
+  await page.locator("#refresh-button").click();
+  await assertStatus(page, "Connected");
+  assert.deepEqual(await readPreview(), expectedPreview, "refresh must preserve the preview inputs");
+  assert.equal(await sim.innerText(), verdict, "refresh must recompute the same verdict on unchanged data");
+  const originalProjection = activeRouting.projection;
+  activeRouting.projection = { ...originalProjection, mode: "shadow", default_target: "target-small" };
+  await page.locator("#refresh-button").click();
+  await assertStatus(page, "Connected");
+  assert.deepEqual(await readPreview(), expectedPreview, "policy changes must preserve compatible inputs");
+  assert.match(await sim.innerText(), /Configured shadow default: target-small/, "refresh must use the updated policy");
+  activeRouting.projection = originalProjection;
+  await routingSearch.fill("");
   const shadow = page.locator(".routing-sim-result").last();
   await page.getByLabel(/Credential class for fixture-shadow simulation/i).selectOption("fixture-class");
   await page.getByLabel(/Tools for fixture-shadow simulation/i).check();
@@ -272,6 +304,7 @@ try {
   await page.locator("#operator-key").fill(operatorKey);
   await page.locator("#connect-button").click();
   await assertStatus(page, "Connected");
+  assert.deepEqual(await readPreview(), ["", "chat", "1024", false, false, false], "sign-out must clear preview state");
   await page.route(`${base}/status`, (route) => route.fulfill({ status: 503, body: "temporary failure" }), { times: 1 });
   await page.locator("#refresh-button").click();
   await page.waitForFunction(() => document.querySelector("#routes")?.textContent?.includes("No route data loaded"));

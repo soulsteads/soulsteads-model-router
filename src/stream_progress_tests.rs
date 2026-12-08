@@ -10,7 +10,7 @@ fn validated_progress_classification_excludes_decoys_and_snapshots() {
         ),
         (
             false,
-            json!({"choices":[],"usage":{"output_tokens":1}}),
+            json!({"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":1,"total_tokens":1}}),
             false,
         ),
         (false, json!({"choices":[{"delta":{"content":"x"}}]}), true),
@@ -71,7 +71,7 @@ fn validated_progress_classification_excludes_decoys_and_snapshots() {
             "backend",
             responses,
             false,
-            &mut false,
+            &mut ResponseStreamState::default(),
             &mut ChatToolFragments::default(),
         )
         .unwrap();
@@ -87,7 +87,7 @@ fn validated_progress_classification_excludes_decoys_and_snapshots() {
         "backend",
         false,
         false,
-        &mut false,
+        &mut ResponseStreamState::default(),
         &mut ChatToolFragments::default(),
     )
     .unwrap();
@@ -104,7 +104,7 @@ fn validated_progress_classification_excludes_decoys_and_snapshots() {
             "backend",
             false,
             false,
-            &mut false,
+            &mut ResponseStreamState::default(),
             &mut ChatToolFragments::default()
         )
         .is_err()
@@ -125,7 +125,7 @@ fn partial_event_bytes_are_not_validated_progress() {
             "backend",
             false,
             false,
-            &mut false,
+            &mut ResponseStreamState::default(),
             &mut ChatToolFragments::default()
         )
         .unwrap()

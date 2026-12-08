@@ -33,7 +33,7 @@ async fn loaded_probe_route(
                         tokio::time::sleep(Duration::from_millis(delay.load(Ordering::Relaxed)))
                             .await;
                     }
-                    axum::Json(json!({"model":"fixture","choices":[{"message":{"content":"ok"}}]}))
+                    axum::Json(json!({"model":"fixture","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}))
                 }
             }),
         );
@@ -211,7 +211,7 @@ async fn delayed_qualification_route(
                     count.fetch_add(1, Ordering::Relaxed);
                     started.notify_one();
                     tokio::time::sleep(delay).await;
-                    axum::Json(json!({"model":"fixture","choices":[{"message":{"content":"ok"}}]}))
+                    axum::Json(json!({"model":"fixture","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}))
                 }
             }),
         );
@@ -342,7 +342,7 @@ async fn qualification_body_deadline_gets_one_fast_reprobe() {
             async move { Body::from_stream(async_stream::stream! {
                 yield Ok::<_,std::io::Error>(bytes::Bytes::from_static(b"{"));
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                yield Ok::<_,std::io::Error>(bytes::Bytes::from_static(br#""model":"fixture","choices":[{"message":{"content":"ok"}}]}"#));
+                yield Ok::<_,std::io::Error>(bytes::Bytes::from_static(br#""model":"fixture","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#));
             }) }
         }));
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
