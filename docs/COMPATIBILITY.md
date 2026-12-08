@@ -58,6 +58,9 @@ private route configuration.
 Text, bounded function tools, tool-result continuation, and streamed tool calls
 are supported on capable routes. Structured output supports `json_schema` and
 `json_object` only when declared on the alias and selected route.
+Managed non-streaming Chat preserves a nonempty assistant `refusal` when
+`content` is omitted or `null`. Clients can send that message back as assistant
+history without adding text content.
 
 Managed Chat accepts `reasoning` as an alias for `reasoning_content` on
 assistant messages. The value must be a string or `null`. If both fields are

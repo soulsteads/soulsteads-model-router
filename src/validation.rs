@@ -436,6 +436,7 @@ pub(crate) fn validate_request_with_prompt_sizing(
                 "tool_calls",
                 "tool_call_id",
                 "reasoning_content",
+                "refusal",
             ]
             .contains(&key.as_str())
         }) {
@@ -466,16 +467,30 @@ pub(crate) fn validate_request_with_prompt_sizing(
                 "reasoning_content requires an assistant message and string or null value",
             ));
         }
-        // Tool contracts were validated above. OpenAI permits omitted content
-        // only for assistant messages carrying nonempty, valid tool calls.
+        let is_assistant = obj.get("role").and_then(Value::as_str) == Some("assistant");
+        let refusal = match obj.get("refusal") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(refusal)) if is_assistant => Some(refusal),
+            Some(_) => {
+                return Err(json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "refusal must be a string on an assistant message",
+                ));
+            }
+        };
+        let has_refusal = refusal.is_some_and(|refusal| !refusal.trim().is_empty());
+        // Tool contracts were validated above. A valid assistant refusal can
+        // also stand in for text without changing the message sent upstream.
         let content = obj
             .get("content")
             .or_else(|| {
-                (obj.get("role").and_then(Value::as_str) == Some("assistant")
-                    && obj
-                        .get("tool_calls")
-                        .and_then(Value::as_array)
-                        .is_some_and(|calls| !calls.is_empty()))
+                (has_refusal
+                    || (is_assistant
+                        && obj
+                            .get("tool_calls")
+                            .and_then(Value::as_array)
+                            .is_some_and(|calls| !calls.is_empty())))
                 .then_some(&Value::Null)
             })
             .ok_or_else(|| {
@@ -517,8 +532,7 @@ pub(crate) fn validate_request_with_prompt_sizing(
             }
         } else if !content.is_string()
             && !(content.is_null()
-                && obj.get("role").and_then(Value::as_str) == Some("assistant")
-                && obj.contains_key("tool_calls"))
+                && (has_refusal || (is_assistant && obj.contains_key("tool_calls"))))
         {
             return Err(json_error(
                 StatusCode::BAD_REQUEST,
