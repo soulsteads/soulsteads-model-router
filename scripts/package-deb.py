@@ -100,7 +100,7 @@ def main():
         shutil.copytree(notices, docs / notices.name, copy_function=shutil.copyfile)
         (control / 'control').write_text(
             f'Package: {PACKAGE}\nVersion: {version}\nArchitecture: amd64\n'
-            f'Section: utils\nPriority: optional\nMaintainer: Soulsteads\n'
+            f'Section: utils\nPriority: optional\nMaintainer: Soulsteads <soulsteads@gmail.com>\n'
             f'Depends: {depends}\nHomepage: https://github.com/soulsteads/{PACKAGE}\n'
             f'Description: {DESCRIPTION}\n',
         )

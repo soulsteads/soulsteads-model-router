@@ -1,5 +1,5 @@
 From 0ad41ed9ef56e86861f2f16b145de58c97bcfc9a Mon Sep 17 00:00:00 2001
-From: Soulsteads contributors <contributors@example.invalid>
+From: Soulsteads contributors <soulsteads@gmail.com>
 Date: Mon, 28 Sep 2026 01:56:51 +0000
 Subject: [PATCH] Handle cancellation during Codex worker acquisition
 
