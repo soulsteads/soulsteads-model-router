@@ -20,6 +20,7 @@ mod status_cli;
 mod embedding_context;
 mod handlers;
 mod hindsight;
+mod audio_api;
 mod passthrough;
 mod request_logging;
 mod request_validation;
@@ -502,11 +503,7 @@ async fn models(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Resp
     let mut models = Vec::new();
     for (name, alias) in &runtime.policy.config.aliases {
         if credential.aliases.contains(name) {
-            let mode = if alias.endpoint == Endpoint::Embedding {
-                "embedding"
-            } else {
-                "chat"
-            };
+            let mode = alias.endpoint.as_str();
             models.push(json!({"id":name,"object":"model","created":0,"owned_by":"soulsteads-router","context_length":alias.context_limit,"model_info":{"mode":mode,"max_input_tokens":alias.context_limit,"max_total_tokens":alias.context_limit}}));
         }
     }
@@ -635,6 +632,13 @@ async fn current_embeddings(
     req: axum::extract::Request,
 ) -> Response {
     passthrough::dispatch(app.current(), req, "/embeddings").await
+}
+async fn current_speech(State(app): State<Arc<AppState>>, req: axum::extract::Request) -> Response {
+    audio_api::dispatch(app.current(), req, Endpoint::Speech).await
+}
+
+async fn current_transcriptions(State(app): State<Arc<AppState>>, req: axum::extract::Request) -> Response {
+    audio_api::dispatch(app.current(), req, Endpoint::Transcriptions).await
 }
 async fn current_health(State(app): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     health(State(app.current()), headers).await
@@ -789,6 +793,8 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             post(current_responses).get(unsupported_responses_websocket),
         )
         .route("/v1/embeddings", post(current_embeddings))
+        .route("/v1/audio/speech", post(current_speech))
+        .route("/v1/audio/transcriptions", post(current_transcriptions))
         .route("/healthz", get(current_health))
         .route("/status", get(current_status))
         .route("/metrics", get(current_metrics))

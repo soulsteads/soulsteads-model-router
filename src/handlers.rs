@@ -126,7 +126,7 @@ async fn chat_inner(
         return json_error(
             StatusCode::BAD_REQUEST,
             "wrong_endpoint",
-            "Model requires /v1/embeddings",
+            "Model does not support Chat Completions",
         );
     }
     if let Err(error) = project_managed_chat(&mut request) {
