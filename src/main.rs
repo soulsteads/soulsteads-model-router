@@ -13,6 +13,7 @@ mod copilot_auth;
 mod dashboard;
 mod dashboard_accounts;
 mod dashboard_auth;
+mod embedding_audio;
 mod key_manager;
 mod status;
 mod status_cli;

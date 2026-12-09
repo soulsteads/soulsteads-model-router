@@ -571,40 +571,64 @@ pub(super) async fn embeddings(
     let Some(input) = request.get("input") else {
         return json_error(StatusCode::BAD_REQUEST, "invalid_request", "Missing input");
     };
-    let inputs: Vec<&str> = if let Some(s) = input.as_str() {
-        vec![s]
-    } else if let Some(a) = input.as_array() {
-        if a.is_empty() || a.len() > 128 {
+    let audio = input.get("type").and_then(Value::as_str) == Some("input_audio");
+    let (input_count, needed) = if audio {
+        if !alias
+            .capabilities
+            .iter()
+            .any(|cap| cap == crate::embedding_audio::CAPABILITY)
+        {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "unsupported_modality",
+                "Model does not accept audio embeddings",
+            );
+        }
+        let Some(needed) = crate::embedding_audio::context_tokens(input) else {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_audio_input",
+                "Expected one inline 16 kHz mono PCM16 WAV clip of at most 30 seconds",
+            );
+        };
+        (1, needed as u64)
+    } else {
+        let inputs: Vec<&str> = if let Some(s) = input.as_str() {
+            vec![s]
+        } else if let Some(a) = input.as_array() {
+            if a.is_empty() || a.len() > 128 {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Invalid input array",
+                );
+            }
+            match a.iter().map(Value::as_str).collect::<Option<Vec<_>>>() {
+                Some(v) => v,
+                None => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "unsupported_modality",
+                        "Embedding input must be text",
+                    );
+                }
+            }
+        } else {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "unsupported_modality",
+                "Embedding input must be text",
+            );
+        };
+        if inputs.iter().any(|text| text.is_empty()) {
             return json_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
-                "Invalid input array",
+                "Embedding input must not contain empty strings",
             );
         }
-        match a.iter().map(Value::as_str).collect::<Option<Vec<_>>>() {
-            Some(v) => v,
-            None => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "unsupported_modality",
-                    "Embedding input must be text",
-                );
-            }
-        }
-    } else {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "unsupported_modality",
-            "Embedding input must be text",
-        );
+        (inputs.len(), embedding_batch_context_tokens(&inputs))
     };
-    if inputs.iter().any(|text| text.is_empty()) {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Embedding input must not contain empty strings",
-        );
-    }
     let dimensions = match request.get("dimensions") {
         None => None,
         Some(value) => match value.as_u64().filter(|&n| n > 0) {
@@ -618,7 +642,6 @@ pub(super) async fn embeddings(
             }
         },
     };
-    let needed = embedding_batch_context_tokens(&inputs);
     if needed > alias.context_limit as u64 {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -639,7 +662,7 @@ pub(super) async fn embeddings(
         None,
         started,
         ResponseContract::Embeddings {
-            count: inputs.len(),
+            count: input_count,
             base64: request.get("encoding_format").and_then(Value::as_str) == Some("base64"),
             dimensions,
         },
