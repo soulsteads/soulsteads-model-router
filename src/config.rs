@@ -1031,6 +1031,23 @@ pub enum Endpoint {
     #[default]
     Chat,
     Embedding,
+    Speech,
+    Transcriptions,
+}
+
+impl Endpoint {
+    pub(crate) fn is_audio(self) -> bool {
+        matches!(self, Self::Speech | Self::Transcriptions)
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Embedding => "embedding",
+            Self::Speech => "speech",
+            Self::Transcriptions => "transcriptions",
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -1539,6 +1556,15 @@ pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
         {
             return Err(format!("invalid alias {name}"));
         }
+        if alias.endpoint.is_audio()
+            && (alias.streaming
+                || alias.passthrough_route.is_some()
+                || alias.routes.iter().filter(|entry| entry.enabled).count() != 1)
+        {
+            return Err(format!(
+                "audio alias {name} requires one managed non-streaming route"
+            ));
+        }
         if let Some(target) = &alias.passthrough_route {
             let matching: Vec<_> = alias.routes.iter().filter(|e| e.enabled).collect();
             let route = config
@@ -1578,6 +1604,22 @@ pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
                 {
                     full_capability_route = true;
                 }
+            }
+            if alias.endpoint.is_audio()
+                && (route.kind != RouteKind::Local
+                    || !reqwest::Url::parse(&route.base_url)
+                        .ok()
+                        .and_then(|url| {
+                            url.host_str()?
+                                .trim_matches(['[', ']'])
+                                .parse::<std::net::IpAddr>()
+                                .ok()
+                        })
+                        .is_some_and(|ip| ip.is_loopback()))
+            {
+                return Err(format!(
+                    "audio alias {name} requires a loopback local route"
+                ));
             }
             if alias.context_limit > route.context_limit
                 || alias.streaming && !route.streaming

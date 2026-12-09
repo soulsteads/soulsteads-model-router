@@ -583,10 +583,7 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
     // Report the static policy catalog separately from client grants.
     let alias_catalog: serde_json::Map<String, Value> = runtime.policy.config.aliases.iter()
         .map(|(name, alias)| {
-            let endpoint = match alias.endpoint {
-                Endpoint::Chat => "chat",
-                Endpoint::Embedding => "embedding",
-            };
+            let endpoint = alias.endpoint.as_str();
             let routes: Vec<_> = alias.routes.iter().map(|route| json!({
                 "name": route.route, "priority": route.priority,
                 "fallback_only": route.fallback_only, "enabled": route.enabled,
