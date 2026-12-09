@@ -1,0 +1,46 @@
+# Example only: run on a separate loopback listener with a local audio backend.
+listener_mode: loopback
+bind: 127.0.0.1
+port: 14821
+refresh_seconds: 60
+credentials:
+  - name: voice-client
+    key_file: /absolute/private/path/to/voice-client.key
+    class: interactive
+    aliases: [local-tts, local-stt]
+    allowed_routes: [tts-local, stt-local]
+    max_in_flight: 2
+routes:
+  - name: tts-local
+    kind: local
+    base_url: http://127.0.0.1:14822/v1
+    model: speaches-ai/Kokoro-82M-v1.0-ONNX
+    safe_concurrency: 1
+    context_limit: 4096
+    adapter_version: openai-audio-v1
+    capabilities: [text]
+    streaming: false
+    enabled: true
+  - name: stt-local
+    kind: local
+    base_url: http://127.0.0.1:14822/v1
+    model: Systran/faster-whisper-small
+    safe_concurrency: 1
+    context_limit: 4096
+    adapter_version: openai-audio-v1
+    capabilities: [text]
+    streaming: false
+    enabled: true
+aliases:
+  local-tts:
+    endpoint: speech
+    context_limit: 4096
+    capabilities: [text]
+    streaming: false
+    routes: [{route: tts-local, priority: 10}]
+  local-stt:
+    endpoint: transcriptions
+    context_limit: 4096
+    capabilities: [text]
+    streaming: false
+    routes: [{route: stt-local, priority: 10}]

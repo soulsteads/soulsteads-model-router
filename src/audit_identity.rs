@@ -1,4 +1,4 @@
-use crate::config::{Config, CopilotEndpoint, Endpoint, MatcherSource, RouteKind};
+use crate::config::{Config, CopilotEndpoint, MatcherSource, RouteKind};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -14,7 +14,7 @@ pub(crate) fn projection(config: &Config) -> Value {
     }).collect();
     let aliases: serde_json::Map<String, Value> = config.aliases.iter().map(|(name, alias)| {
         let routes: Vec<_> = alias.routes.iter().map(|route| json!({"route":route.route,"priority":route.priority,"fallback_only":route.fallback_only,"enabled":route.enabled})).collect();
-        (name.clone(),json!({"context_limit":alias.context_limit,"endpoint":match alias.endpoint {Endpoint::Chat=>"chat",Endpoint::Embedding=>"embedding"},"passthrough_route":alias.passthrough_route,"routes":routes,"capabilities":alias.capabilities,"streaming":alias.streaming}))
+        (name.clone(),json!({"context_limit":alias.context_limit,"endpoint":alias.endpoint.as_str(),"passthrough_route":alias.passthrough_route,"routes":routes,"capabilities":alias.capabilities,"streaming":alias.streaming}))
     }).collect();
     let routing_policies: serde_json::Map<String, Value> = config
         .routing_policies
