@@ -1791,7 +1791,7 @@ async fn capacity_rejected_first_request_does_not_pin_a_session() {
         "busy first request pinned a target without dispatch"
     );
     drop(permits);
-    let admitted = invoke(&fixture, "responses", request).await;
+    let admitted = invoke(&fixture, "responses", request.clone()).await;
     assert_eq!(admitted.status(), StatusCode::OK);
     assert_eq!(upstream.state.target_calls.load(AtomicOrdering::Relaxed), 1);
     assert_eq!(
@@ -1802,5 +1802,22 @@ async fn capacity_rejected_first_request_does_not_pin_a_session() {
             .get(&key, Instant::now())
             .as_deref(),
         Some("target")
+    );
+    let pinned = runtime
+        .pins
+        .lock()
+        .unwrap()
+        .get(&key, Instant::now())
+        .unwrap();
+    let _permits: Vec<_> = runtime
+        .semaphores
+        .iter()
+        .map(|semaphore| semaphore.clone().try_acquire_owned().unwrap())
+        .collect();
+    let rejected = invoke(&fixture, "responses", request).await;
+    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        runtime.pins.lock().unwrap().get(&key, Instant::now()),
+        Some(pinned)
     );
 }
