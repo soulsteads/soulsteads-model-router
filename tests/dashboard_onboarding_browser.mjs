@@ -16,6 +16,7 @@ try {
   await page.goto(`${origin}/dashboard`);
   await page.getByRole("heading", { name: "Create the operator account" }).waitFor();
   await page.getByLabel("One-time setup code").fill(fixture.code);
+  await page.getByLabel("Sign-in method").selectOption("password");
   await page.getByLabel("Username").fill(fixture.username);
   await page.getByLabel("Password", { exact: true }).fill(fixture.password);
   await page.getByRole("button", { name: "Create account" }).click();
@@ -31,6 +32,7 @@ try {
   await page.getByRole("heading", { name: "Sign in" }).waitFor();
   assert.equal(await page.getByLabel("One-time setup code").isVisible(), false);
   assert.equal((await context.cookies(`${origin}/dashboard`)).length, 0);
+  await page.getByLabel("Sign-in method").selectOption("password");
   await page.getByLabel("Username").fill(fixture.username);
   await page.getByLabel("Password", { exact: true }).fill(fixture.password);
   await page.getByRole("button", { name: "Sign in" }).click();

@@ -1,35 +1,35 @@
 # Operator console
 
-The account-based dashboard listens only on `127.0.0.1`, on a separate port from inference. It shows router status and does not manage inference API keys or routing policy. An operator account is not an inference credential.
+The operator console listens on loopback, separately from the inference API. Running it is optional. Set `SOULSTEADS_ROUTER_DASHBOARD_PORT` and `SOULSTEADS_ROUTER_DASHBOARD_STATE_DIR` together. Choose a **nonexistent** state directory under a trusted, writable parent for first run. The service creates the private directory and a one-time `setup-code` file; it does not initialize an existing empty directory. If initialized state is damaged, restore it from backup rather than trying to reinitialize it.
 
-## Enable and set up
+## Choose the sign-in method
 
-Set these environment variables for the router process, then start it with its usual configuration:
+Set `SOULSTEADS_ROUTER_DASHBOARD_AUTH` to `key`, `password`, or `both` (default). Key onboarding is the default choice in the browser. In `both` mode the browser also lets you create a password, or both credentials at once. Password-only installations remain compatible. The setting controls which methods may be used; it doesn't create credentials for an existing account. Keep at least one of the account's configured methods enabled.
 
-```sh
-export SOULSTEADS_ROUTER_DASHBOARD_PORT=8081
-export SOULSTEADS_ROUTER_DASHBOARD_STATE_DIR="$HOME/.local/state/soulsteads-router-console"
-```
+## Browser onboarding
 
-The state directory must be a dedicated absolute path. Its parent must already exist and be trusted; the router creates the final directory itself with mode `0700`. Use a different port and state directory for each router instance. For a service, use a path owned by the service account and writable under its sandbox.
+Open `/dashboard` at the console's configured origin, enter the one-time setup code, and complete setup. If you choose key onboarding, save the generated key before leaving the page. The router shows it only once and stores a verifier, not the key. The setup code cannot sign in, and the operator key cannot authorize inference. Sign in with the key or configured username/password to receive a browser session. The key can also authenticate a read-only request to the console listener's `/dashboard/status` using an `Authorization: Bearer` header.
 
-1. Open `http://127.0.0.1:8081/dashboard` in a current browser. Use `127.0.0.1` and the configured port exactly, not `localhost`.
-2. As the router's service user, read the private `setup-code` file in the state directory. Do not put the code in a URL or logs.
-3. Enter the code, choose a username and a password of at least 12 characters, and create the operator account. The router consumes the code and signs you in.
+## CLI onboarding without a browser
 
-## Access from another Tailscale device
-
-Keep the dashboard bound to loopback. From another device on your tailnet, open an SSH tunnel to the router host's Tailscale name or IP. Your tailnet policy must allow SSH to the host, and its SSH server must allow local forwarding.
+On the router host, run the command as the user that owns the console state, while the console is running:
 
 ```sh
-ssh -o ExitOnForwardFailure=yes -N \
-  -L 127.0.0.1:8081:127.0.0.1:8081 user@router-tailnet-name
+soulsteads-router dashboard onboard PORT STATE_DIR/setup-code NEW_KEY_FILE
 ```
 
-With the tunnel open, visit `http://127.0.0.1:8081/dashboard` on your device and sign in as usual. Substitute your dashboard port on both sides of `-L` and in the browser URL. The console checks the browser origin, so a direct tailnet URL or a reverse proxy does not work with this configuration. Do not publish the dashboard through Tailscale Funnel or a public reverse proxy. Use a trusted local browser and host; cookies are not isolated by port on the same hostname.
+Replace `PORT`, `STATE_DIR`, and `NEW_KEY_FILE` with your values. The command requires `key` or `both` mode and uses the same one-time setup state as the browser. It creates a new mode-0600 key file in a directory you own that is not group- or world-writable. It does not overwrite a file or print the key. It makes the output durable before submitting the verifier, so retain the private file if the HTTP outcome is uncertain. Verify it against the operator console before retrying. Transfer the key to your approved password manager; never put it in Git or chat.
 
-## Sign-in and state
+## Private HTTPS or SSH access
 
-The router stores the username and an Argon2id password verifier in `operator.sqlite3`. It supports one operator account. Sessions expire after eight hours, end when you sign out, and are discarded on restart. Keep the password in a password manager and protect backups of the state directory. There is no self-service password reset in this version. A missing database in an existing state directory blocks startup; restore the state instead of creating an empty file.
+For a private TLS reverse proxy, set `SOULSTEADS_ROUTER_DASHBOARD_ORIGIN` to its exact canonical HTTPS origin (for example `https://router.example.internal`, without a trailing slash). Use the same setting for the host-local onboarding CLI. The console stays on loopback, validates the actual `Host` and, for writes, `Origin` headers, and issues `Secure`, `HttpOnly`, `SameSite=Strict` cookies. Do not expose this listener directly or enable access from public networks.
 
-When enabled, the dashboard is served only on the console port. Existing bearer-key access to `/status`, `/metrics`, and the inference routes is unchanged. When both environment variables are unset, only loopback-bound inference listeners serve the legacy bearer-key dashboard. Tailnet-bound inference listeners never serve the dashboard. Setting only one variable is a configuration error.
+Restrict access at the proxy to the intended private network. Preserve the configured `Host` and forward the **client's** `Origin` unchanged; do not synthesize it from the proxy configuration. Forward only the console routes (`/`, `/dashboard`, `/dashboard/auth-options`, `/dashboard/setup`, `/dashboard/setup/key`, `/dashboard/login`, `/dashboard/login/key`, `/dashboard/logout`, `/dashboard/status`) and its dashboard CSS, JavaScript, and favicon. Do not proxy inference routes to the console or leave alternate static versions of its login assets in front of it. Disable caching and do not log credential headers, bodies, or setup responses. The inference listener and the legacy inference registry are not changed by these settings.
+
+Without a private HTTPS proxy, leave the origin unset and use SSH local port forwarding instead:
+
+```sh
+ssh -o ExitOnForwardFailure=yes -N -L 4012:127.0.0.1:4012 router-host
+```
+
+Visit `http://127.0.0.1:4012/dashboard`. If the console uses a different port, use that port on both sides of the tunnel so the host check matches.

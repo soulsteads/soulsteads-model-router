@@ -16,6 +16,14 @@
       <p id="operator-description">Sign in to view router status. Inference API keys are separate.</p>
       <form id="operator-form">
         <fieldset id="operator-fields" disabled>
+      <div id="operator-method-wrap" hidden>
+        <label for="operator-method">Sign-in method</label>
+        <select id="operator-method"><option value="key">Operator key</option><option value="password">Username and password</option><option value="both">Key and password</option></select>
+      </div>
+      <div id="operator-key-input" hidden>
+        <label for="operator-key">Operator key</label>
+        <input id="operator-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </div>
           <div id="setup-fields" hidden>
             <label for="setup-code">One-time setup code</label>
             <input id="setup-code" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="43" disabled>
@@ -28,6 +36,13 @@
           <button id="operator-submit" type="submit">Sign in</button>
         </fieldset>
       </form>
+    <section id="operator-reveal" aria-labelledby="operator-reveal-title" hidden>
+      <h2 id="operator-reveal-title">Save your operator key</h2>
+      <p>This is the only time the key is shown. Save it in your password manager.</p>
+      <label for="operator-generated-key">Generated operator key</label>
+      <input id="operator-generated-key" readonly autocomplete="off" spellcheck="false">
+      <button id="operator-continue" type="button">I saved my key</button>
+    </section>
       <p id="operator-notice" role="status">JavaScript is required to sign in.</p>
     </section>
   </main>

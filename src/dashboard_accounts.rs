@@ -152,16 +152,36 @@ impl Accounts {
         username: &str,
         password: &str,
     ) -> std::result::Result<(), LoginError> {
+        self.finish_setup(code, Some((username, password)), None)
+    }
+
+    pub(super) fn setup_key(
+        &self,
+        code: &str,
+        password_login: Option<(&str, &str)>,
+        verifier: [u8; 32],
+    ) -> std::result::Result<(), LoginError> {
+        self.finish_setup(code, password_login, Some(verifier))
+    }
+
+    fn finish_setup(
+        &self,
+        code: &str,
+        password_login: Option<(&str, &str)>,
+        key: Option<[u8; 32]>,
+    ) -> std::result::Result<(), LoginError> {
         use LoginError::*;
+        let (username, password) = password_login.unwrap_or(("@key-only", ""));
         if !self.needs_setup().map_err(|_| Internal)? {
             return Err(AlreadyConfigured);
         }
-        if !(3..=64).contains(&username.len())
-            || !username
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-            || password.chars().count() < 12
-            || password.len() > 1024
+        if password_login.is_some()
+            && (!(3..=64).contains(&username.len())
+                || !username
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                || password.chars().count() < 12
+                || password.len() > 1024)
             || code.len() != 43
         {
             return Err(Invalid);
@@ -182,17 +202,65 @@ impl Accounts {
         }
         let mut salt = [0u8; 16];
         getrandom::fill(&mut salt).map_err(|_| Internal)?;
-        let salt = SaltString::encode_b64(&salt).map_err(|_| Internal)?;
-        let verifier = Argon2::default()
-            .hash_password(password.as_bytes(), &salt)
-            .map_err(|_| Internal)?
-            .to_string();
-        let changed = self.db.execute("UPDATE operator SET code_hash = NULL, username = ?1, password_hash = ?2 WHERE slot = 1 AND code_hash = ?3", params![username, verifier, actual.as_slice()]).map_err(|_| Internal)?;
+        let verifier = if password_login.is_some() {
+            let salt = SaltString::encode_b64(&salt).map_err(|_| Internal)?;
+            Argon2::default()
+                .hash_password(password.as_bytes(), &salt)
+                .map_err(|_| Internal)?
+                .to_string()
+        } else {
+            "!".to_string()
+        };
+        let tx = self.db.unchecked_transaction().map_err(|_| Internal)?;
+        let changed = tx.execute("UPDATE operator SET code_hash = NULL, username = ?1, password_hash = ?2 WHERE slot = 1 AND code_hash = ?3", params![username, verifier, actual.as_slice()]).map_err(|_| Internal)?;
         if changed != 1 {
             return Err(AlreadyConfigured);
         }
+        if let Some(key) = key {
+            tx.execute_batch(
+                "CREATE TABLE operator_key (
+                slot INTEGER PRIMARY KEY CHECK (slot = 1),
+                verifier BLOB NOT NULL CHECK (length(verifier) = 32)
+            );",
+            )
+            .map_err(|_| Internal)?;
+            tx.execute("INSERT INTO operator_key VALUES (1, ?1)", [key.as_slice()])
+                .map_err(|_| Internal)?;
+        }
+        tx.commit().map_err(|_| Internal)?;
         self.remove_code();
         Ok(())
+    }
+
+    pub(super) fn login_key(&self, key: &str) -> std::result::Result<(), LoginError> {
+        use LoginError::*;
+        if key.len() != 43
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        {
+            return Err(Invalid);
+        }
+        let exists: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='operator_key')", [], |r| r.get(0),
+        ).map_err(|_| Internal)?;
+        if !exists {
+            return Err(Invalid);
+        }
+        let expected: Vec<u8> = self
+            .db
+            .query_row("SELECT verifier FROM operator_key WHERE slot=1", [], |r| {
+                r.get(0)
+            })
+            .map_err(|_| Internal)?;
+        if bool::from(subtle::ConstantTimeEq::ct_eq(
+            expected.as_slice(),
+            digest(key).as_slice(),
+        )) {
+            Ok(())
+        } else {
+            Err(Invalid)
+        }
     }
 
     pub(super) fn login(
@@ -201,7 +269,7 @@ impl Accounts {
         password: &str,
     ) -> std::result::Result<(), LoginError> {
         use LoginError::*;
-        if password.len() > 1024 {
+        if username == "@key-only" || password.len() > 1024 {
             return Err(Invalid);
         }
         let (owner, verifier): (Option<String>, Option<String>) = self

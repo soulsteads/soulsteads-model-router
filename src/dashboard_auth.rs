@@ -34,6 +34,7 @@ const SESSION_LIMIT: usize = 32;
 const ATTEMPT_INTERVAL: Duration = Duration::from_millis(400);
 
 struct Console {
+    mode: AuthMode,
     app: Arc<AppState>,
     authority: String,
     origin: String,
@@ -176,6 +177,12 @@ async fn authenticate(
     password: String,
     code: Option<String>,
 ) -> Response {
+    if !console.mode.password() {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "Password authentication is disabled.",
+        );
+    }
     let limited = || {
         problem(
             StatusCode::TOO_MANY_REQUESTS,
@@ -262,7 +269,7 @@ async fn logout(State(console): State<Shared>, headers: HeaderMap) -> Response {
 }
 
 async fn router_status(State(console): State<Shared>, headers: HeaderMap) -> Response {
-    if !console.signed_in(&headers) {
+    if !console.signed_in(&headers) && !status_key_valid(&console, &headers) {
         return problem(StatusCode::UNAUTHORIZED, "Sign in to view router status.");
     }
     Json(status::status_payload(&console.app.current())).into_response()
@@ -301,14 +308,25 @@ pub(super) async fn from_env(
             io::Error::other("dashboard state requires a dedicated absolute directory").into(),
         );
     }
+    let (authority, origin) = console_origin(port)?;
+    let mode = match env::var("SOULSTEADS_ROUTER_DASHBOARD_AUTH").as_deref() {
+        Ok("key") => AuthMode::Key,
+        Ok("password") => AuthMode::Password,
+        Ok("both") | Err(env::VarError::NotPresent) => AuthMode::Both,
+        _ => {
+            return Err(
+                io::Error::other("dashboard auth mode must be key, password or both").into(),
+            );
+        }
+    };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let listener = TcpListener::bind(address).await?;
     let accounts = Accounts::open(&dir)?;
     let needs_setup = AtomicBool::new(accounts.needs_setup()?);
-    let authority = address.to_string();
     let console = Arc::new(Console {
         app,
-        origin: format!("http://{authority}"),
+        origin,
+        mode,
         authority,
         accounts: Mutex::new(accounts),
         needs_setup,
@@ -319,6 +337,9 @@ pub(super) async fn from_env(
     let router = Router::new()
         .route("/", get(|| async { Redirect::to("/dashboard") }))
         .route("/dashboard", get(page))
+        .route("/dashboard/auth-options", get(auth_options))
+        .route("/dashboard/setup/key", post(setup_key))
+        .route("/dashboard/login/key", post(login_key))
         .route("/dashboard/setup", post(setup))
         .route("/dashboard/login", post(login))
         .route("/dashboard/logout", post(logout))
@@ -334,4 +355,171 @@ pub(super) async fn from_env(
         ))
         .with_state(console);
     Ok(Some(Enabled { listener, router }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthMode {
+    Key,
+    Password,
+    Both,
+}
+
+impl AuthMode {
+    fn key(self) -> bool {
+        self != Self::Password
+    }
+    fn password(self) -> bool {
+        self != Self::Key
+    }
+}
+
+pub(super) fn console_origin(port: u16) -> io::Result<(String, String)> {
+    let Ok(raw) = env::var("SOULSTEADS_ROUTER_DASHBOARD_ORIGIN") else {
+        if env::var_os("SOULSTEADS_ROUTER_DASHBOARD_ORIGIN").is_some() {
+            return Err(io::Error::other("invalid dashboard origin"));
+        }
+        let authority = format!("127.0.0.1:{port}");
+        return Ok((authority.clone(), format!("http://{authority}")));
+    };
+    let bad = || io::Error::other("dashboard origin must be a canonical HTTPS origin");
+    let url = reqwest::Url::parse(&raw).map_err(|_| bad())?;
+    let origin = url.origin().ascii_serialization();
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || raw != origin
+    {
+        return Err(bad());
+    }
+    Ok((origin.trim_start_matches("https://").to_owned(), origin))
+}
+
+async fn auth_options(State(console): State<Shared>) -> Response {
+    Json(serde_json::json!({"key": console.mode.key(), "password": console.mode.password()}))
+        .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct KeySetup {
+    code: String,
+    verifier: Option<[u8; 32]>,
+    password_login: Option<Login>,
+}
+
+#[derive(serde::Deserialize)]
+struct KeyLogin {
+    key: String,
+}
+
+fn key_attempt(console: &Console) -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
+    let limited = || {
+        problem(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Wait a moment and try again.",
+        )
+    };
+    let permit = console
+        .auth_worker
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| limited())?;
+    let mut next = console.next_attempt.lock().map_err(|_| unavailable())?;
+    let now = Instant::now();
+    if *next > now {
+        return Err(limited());
+    }
+    *next = now + ATTEMPT_INTERVAL;
+    Ok(permit)
+}
+
+async fn setup_key(State(console): State<Shared>, Json(setup): Json<KeySetup>) -> Response {
+    if !console.mode.key() || (setup.password_login.is_some() && !console.mode.password()) {
+        return problem(StatusCode::FORBIDDEN, "This onboarding method is disabled.");
+    }
+    if !console.needs_setup.load(Ordering::Acquire) {
+        return problem(StatusCode::CONFLICT, "Operator already configured.");
+    }
+    let permit = match key_attempt(&console) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let (key, verifier) = match setup.verifier {
+        Some(v) if v != [0; 32] && setup.password_login.is_none() => (None, v),
+        Some(_) => return problem(StatusCode::BAD_REQUEST, "Invalid verifier submission."),
+        None => match random_token() {
+            Ok(token) => {
+                let v = digest(&token);
+                (Some(token), v)
+            }
+            Err(_) => return unavailable(),
+        },
+    };
+    let worker = console.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let accounts = worker.accounts.lock().map_err(|_| LoginError::Internal)?;
+        let login = setup
+            .password_login
+            .as_ref()
+            .map(|p| (p.username.as_str(), p.password.as_str()));
+        accounts.setup_key(&setup.code, login, verifier)?;
+        worker.needs_setup.store(false, Ordering::Release);
+        Ok::<(), LoginError>(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => (StatusCode::CREATED, Json(serde_json::json!({"key":key}))).into_response(),
+        Ok(Err(LoginError::Invalid)) => problem(
+            StatusCode::UNAUTHORIZED,
+            "Invalid setup code or account details.",
+        ),
+        Ok(Err(LoginError::AlreadyConfigured)) => {
+            problem(StatusCode::CONFLICT, "Operator already configured.")
+        }
+        _ => unavailable(),
+    }
+}
+
+fn dashboard_key_valid(console: &Console, key: &str) -> bool {
+    console.mode.key()
+        && console
+            .accounts
+            .try_lock()
+            .is_ok_and(|accounts| accounts.login_key(key).is_ok())
+}
+
+fn status_key_valid(console: &Console, headers: &HeaderMap) -> bool {
+    let mut entries = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(first) = entries.next() else {
+        return false;
+    };
+    if entries.next().is_some() {
+        return false;
+    }
+    first
+        .to_str()
+        .ok()
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .is_some_and(|key| dashboard_key_valid(console, key))
+}
+
+async fn login_key(
+    State(console): State<Shared>,
+    headers: HeaderMap,
+    Json(login): Json<KeyLogin>,
+) -> Response {
+    if !console.mode.key() {
+        return problem(StatusCode::FORBIDDEN, "Key login is disabled.");
+    }
+    let _permit = match key_attempt(&console) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if !dashboard_key_valid(&console, &login.key) {
+        return problem(StatusCode::UNAUTHORIZED, "Invalid operator key.");
+    }
+    match console.new_session(&headers) {
+        Ok(cookie) => (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response(),
+        Err(()) => unavailable(),
+    }
 }
