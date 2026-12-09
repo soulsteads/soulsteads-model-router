@@ -3,7 +3,8 @@ WORKDIR /src
 ENV CARGO_BUILD_JOBS=2
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src/ src/
-COPY assets/dashboard.html assets/dashboard.css assets/dashboard.js assets/favicon.svg assets/
+# .dockerignore allowlists the assets included in this build context.
+COPY assets/ assets/
 RUN cargo build --release --locked --bin soulsteads-router
 
 FROM docker.io/library/debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
