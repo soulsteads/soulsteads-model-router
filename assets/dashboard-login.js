@@ -1,52 +1,96 @@
-(() => {
-  "use strict";
-  const byId = (id) => document.getElementById(id);
+"use strict";
+
+(async () => {
   const setup = document.body.hasAttribute("data-first-run");
+  const byId = (id) => document.getElementById(id);
+  const form = byId("operator-form");
   const fields = byId("operator-fields");
   const username = byId("username");
   const password = byId("password");
   const code = byId("setup-code");
+  const key = byId("operator-key");
+  const method = byId("operator-method");
   const notice = byId("operator-notice");
-
-  if (setup) {
-    byId("operator-heading").textContent = "Create the operator account";
-    byId("operator-description").textContent = "Choose a username (3–64 letters, numbers, dots, underscores, or hyphens) and a password of at least 12 characters.";
-    byId("operator-submit").textContent = "Create account";
-    byId("setup-fields").hidden = false;
-    code.disabled = false;
-    code.required = true;
-    username.minLength = 3;
-    username.pattern = "[A-Za-z0-9._\\-]+";
-    password.autocomplete = "new-password";
-    password.minLength = 12;
-  }
-  fields.disabled = false;
-  notice.textContent = "";
-
-  byId("operator-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    fields.disabled = true;
-    notice.textContent = setup ? "Creating account…" : "Signing in…";
-    const data = { username: username.value, password: password.value };
-    if (setup) data.code = code.value.trim();
-    password.value = "";
-    code.value = "";
-    try {
-      const response = await fetch(setup ? "/dashboard/setup" : "/dashboard/login", {
-        method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error",
-        headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
-      });
-      if (response.status === 204 || (setup && response.status === 409)) {
-        window.location.replace("/dashboard");
-        return;
-      }
-      notice.textContent = response.status === 401 ? "Check your details and try again."
-        : response.status === 429 ? "Wait a moment and try again."
-        : "Operator access is unavailable. Try again.";
-    } catch {
-      notice.textContent = "Could not reach the operator console.";
-    }
+  const configureField = (input, enabled) => {
+    input.required = enabled;
+    input.disabled = !enabled;
+    input.hidden = !enabled;
+    const label = document.querySelector(`label[for="${input.id}"]`);
+    if (label) label.hidden = !enabled;
+    if (!enabled) input.value = "";
+  };
+  const update = () => {
+    const passwordMode = method.value !== "key";
+    byId("operator-submit").textContent = setup
+      ? (method.value === "password" ? "Create account" : "Complete setup") : "Sign in";
+    configureField(username, passwordMode);
+    configureField(password, passwordMode);
+    configureField(code, setup);
+    configureField(key, !setup && !passwordMode);
+    byId("setup-fields").hidden = !setup;
+    byId("operator-key-input").hidden = setup || passwordMode;
+  };
+  let generated;
+  byId("operator-heading").textContent = setup ? "Create the operator account" : "Sign in";
+  byId("operator-description").textContent = setup ? "Enter the one-time setup code to configure your sign-in." : "Sign in to view operator status.";
+  byId("operator-submit").textContent = setup ? "Complete setup" : "Sign in";
+  password.autocomplete = setup ? "new-password" : "current-password";
+  try {
+    const response = await fetch("/dashboard/auth-options", { cache: "no-store" });
+    if (!response.ok) throw new Error();
+    const modes = await response.json();
+    method.querySelector('[value="key"]').disabled = !modes.key;
+    method.querySelector('[value="password"]').disabled = !modes.password;
+    method.querySelector('[value="both"]').disabled = !(setup && modes.key && modes.password);
+    method.querySelector('[value="both"]').hidden = !setup;
+    byId("operator-method-wrap").hidden = !(modes.key && modes.password);
+    method.value = modes.key ? "key" : "password";
+    update();
     fields.disabled = false;
-    (setup ? code : password).focus();
+  } catch {
+    notice.textContent = "Could not load the sign-in options. Reload to try again.";
+    return;
+  }
+  method.addEventListener("change", update);
+  byId("operator-continue").addEventListener("click", () => {
+    if (!generated) return;
+    byId("operator-generated-key").value = "";
+    generated = undefined;
+    window.location.replace("/dashboard");
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (fields.disabled) return;
+    fields.disabled = true;
+    notice.textContent = "";
+    const useKey = method.value !== "password";
+    const credentials = { username: username.value, password: password.value };
+    const payload = setup
+      ? useKey
+        ? { code: code.value, ...(method.value === "both" ? { password_login: credentials } : {}) }
+        : { code: code.value, ...credentials }
+      : useKey ? { key: key.value } : credentials;
+    const endpoint = `/dashboard/${setup ? "setup" : "login"}${useKey ? "/key" : ""}`;
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload), cache: "no-store", credentials: "same-origin",
+      });
+      if (!response.ok) throw new Error(response.status === 429 ? "Wait a moment and try again." : "Sign-in or setup was rejected. Check the details and try again.");
+      if (setup && useKey) {
+        generated = (await response.json()).key;
+        if (typeof generated !== "string" || !generated) throw new Error("Setup did not return a key.");
+        code.value = password.value = key.value = "";
+        byId("operator-generated-key").value = generated;
+        form.hidden = true;
+        byId("operator-reveal").hidden = false;
+        byId("operator-generated-key").focus();
+      } else {
+        window.location.replace("/dashboard");
+      }
+    } catch (error) {
+      notice.textContent = error.message || "Could not contact the operator console.";
+      fields.disabled = false;
+    }
   });
 })();

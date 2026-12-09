@@ -13,15 +13,16 @@ mod copilot_auth;
 mod dashboard;
 mod dashboard_accounts;
 mod dashboard_auth;
+mod dashboard_onboard;
 mod embedding_audio;
 mod key_manager;
 mod status;
 mod status_cli;
 
+mod audio_api;
 mod embedding_context;
 mod handlers;
 mod hindsight;
-mod audio_api;
 mod passthrough;
 mod request_logging;
 mod request_validation;
@@ -638,7 +639,10 @@ async fn current_speech(State(app): State<Arc<AppState>>, req: axum::extract::Re
     audio_api::dispatch(app.current(), req, Endpoint::Speech).await
 }
 
-async fn current_transcriptions(State(app): State<Arc<AppState>>, req: axum::extract::Request) -> Response {
+async fn current_transcriptions(
+    State(app): State<Arc<AppState>>,
+    req: axum::extract::Request,
+) -> Response {
     audio_api::dispatch(app.current(), req, Endpoint::Transcriptions).await
 }
 async fn current_health(State(app): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -656,6 +660,7 @@ const CLI_HELP: &str = "Usage:
   soulsteads-router --check-config CONFIG.yaml
   soulsteads-router reload CONFIG.yaml
   soulsteads-router status [CONFIG.yaml] [--json]
+  soulsteads-router dashboard onboard PORT SETUP_CODE_FILE NEW_KEY_FILE
   soulsteads-router <keys|routing|service|hindsight|codex|copilot> ...
   soulsteads-router --help
   soulsteads-router --version";
@@ -711,6 +716,9 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.first().is_some_and(|arg| arg == "copilot") {
         return copilot_auth::run(&args[1..]).await;
+    }
+    if args.first().is_some_and(|arg| arg == "dashboard") {
+        return dashboard_onboard::run(&args[1..]).await;
     }
     if args.first().is_some_and(|arg| arg == "keys") {
         return key_manager::run(&args[1..]);
@@ -808,7 +816,11 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     async fn shutdown() {
         let _ = tokio::signal::ctrl_c().await;
     }
-    let inference = async { axum::serve(listener, app).with_graceful_shutdown(shutdown()).await };
+    let inference = async {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown())
+            .await
+    };
     if let Some(dashboard) = dashboard {
         info!(bind = %dashboard.listener.local_addr()?, "operator console listening");
         tokio::try_join!(inference, async {

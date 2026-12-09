@@ -221,3 +221,8 @@ body { display: grid; grid-template-columns: 14.625rem minmax(0, 1fr); min-heigh
 [data-operator-session] #connect-button {
   display: none;
 }
+
+/* Author input and label rules must not override the browser's hidden state. */
+body:has(#operator-form) [hidden] {
+  display: none !important;
+}
