@@ -108,9 +108,9 @@ server separately.
 - [Setup](docs/SETUP.md): build, configuration, first request, and service installer.
 - [Compatibility](docs/COMPATIBILITY.md): endpoints, supported request shapes, limits.
 - [Operations](docs/OPERATIONS.md): status, health, deadlines, reload, safe updates.
-- [Keys](KEYS.md): verifier store, credential lifecycle, backup, and restore.
+- [Keys](docs/KEYS.md): verifier store, credential lifecycle, backup, and restore.
 - [Development](docs/DEVELOPMENT.md): tests, known fixture limitations, release checks.
-- [Migration](MIGRATION.md): move an existing client safely, with rollback.
+- [Migration](docs/MIGRATION.md): move an existing client safely, with rollback.
 - [All documentation](docs/README.md): observability, advanced modes, and integrations.
 
 ## Debian package

@@ -23,7 +23,7 @@ installation. The gateway package remains `soulsteads-router` and ships the
 - [Offline outcome qualification](ADAPTIVE_ROUTING.md): advisory scorecards for
   reviewed model-version results; no automatic live learning or policy changes.
 
-- [Key management](../KEYS.md): verifier store, issuance, rotation, revocation,
+- [Key management](KEYS.md): verifier store, issuance, rotation, revocation,
   acknowledgments, and backup/restore.
 - [Request audit](request-audit.md): fields, metrics, measurement boundaries,
   privacy, and offline reports.
@@ -40,6 +40,6 @@ installation. The gateway package remains `soulsteads-router` and ships the
 [Development and release checks](DEVELOPMENT.md) covers source boundaries,
 tests, known fixture failures, licensing, and publication/privacy gates.
 
-For an existing client, use the [migration guide](../MIGRATION.md) to inventory
+For an existing client, use the [migration guide](MIGRATION.md) to inventory
 request shapes, qualify a parallel gateway, canary one workload, and retain a
 rollback path.

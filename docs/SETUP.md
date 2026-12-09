@@ -92,7 +92,7 @@ Edit the policy before proceeding:
 
 The walkthrough uses a file-backed operator credential for simplicity. Give
 normal clients separate non-operator keys restricted to their aliases. For
-long-lived deployments, use the [verifier-store CLI](../KEYS.md); the policy's
+long-lived deployments, use the [verifier-store CLI](KEYS.md); the policy's
 `key_store` and inline `credentials` are mutually exclusive. Runtime key
 rotation/revocation acknowledgments require that store mode.
 
@@ -205,7 +205,7 @@ configuration; this guide does not change it.
 ## Next steps
 
 - Use [operations](OPERATIONS.md) to inspect status, understand deadlines, and update safely.
-- Use the [key manager](../KEYS.md) for verifier-backed client credentials.
+- Use the [key manager](KEYS.md) for verifier-backed client credentials.
 - Check [compatibility](COMPATIBILITY.md) before adding tools, images, or other endpoints.
 - Read [optional integrations](INTEGRATIONS.md) only if you need a tokenizer or sidecar.
 
