@@ -78,6 +78,6 @@ Reload validates and atomically publishes a candidate generation. It rejects
 changes to listener/credential authority and every ordered route declaration,
 including endpoint, capacity, capabilities, enablement, and upstream credentials.
 The supported scope is reviewed local-Qwen alias/catalog, priority, and matcher
-edits. See [operations](docs/OPERATIONS.md#reload-policy-or-restart-safely) before
+edits. See [operations](OPERATIONS.md#reload-policy-or-restart-safely) before
 changing a running gateway; key lifecycle acknowledgment does not authorize a
 backend or policy migration.

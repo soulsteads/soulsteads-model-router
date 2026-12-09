@@ -81,7 +81,7 @@ keys for regular traffic, not the operator key.
 
 Stop the old container before replacing it. Keep a private backup of the
 whole volume (including policy, verifier store and keys where configured),
-and keep the prior image for rollback. See [verifier-store operations](../KEYS.md)
+and keep the prior image for rollback. See [verifier-store operations](KEYS.md)
 for rotation and recovery. The image excludes `.git`, so Soulsteads Router logs a source
 content hash but no embedded Git revision. Tag the local image for the exact
 reviewed source revision you build; do not treat a mutable tag as provenance.

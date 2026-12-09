@@ -9,7 +9,7 @@ affinity_lease_seconds: 900
 credentials:
   - name: example-operator
     # Must be an absolute path to a private file (0600) containing 24..4096 bytes.
-    # Use file-backed credentials for this walkthrough; see KEYS.md for the
+    # Use file-backed credentials for this walkthrough; see docs/KEYS.md for the
     # Argon2id verifier store, rotation and revocation used for longer-lived setups.
     key_file: /absolute/path/to/operator.key
     aliases: [local-chat]

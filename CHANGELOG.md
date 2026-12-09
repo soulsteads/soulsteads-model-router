@@ -4,7 +4,7 @@
 
 - Finish the rename to `soulsteads-router` across the package, configuration
   paths, environment variables, affinity and routing headers, and metrics.
-  See [the upgrade checklist](MIGRATION.md#upgrade-the-router-name) before
+  See [the upgrade checklist](docs/MIGRATION.md#upgrade-the-router-name) before
   switching an existing installation.
 
 ## 0.3.0
