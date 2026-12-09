@@ -19,3 +19,14 @@ Use [the loopback example](../config/embeddinggemma2.loopback.example.yaml) as a
 The backend was tested on Python 3.14 with CPU builds of PyTorch 2.12.1 and torchvision 0.27.1, Sentence Transformers 6.3.0, and Transformers 5.27.0. Use the [pinned EmbeddingGemma 2 checkpoint](https://huggingface.co/google/embeddinggemma-2/tree/f9972ac22e696a105c482202646979e33e4b5a1e). The checkpoint's combined processor needs torchvision at startup even when embedding only text and audio.
 
 The router requires one managed, loopback embedding route per audio alias. There is no fallback to a different model. Keep these 768-dimensional vectors in a separate index keyed to the checkpoint revision, preprocessing, and output dimension. Do not mix them with existing Qwen or Hindsight embeddings.
+
+## Verify the local launch
+
+With the sidecar dependencies installed and the verified snapshot available locally, run this from the repository root:
+
+```sh
+cargo build --locked
+python -B tests/embeddinggemma2_http.py /path/to/verified/snapshot
+```
+
+The smoke test starts both listeners on loopback, uses a temporary fixture key, and disables model downloads. It checks that text and canonical PCM WAV each return 768 finite values, and that malformed audio returns HTTP 400. It does not run in CI or download model weights. Pass `--router` to use an existing router binary.
