@@ -1480,8 +1480,17 @@ pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
                 || c == "responses"
                 || c == "responses_json_schema"
                 || c == "responses_json_object"
+                || c == crate::embedding_audio::CAPABILITY
         }) || (route.kind == RouteKind::Embedding
-            && route.capabilities.iter().any(|c| c != "text"))
+            && route
+                .capabilities
+                .iter()
+                .any(|c| c != "text" && c != crate::embedding_audio::CAPABILITY))
+            || (route
+                .capabilities
+                .iter()
+                .any(|c| c == crate::embedding_audio::CAPABILITY)
+                && (route.kind != RouteKind::Embedding || !ip.is_loopback()))
             || (route.responses_done_tail
                 && (!route.streaming || !route.capabilities.iter().any(|c| c == "responses")))
         {
@@ -1550,11 +1559,27 @@ pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
                     || c == "responses"
                     || c == "responses_json_schema"
                     || c == "responses_json_object"
+                    || c == crate::embedding_audio::CAPABILITY
             })
             || (alias.endpoint == Endpoint::Embedding
-                && alias.capabilities.iter().any(|c| c != "text"))
+                && alias
+                    .capabilities
+                    .iter()
+                    .any(|c| c != "text" && c != crate::embedding_audio::CAPABILITY))
         {
             return Err(format!("invalid alias {name}"));
+        }
+        if alias
+            .capabilities
+            .iter()
+            .any(|c| c == crate::embedding_audio::CAPABILITY)
+            && (alias.endpoint != Endpoint::Embedding
+                || alias.passthrough_route.is_some()
+                || alias.routes.iter().filter(|entry| entry.enabled).count() != 1)
+        {
+            return Err(format!(
+                "audio embedding alias {name} requires one managed embedding route"
+            ));
         }
         if alias.endpoint.is_audio()
             && (alias.streaming

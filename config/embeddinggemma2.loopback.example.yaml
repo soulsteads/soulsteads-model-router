@@ -1,0 +1,32 @@
+# Isolated audio embedding prototype; not part of production routing.
+listener_mode: loopback
+bind: 127.0.0.1
+port: 14811
+refresh_seconds: 60
+credentials:
+  - name: embedding-prototype
+    key_file: /absolute/private/path/to/embedding-prototype.key
+    class: interactive
+    aliases: [embeddinggemma-2]
+    allowed_routes: [embeddinggemma2-local]
+    max_in_flight: 1
+routes:
+  - name: embeddinggemma2-local
+    kind: embedding
+    base_url: http://127.0.0.1:14812/v1
+    health_path: /healthz
+    model: google/embeddinggemma-2
+    safe_concurrency: 1
+    context_limit: 4096
+    adapter_version: embeddinggemma2-pcm16-v1
+    capabilities: [text, embedding_audio]
+    streaming: false
+    enabled: true
+aliases:
+  embeddinggemma-2:
+    endpoint: embedding
+    context_limit: 4096
+    capabilities: [text, embedding_audio]
+    streaming: false
+    routes:
+      - {route: embeddinggemma2-local, priority: 10}
