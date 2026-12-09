@@ -8,11 +8,35 @@
   <link rel="stylesheet" href="/assets/dashboard.css">
 </head>
 <body>
-  <main class="shell">
+  <a class="skip-link" href="#router-content">Skip to dashboard</a>
+  <aside class="sidebar" aria-label="Router workspace">
+    <a class="sidebar-brand" href="#overview-heading">
+      <img src="/favicon.svg" width="32" height="32" alt="">
+      <span><strong>Model Router</strong><small>Soulsteads</small></span>
+    </a>
+    <nav id="operator-nav" aria-label="Dashboard sections">
+      <div class="nav-group">
+        <span class="nav-label">Workspace</span>
+        <a href="#overview-heading" aria-current="location"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>Overview</a>
+        <a href="#routes-heading"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="19" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><path d="M7 12h4m0 0 5-7h1m-6 7 5 7h1"/></svg>Routes</a>
+      </div>
+      <div class="nav-group">
+        <span class="nav-label">Policy</span>
+        <a href="#routing-heading"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14M5 12h14M5 19h14M9 3v4m6 3v4m-5 3v4"/></svg>Routing policies</a>
+        <a href="#alias-heading"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"/></svg>Model aliases</a>
+      </div>
+      <div class="nav-group">
+        <span class="nav-label">Diagnostics</span>
+        <a href="#probes-heading"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>Recent probes</a>
+        <a href="#policy-heading"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></svg>Policy &amp; affinity</a>
+      </div>
+    </nav>
+  </aside>
+  <main id="router-content" class="shell" tabindex="-1">
     <header class="masthead">
       <div>
         <p class="eyebrow">Soulsteads</p>
-        <h1>Model Router</h1>
+        <h1 id="overview-heading" tabindex="-1">Model Router</h1>
         <p class="subtitle">Read-only operator dashboard</p>
       </div>
       <div class="connection" aria-live="polite">
@@ -45,7 +69,7 @@
       <div class="section-heading">
         <div>
           <p class="eyebrow">Routing evidence</p>
-          <h2 id="routes-heading">Routes</h2>
+          <h2 id="routes-heading" tabindex="-1">Routes</h2>
         </div>
         <div class="route-toolbar" role="group" aria-label="Route triage filters and actions">
           <label class="filter-label" for="route-filter">Search routes
@@ -79,7 +103,7 @@
       <div class="section-heading">
         <div>
           <p class="eyebrow">Routing intelligence</p>
-          <h2 id="routing-heading">Endpoint routing policies</h2>
+          <h2 id="routing-heading" tabindex="-1">Endpoint routing policies</h2>
         </div>
         <label class="filter-label" for="routing-policy-filter">Search policies
           <input id="routing-policy-filter" type="search" autocomplete="off" placeholder="Policy, rule, or target" disabled>
@@ -91,7 +115,7 @@
 
     <section class="panel route-detail" aria-labelledby="alias-heading">
       <div class="section-heading">
-        <div><p class="eyebrow">Active policy</p><h2 id="alias-heading">Model aliases</h2></div>
+        <div><p class="eyebrow">Active policy</p><h2 id="alias-heading" tabindex="-1">Model aliases</h2></div>
         <label class="filter-label" for="alias-filter">Search aliases
           <input id="alias-filter" type="search" autocomplete="off" disabled>
         </label>
@@ -102,11 +126,11 @@
 
     <section class="details-grid">
       <section class="panel" aria-labelledby="probes-heading">
-        <div class="section-heading"><div><p class="eyebrow">Qualification</p><h2 id="probes-heading">Recent probes</h2></div></div>
+        <div class="section-heading"><div><p class="eyebrow">Qualification</p><h2 id="probes-heading" tabindex="-1">Recent probes</h2></div></div>
         <div id="probes"></div>
       </section>
       <section class="panel" aria-labelledby="policy-heading">
-        <div class="section-heading"><div><p class="eyebrow">Context</p><h2 id="policy-heading">Policy &amp; affinity</h2></div></div>
+        <div class="section-heading"><div><p class="eyebrow">Context</p><h2 id="policy-heading" tabindex="-1">Policy &amp; affinity</h2></div></div>
         <div id="policy"></div>
       </section>
     </section>

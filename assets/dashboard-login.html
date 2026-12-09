@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Operator access · Soulsteads Model Router</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/dashboard.css">
+  <script src="/assets/dashboard-login.js" defer></script>
+</head>
+<body>
+  <main class="operator-auth">
+    <section class="panel operator-card" aria-labelledby="operator-heading">
+      <p class="eyebrow">Soulsteads Model Router</p>
+      <h1 id="operator-heading">Sign in</h1>
+      <p id="operator-description">Sign in to view router status. Inference API keys are separate.</p>
+      <form id="operator-form">
+        <fieldset id="operator-fields" disabled>
+          <div id="setup-fields" hidden>
+            <label for="setup-code">One-time setup code</label>
+            <input id="setup-code" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="43" disabled>
+            <p class="subtle">Read the <code>setup-code</code> file from the router's dashboard state directory.</p>
+          </div>
+          <label for="username">Username</label>
+          <input id="username" autocomplete="username" autocapitalize="off" spellcheck="false" maxlength="64" required>
+          <label for="password">Password</label>
+          <input id="password" type="password" autocomplete="current-password" maxlength="1024" required>
+          <button id="operator-submit" type="submit">Sign in</button>
+        </fieldset>
+      </form>
+      <p id="operator-notice" role="status">JavaScript is required to sign in.</p>
+    </section>
+  </main>
+</body>
+</html>

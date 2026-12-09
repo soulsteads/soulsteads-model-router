@@ -35,15 +35,13 @@ addresses or identifying credential/route names.
 
 ### Read-only browser dashboard
 
-Open `https://<router-host>/dashboard` in a browser that can reach the existing
-router listener. The page and its bundled assets are served by that same listener;
-it creates no second listener and uses only the operator-authenticated `GET /status`
-endpoint. Enter an operator bearer key in the password field and select **Connect**.
-The key is kept only in the current tab's memory, is not stored in cookies or web
-storage, and is cleared on **Sign out** or an authentication failure. The page makes
-no status request before Connect.
+For first-run setup, username/password sign-in, and remote access using SSH over
+Tailscale, see [Operator console](OPERATOR-CONSOLE.md). The account console runs
+on a separate loopback port. The Tailnet inference listener does not serve a web
+UI. If the account console is disabled, a loopback-bound inference listener still
+serves the legacy dashboard, which reads `/status` with an operator bearer key.
 
-The dashboard is observational: Refresh repeats `GET /status`; it has no controls
+The dashboard is observational: Refresh fetches the latest status; it has no controls
 for routing, policy reload, credentials, or backend configuration. Route triage
 adds search by route/model/state, eligibility filters, per-route capacity and
 probe drill-down, and a **Download redacted diagnostics** action. Search **Model
@@ -224,7 +222,7 @@ alias/catalog, priority, and matcher edits. Listener address/port, credential
 authority, every ordered route declaration, and upstream credential bytes must
 stay unchanged. Reload cannot add, remove, resize, reorder, enable, disable, or
 retarget physical routes. It is not a general-purpose backend swap command.
-Credential lifecycle changes use the separate [key manager](../KEYS.md).
+Credential lifecycle changes use the separate [key manager](KEYS.md).
 
 For changes outside that scope:
 
