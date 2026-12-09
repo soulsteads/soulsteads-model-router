@@ -1,18 +1,21 @@
 :root {
   color-scheme: light;
   --navy: #0d1b3d;
-  --indigo: #4338ca;
-  --indigo-dark: #3730a3;
-  --ink: #16223c;
-  --muted: #56647e;
-  --line: #d7dff0;
+  --indigo: #146254;
+  --indigo-dark: #0d5146;
+  --ink: #152333;
+  --muted: #526274;
+  --line: #d8e0e8;
   --surface: #ffffff;
-  --canvas: #f5f7fb;
-  --soft: #e9edfb;
+  --canvas: #f3f5f7;
+  --soft: #e8f3ef;
   --success: #09735d;
   --warning: #9a5b00;
   --danger: #ae2f4c;
-  --focus: #a54e00;
+  --focus: #1261c1;
+  --rail: #132131;
+  --rail-border: #354659;
+  --rail-text: #dce7f2;
 }
 
 * { box-sizing: border-box; }
@@ -133,4 +136,88 @@ dt { color: var(--muted); } dd { margin: 0; font-weight: 700; text-align: right;
   .filter-label { width: 100%; }
   .route-toolbar { grid-template-columns: 1fr; width: 100%; }
   .route-toolbar button { width: 100%; white-space: normal; }
+}
+
+/* Shared workspace layout: dark navigation rail, light content surfaces. */
+body { display: grid; grid-template-columns: 14.625rem minmax(0, 1fr); min-height: 100vh; }
+.sidebar { position: sticky; top: 0; height: 100vh; overflow: auto; padding: 1rem .8rem; background: var(--rail); color: var(--rail-text); }
+.sidebar a { text-decoration: none; }
+.sidebar-brand { display: flex; align-items: center; gap: .7rem; padding: .45rem .55rem 1.15rem; color: white; line-height: 1.25; }
+.sidebar-brand img { flex: none; border-radius: .55rem; }
+.sidebar-brand strong, .sidebar-brand small { display: block; }
+.sidebar-brand small { margin-top: .15rem; color: #b5c7d8; }
+#operator-nav { display: grid; gap: .75rem; }
+.nav-group { display: grid; gap: .2rem; padding-top: .5rem; border-top: 1px solid var(--rail-border); }
+.nav-label { padding: .12rem .55rem; color: #b5c7d8; font-size: .73rem; font-weight: 700; letter-spacing: .055em; text-transform: uppercase; }
+.nav-group a { display: flex; align-items: center; gap: .58rem; min-height: 2.65rem; padding: .45rem .55rem; border-radius: .48rem; color: var(--rail-text); font-size: .91rem; font-weight: 650; }
+.nav-group a:hover { background: #25384c; color: white; }
+.nav-group a[aria-current] { background: #26483f; color: #f2fff9; box-shadow: inset .18rem 0 #8ad8be; }
+.nav-group svg { width: 1.15rem; height: 1.15rem; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.sidebar a:focus-visible { outline: 2px solid #8edcfb; outline-offset: -2px; }
+.skip-link { position: fixed; inset: .75rem auto auto .75rem; z-index: 10; transform: translateY(-300%); padding: .55rem .85rem; background: white; color: var(--ink); border: 2px solid var(--focus); border-radius: .4rem; }
+.skip-link:focus { transform: none; }
+.shell { min-width: 0; }
+.masthead { background: var(--surface); color: var(--ink); border: 1px solid var(--line); }
+.masthead .eyebrow { color: var(--indigo); }
+.masthead .subtitle, .masthead .timestamp { color: var(--muted); }
+.shell [tabindex="-1"] { scroll-margin-top: .8rem; }
+.shell [tabindex="-1"]:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+@media (min-width: 761px) and (max-width: 1170px) {
+  .access-panel { grid-template-columns: 1fr; gap: .9rem; }
+  .route-toolbar { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); width: 100%; }
+  .route-toolbar button { justify-self: start; }
+  .section-heading { flex-direction: column; align-items: stretch; }
+  .details-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 760px) {
+  body { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { position: static; height: auto; padding: .5rem .7rem .8rem; }
+  .sidebar-brand { padding-bottom: .55rem; }
+  #operator-nav { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .55rem; }
+  .nav-group a { gap: .38rem; padding-inline: .4rem; }
+}
+@media (max-width: 490px) {
+  #operator-nav { grid-template-columns: minmax(0, 1fr); gap: .25rem; }
+  .nav-group { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .nav-label { grid-column: 1 / -1; }
+  .nav-group a { min-height: 2.4rem; font-size: .85rem; }
+}
+.operator-auth {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+}
+
+.operator-card {
+  width: min(100%, 28rem);
+  margin: 0;
+}
+
+.operator-card fieldset {
+  border: 0;
+  padding: 0;
+  margin: 1rem 0 0;
+  min-width: 0;
+}
+
+.operator-card label,
+.operator-card input {
+  display: block;
+  width: 100%;
+}
+
+.operator-card input {
+  margin: 0.25rem 0 0.85rem;
+}
+
+.operator-card [role="status"]:empty {
+  display: none;
+}
+
+[data-operator-session] #operator-key,
+[data-operator-session] label[for="operator-key"],
+[data-operator-session] #connect-button {
+  display: none;
 }

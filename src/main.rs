@@ -11,6 +11,8 @@ mod config;
 mod copilot;
 mod copilot_auth;
 mod dashboard;
+mod dashboard_accounts;
+mod dashboard_auth;
 mod key_manager;
 mod status;
 mod status_cli;
@@ -763,6 +765,9 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     info!(build_source_sha256=audit_identity::BUILD, build_source_revision=env!("SOULSTEADS_ROUTER_SOURCE_REVISION"), build_source_state=env!("SOULSTEADS_ROUTER_SOURCE_STATE"), policy_sha256=%runtime.policy_digest, policy_generation=runtime.policy_generation, "policy activated");
     let address = SocketAddr::new(runtime.policy.config.bind, runtime.policy.config.port);
     let listener = tokio::net::TcpListener::bind(address).await?;
+    let dashboard = dashboard_auth::from_env(app_state.clone())
+        .await
+        .map_err(std::io::Error::other)?;
     let mut control_guard = None;
     if let Some(path) = &runtime.policy.config.key_store {
         let store = PathBuf::from(path);
@@ -786,21 +791,27 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/embeddings", post(current_embeddings))
         .route("/healthz", get(current_health))
         .route("/status", get(current_status))
-        .route("/dashboard", get(dashboard::page))
-        .route("/favicon.svg", get(dashboard::favicon))
-        .route("/assets/dashboard.css", get(dashboard::css))
-        .route("/assets/dashboard.js", get(dashboard::javascript))
         .route("/metrics", get(current_metrics))
+        .merge(dashboard::legacy_routes(address.ip(), dashboard.is_some()))
         .with_state(app_state)
         .layer(axum::extract::DefaultBodyLimit::disable())
         .layer(axum::middleware::from_fn(request_logging::correlate));
     let epoch = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     info!(bind=%address,start_epoch=epoch,"soulsteads-router listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    async fn shutdown() {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    let inference = async { axum::serve(listener, app).with_graceful_shutdown(shutdown()).await };
+    if let Some(dashboard) = dashboard {
+        info!(bind = %dashboard.listener.local_addr()?, "operator console listening");
+        tokio::try_join!(inference, async {
+            axum::serve(dashboard.listener, dashboard.router)
+                .with_graceful_shutdown(shutdown())
+                .await
+        })?;
+    } else {
+        inference.await?;
+    }
     drop(control_guard);
     drop(policy_control_guard);
     drop(store_lock);

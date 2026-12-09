@@ -1,0 +1,148 @@
+"""Account-console HTTP acceptance checks using the dashboard fixture policy."""
+
+import contextlib
+import http.client
+import json
+import os
+import sqlite3
+import subprocess
+import time
+from pathlib import Path
+
+
+def check_onboarding(binary, directory, inference_port, dashboard_port, operator_key, browser=False):
+    state = directory / "operator-state"
+    authority = f"127.0.0.1:{dashboard_port}"
+    origin = f"http://{authority}"
+    env = os.environ | {
+        "SOULSTEADS_ROUTER_DASHBOARD_PORT": str(dashboard_port),
+        "SOULSTEADS_ROUTER_DASHBOARD_STATE_DIR": str(state),
+    }
+
+    def call(path, *, port=dashboard_port, method="GET", data=None, headers=None):
+        headers = dict(headers or {})
+        payload = None if data is None else json.dumps(data)
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+            conn.request(method, path, payload, headers)
+            response = conn.getresponse()
+            return response.status, response.headers, response.read()
+
+    def post(path, data=None, cookie=None):
+        headers = {"Origin": origin}
+        if cookie:
+            headers["Cookie"] = cookie
+        for _ in range(20):
+            response = call(path, method="POST", data=data, headers=headers)
+            if response[0] != 429:
+                return response
+            time.sleep(0.1)
+        raise AssertionError("unexpected sustained operator rate limit")
+
+    def start():
+        return subprocess.Popen([str(binary), "./policy.yaml"], cwd=directory, env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    @contextlib.contextmanager
+    def running():
+        with start() as child:
+            try:
+                for _ in range(100):
+                    if child.poll() is not None:
+                        assert child.stderr is not None
+                        raise AssertionError(f"console exited at startup: {child.stderr.read().decode()}")
+                    try:
+                        if call("/dashboard")[0] == 200:
+                            break
+                    except ConnectionRefusedError:
+                        pass
+                    time.sleep(0.05)
+                else:
+                    raise AssertionError("operator console did not start")
+                yield
+            finally:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+
+    username = "fixture-operator"
+    password = "fixture password only – 1234"
+    creds = {"username": username, "password": password}
+    status_path = "/dashboard/status"
+    code_file = state / "setup-code"
+
+    with running():
+        assert b"data-first-run" in call("/dashboard")[2]
+        assert state.stat().st_mode & 0o777 == 0o700
+        assert code_file.stat().st_mode & 0o777 == 0o600
+        code = code_file.read_text().strip()
+        setup = creds | {"code": code}
+        assert call(status_path)[0] == 401
+        assert call(status_path, headers={"Authorization": f"Bearer {operator_key}"})[0] == 401
+        assert call("/dashboard", headers={"Host": "not-the-console.invalid"})[0] == 403
+        assert call("/dashboard/setup", method="POST", data=setup)[0] == 403
+        assert call("/dashboard/setup", method="POST", data=setup,
+                    headers={"Origin": "http://127.0.0.1:1"})[0] == 403
+        assert post("/dashboard/setup", setup | {"code": "X" * 43})[0] == 401
+        result, headers, _ = post("/dashboard/setup", setup)
+        assert result == 204, result
+        assert headers["Cache-Control"] == "no-store"
+        raw_cookie = headers["Set-Cookie"]
+        assert all(attr in raw_cookie for attr in ("Secure", "HttpOnly", "SameSite=Strict", "Path=/dashboard"))
+        cookie = raw_cookie.split(";", 1)[0]
+        assert not code_file.exists()
+        assert b"data-operator-session" in call("/dashboard", headers={"Cookie": cookie})[2]
+        result, headers, body = call(status_path, headers={"Cookie": cookie})
+        assert result == 200 and headers["Cache-Control"] == "no-store" and isinstance(json.loads(body), dict)
+        assert call("/dashboard", port=inference_port)[0] == 404
+        assert call("/v1/models", headers={"Cookie": cookie})[0] == 404
+        assert call("/status", port=inference_port, headers={"Cookie": cookie})[0] == 401
+        assert call("/status", port=inference_port, headers={"Authorization": f"Bearer {operator_key}"})[0] == 200
+        assert post("/dashboard/setup", setup)[0] == 409
+        assert post("/dashboard/login", creds | {"password": "wrong fixture password"})[0] == 401
+        assert call("/dashboard/logout", method="POST", headers={"Cookie": cookie})[0] == 403
+        assert call(status_path, headers={"Cookie": cookie})[0] == 200
+        result, headers, _ = post("/dashboard/logout", cookie=cookie)
+        assert result == 204 and "Max-Age=0" in headers["Set-Cookie"]
+        assert call(status_path, headers={"Cookie": cookie})[0] == 401
+        result, headers, _ = post("/dashboard/login", creds)
+        assert result == 204
+        cookie = headers["Set-Cookie"].split(";", 1)[0]
+
+    database = state / "operator.sqlite3"
+    assert database.stat().st_mode & 0o777 == 0o600
+    with contextlib.closing(sqlite3.connect(database)) as conn:
+        row = conn.execute("SELECT username, password_hash, code_hash FROM operator").fetchone()
+        assert row[0] == username and row[1].startswith("$argon2id$") and row[2] is None
+        assert password not in row[1]
+
+    with running():
+        assert b"data-first-run" not in call("/dashboard")[2]
+        assert call(status_path, headers={"Cookie": cookie})[0] == 401
+        assert post("/dashboard/login", creds)[0] == 204
+
+    database.rename(state / "retained.sqlite3")
+    with start() as child:
+        try:
+            assert child.wait(timeout=5) != 0
+        except subprocess.TimeoutExpired:
+            child.kill()
+            raise AssertionError("missing account database did not stop startup") from None
+    assert not database.exists() and not code_file.exists()
+    print("dashboard account onboarding, session isolation, logout, restart and fail-closed state passed")
+
+    if browser:
+        browser_state = directory / "browser-operator-state"
+        env["SOULSTEADS_ROUTER_DASHBOARD_STATE_DIR"] = str(browser_state)
+        script = Path(__file__).with_name("dashboard_onboarding_browser.mjs").resolve()
+        browser_env = dict(os.environ, TMPDIR="/proc/self/cwd/t")
+        if module := browser_env.get("SOULSTEADS_PLAYWRIGHT_MODULE"):
+            browser_env["SOULSTEADS_PLAYWRIGHT_MODULE"] = str(Path(module).resolve())
+        with running():
+            code = (browser_state / "setup-code").read_text().strip()
+            subprocess.run(["node", str(script), origin], cwd=directory, env=browser_env,
+                           input=json.dumps(creds | {"code": code}), text=True, check=True, timeout=60)

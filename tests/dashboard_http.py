@@ -10,6 +10,7 @@ import json
 import os
 import re
 from pathlib import Path
+from dashboard_onboarding import check_onboarding
 import socket
 import subprocess
 
@@ -321,7 +322,8 @@ def main(browser: bool) -> None:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
-    print("dashboard HTTP and Chromium browser journey passed" if browser else "dashboard HTTP passed")
+        check_onboarding(BINARY, directory, port, reserve_port(), KEY, browser)
+    print("dashboard HTTP and Chromium browser journey passed" if browser else "dashboard HTTP checks passed")
 
 
 if __name__ == "__main__":

@@ -29,6 +29,20 @@ try {
   live.on("pageerror", (error) => liveErrors.push(error.message));
   await live.goto(`${base}/dashboard`);
   await live.getByRole("button", { name: "Connect", exact: true }).waitFor();
+  const nav = live.getByRole("navigation", { name: "Dashboard sections" });
+  assert.deepEqual((await nav.getByRole("link").allTextContents()).map((text) => text.trim()), [
+    "Overview", "Routes", "Routing policies", "Model aliases", "Recent probes", "Policy & affinity",
+  ]);
+  assert.equal(await nav.locator('svg[aria-hidden="true"]').count(), 6);
+  const navBounds = await nav.boundingBox();
+  assert.ok(navBounds.x + navBounds.width < (await live.locator("main").boundingBox()).x);
+  const overviewLink = nav.getByRole("link", { name: "Overview", exact: true });
+  const aliasesLink = nav.getByRole("link", { name: "Model aliases", exact: true });
+  assert.equal(await overviewLink.getAttribute("aria-current"), "location");
+  await aliasesLink.press("Enter");
+  await live.waitForFunction(() => document.querySelector("#operator-nav a[aria-current]")?.hash === "#alias-heading");
+  await live.goBack();
+  await live.waitForFunction(() => document.querySelector("#operator-nav a[aria-current]")?.hash === "#overview-heading");
   await live.locator("#operator-key").fill(operatorKey);
   await live.locator("#connect-button").click();
   await assertStatus(live, "Connected");

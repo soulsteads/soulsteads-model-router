@@ -6,6 +6,7 @@
   const keyInput = byId("operator-key");
   const refreshButton = byId("refresh-button");
   const signoutButton = byId("signout-button");
+  const sessionMode = document.body.hasAttribute("data-operator-session");
   const notice = byId("notice");
   const connection = byId("connection-state");
   const lastUpdated = byId("last-updated");
@@ -22,6 +23,15 @@
   const aliasFilter = byId("alias-filter");
   const routingNode = byId("routing-policies");
   const routingFilter = byId("routing-policy-filter");
+  const navigation = [...byId("operator-nav").querySelectorAll("a[href]")];
+
+  function syncNavigation() {
+    const active = navigation.find((link) => link.hash === location.hash) ?? navigation[0];
+    for (const link of navigation) {
+      if (link === active) link.setAttribute("aria-current", "location");
+      else link.removeAttribute("aria-current");
+    }
+  }
 
   let bearerKey = null;
   let generation = 0;
@@ -78,7 +88,7 @@ const routingPreviews = new Map();
 
   function setActions(connected) {
     refreshButton.disabled = !connected;
-    signoutButton.disabled = !connected;
+    signoutButton.disabled = !sessionMode && !connected;
     filter.disabled = !connected || !payload;
     eligibilityFilter.disabled = !connected || !payload;
     downloadButton.disabled = !connected || !payload;
@@ -741,7 +751,7 @@ const routingPreviews = new Map();
   }
 
   async function loadStatus() {
-    if (!bearerKey) return;
+    if (!sessionMode && !bearerKey) return;
     generation += 1;
     const ownGeneration = generation;
     if (activeController) activeController.abort();
@@ -750,22 +760,26 @@ const routingPreviews = new Map();
     setNotice("Loading current router status…", "pending");
     setConnection("Loading", "muted");
     try {
-      const response = await fetch("/status", {
+      const response = await fetch(sessionMode ? "/dashboard/status" : "/status", {
         method: "GET",
         cache: "no-store",
-        credentials: "omit",
+        credentials: sessionMode ? "same-origin" : "omit",
         redirect: "error",
-        headers: { Authorization: `Bearer ${bearerKey}` },
+        headers: sessionMode ? {} : { Authorization: `Bearer ${bearerKey}` },
         signal: controller.signal,
       });
-      if (ownGeneration !== generation || !bearerKey) return;
+      if (ownGeneration !== generation || (!sessionMode && !bearerKey)) return;
+      if (sessionMode && response.status === 401) {
+        window.location.replace("/dashboard");
+        return;
+      }
       if (response.status === 401 || response.status === 403) {
         signOut("Operator authentication failed. Status data was cleared.");
         return;
       }
       if (!response.ok) throw new Error("status request failed");
       const data = await response.json();
-      if (ownGeneration !== generation || !bearerKey) return;
+      if (ownGeneration !== generation || (!sessionMode && !bearerKey)) return;
       payload = data;
       render(payload);
       setActions(true);
@@ -773,7 +787,7 @@ const routingPreviews = new Map();
       lastUpdated.textContent = `Updated ${new Date().toLocaleTimeString()}`;
       setNotice("Current status loaded. Refresh is read-only.");
     } catch (error) {
-      if (error.name === "AbortError" || ownGeneration !== generation || !bearerKey) return;
+      if (error.name === "AbortError" || ownGeneration !== generation || (!sessionMode && !bearerKey)) return;
       signOut();
       setNotice("Status request failed. Status data and the operator key were cleared.", "error");
     } finally {
@@ -796,7 +810,23 @@ const routingPreviews = new Map();
     loadStatus();
   });
   refreshButton.addEventListener("click", loadStatus);
-  signoutButton.addEventListener("click", () => signOut());
+  signoutButton.addEventListener("click", async () => {
+    if (!sessionMode) {
+      signOut();
+      return;
+    }
+    signoutButton.disabled = true;
+    try {
+      const response = await fetch("/dashboard/logout", {
+        method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error",
+      });
+      if (response.status !== 204) throw new Error("Sign-out failed");
+      window.location.replace("/dashboard");
+    } catch {
+      signoutButton.disabled = false;
+      byId("notice").textContent = "Could not sign out. Try again.";
+    }
+  });
   filter.addEventListener("input", () => {
     if (payload) {
       renderRoutes(payload);
@@ -816,4 +846,15 @@ const routingPreviews = new Map();
   keyInput.disabled = false;
   byId("connect-button").disabled = false;
   window.addEventListener("pagehide", () => signOut());
+  window.addEventListener("hashchange", syncNavigation);
+  syncNavigation();
+  if (sessionMode) {
+    byId("access-heading").textContent = "Operator session";
+    byId("access-heading").nextElementSibling.textContent = "Signed in to the local operator console.";
+    signoutButton.disabled = false;
+    void loadStatus();
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted) window.location.reload();
+    });
+  }
 })();
