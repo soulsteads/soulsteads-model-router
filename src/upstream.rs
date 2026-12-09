@@ -423,6 +423,28 @@ pub(super) fn valid_chat_usage(usage: &Value) -> bool {
         .all(|key| usage.get(key).and_then(Value::as_u64).is_some())
 }
 
+// Older upstreams may omit the index for the only choice.
+fn valid_choice_indexes(choices: &[Value]) -> bool {
+    let mut seen = std::collections::HashSet::with_capacity(choices.len());
+    choices.iter().all(|choice| match choice.get("index") {
+        None => choices.len() == 1,
+        Some(index) => index
+            .as_u64()
+            .is_some_and(|index| index < choices.len() as u64 && seen.insert(index)),
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn managed_choice_indexes_allow_a_legacy_single_choice() {
+    use serde_json::json;
+    assert!(valid_choice_indexes(&[json!({})]));
+    assert!(valid_choice_indexes(&[json!({"index": 1}), json!({"index": 0})]));
+    assert!(!valid_choice_indexes(&[json!({"index": 0}), json!({"index": 0})]));
+    assert!(!valid_choice_indexes(&[json!({"index": 1})]));
+    assert!(!valid_choice_indexes(&[json!({}), json!({"index": 1})]));
+}
+
 pub(super) fn valid_chat(payload: &Value, model: &str) -> bool {
     valid_envelope(payload, model, true)
         && payload
@@ -436,6 +458,7 @@ pub(super) fn valid_chat(payload: &Value, model: &str) -> bool {
             .and_then(Value::as_array)
             .is_some_and(|choices| {
                 !choices.is_empty()
+                    && valid_choice_indexes(choices)
                     && choices.iter().all(|choice| {
                         choice.is_object()
                             && choice.get("error").is_none_or(Value::is_null)
