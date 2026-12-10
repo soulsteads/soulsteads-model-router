@@ -655,7 +655,7 @@ async fn current_metrics(State(app): State<Arc<AppState>>, headers: HeaderMap) -
     metrics(State(app.current()), headers).await
 }
 
-const CLI_HELP: &str = "Usage:
+const CLI_HELP: &str = "Route OpenAI-compatible requests across your own inference servers.\nValidate a configuration before starting: soulsteads-router --check-config CONFIG.yaml\nOperator guides: https://github.com/soulsteads/soulsteads-model-router/tree/main/docs\n\nUsage:
   soulsteads-router CONFIG.yaml
   soulsteads-router --check-config CONFIG.yaml
   soulsteads-router reload CONFIG.yaml
