@@ -30,7 +30,7 @@
     byId("setup-fields").hidden = !setup;
     byId("operator-key-input").hidden = setup || passwordMode;
   };
-  let generated;
+  let pending;
   byId("operator-heading").textContent = setup ? "Create the operator account" : "Sign in";
   byId("operator-description").textContent = setup ? "Enter the one-time setup code to configure your sign-in." : "Sign in to view operator status.";
   byId("operator-submit").textContent = setup ? "Complete setup" : "Sign in";
@@ -52,11 +52,31 @@
     return;
   }
   method.addEventListener("change", update);
-  byId("operator-continue").addEventListener("click", () => {
-    if (!generated) return;
-    byId("operator-generated-key").value = "";
-    generated = undefined;
-    window.location.replace("/dashboard");
+  const confirm = byId("operator-continue");
+  const revealNotice = byId("operator-reveal-notice");
+  const revealKey = byId("operator-generated-key");
+  const submit = (endpoint, payload) => fetch(endpoint, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload), cache: "no-store", credentials: "same-origin",
+  });
+  confirm.addEventListener("click", async () => {
+    if (!pending || confirm.disabled) return;
+    confirm.disabled = true;
+    revealNotice.textContent = "";
+    try {
+      const response = await submit("/dashboard/setup/key", pending);
+      if (response.status === 429) throw new Error("Wait a moment and try again.");
+      if (response.status === 409) throw new Error("Setup is already complete. Reload and try signing in with your saved key.");
+      if (response.status !== 201) throw new Error("Setup was rejected. Reload and check the setup code and account details.");
+      pending = undefined;
+      revealKey.value = "";
+      window.location.replace("/dashboard");
+    } catch (error) {
+      revealNotice.textContent = error instanceof TypeError
+        ? "Could not confirm setup. Keep your saved key. Reload to check whether setup completed."
+        : error.message;
+      confirm.disabled = false;
+    }
   });
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -72,20 +92,20 @@
       : useKey ? { key: key.value } : credentials;
     const endpoint = `/dashboard/${setup ? "setup" : "login"}${useKey ? "/key" : ""}`;
     try {
-      const response = await fetch(endpoint, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload), cache: "no-store", credentials: "same-origin",
-      });
-      if (!response.ok) throw new Error(response.status === 429 ? "Wait a moment and try again." : "Sign-in or setup was rejected. Check the details and try again.");
       if (setup && useKey) {
-        generated = (await response.json()).key;
-        if (typeof generated !== "string" || !generated) throw new Error("Setup did not return a key.");
+        if (!globalThis.crypto?.subtle) throw new Error("Key setup requires a secure browser origin.");
+        const bytes = crypto.getRandomValues(new Uint8Array(32));
+        const generated = btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+        const verifier = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(generated)))];
+        pending = { ...payload, verifier };
         code.value = password.value = key.value = "";
-        byId("operator-generated-key").value = generated;
+        revealKey.value = generated;
         form.hidden = true;
         byId("operator-reveal").hidden = false;
-        byId("operator-generated-key").focus();
+        revealKey.focus();
       } else {
+        const response = await submit(endpoint, payload);
+        if (!response.ok) throw new Error(response.status === 429 ? "Wait a moment and try again." : "Sign-in or setup was rejected. Check the details and try again.");
         window.location.replace("/dashboard");
       }
     } catch (error) {
