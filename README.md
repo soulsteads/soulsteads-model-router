@@ -1,20 +1,32 @@
+# Soulsteads Model Router
+
 <p align="center">
   <img src="assets/banner.svg" alt="Soulsteads Model Router" width="800" />
 </p>
 
 <p align="center">
-  <strong>One endpoint for your local inference servers.</strong><br/>
+  <strong>Route OpenAI-compatible requests across your own inference servers through one endpoint.<br/>
+  <a href="docs/README.md">Documentation</a></strong><br/>
   Route OpenAI-compatible requests across your own inference servers without overbooking them.
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0" /></a>
-  <img src="https://img.shields.io/badge/version-0.3.0-orange" alt="Version 0.3.0" />
+  <a href="https://github.com/soulsteads/soulsteads-model-router/actions/workflows/rust.yml"><img src="https://github.com/soulsteads/soulsteads-model-router/actions/workflows/rust.yml/badge.svg?branch=main" alt="GitHub Actions checks" /></a>
+  <a href="https://github.com/soulsteads/soulsteads-model-router/releases/latest"><img src="https://img.shields.io/github/v/release/soulsteads/soulsteads-model-router" alt="Latest GitHub release" /></a>
   <img src="https://img.shields.io/badge/rust-2024-informational?logo=rust" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/status-early%20release-yellow" alt="Status: early release" />
 </p>
 
-## Why this router?
+## What you can do
+
+### Model Router and Gateway have different jobs
+
+The **Soulsteads Model Router** routes OpenAI-compatible inference requests to backends you configure; it does not download, start, or run models. Run your inference backend separately, configure its endpoint in the router config, then validate the config before serving traffic.
+
+The **Soulsteads Gateway** is a separate control surface for use of external service operations. It is not an inference backend, and the Model Router does not provide Gateway operations.
+
+Actionable guides: [first-time setup](docs/README.md), [backend routing](docs/ROUTING.md), [operator console](docs/OPERATOR-CONSOLE.md), and [integrations](docs/INTEGRATIONS.md). The [example router configuration](config/soulsteads-router.example.yaml) shows the configuration starting point.
 
 You have more than one local inference server. Your clients should not need to
 know which machine is free, which backend supports a tool call, or how many
@@ -69,7 +81,7 @@ accept its different contract.
 Support depends on your exact backend and declared route capabilities. See
 [compatibility and limits](docs/COMPATIBILITY.md) before connecting clients.
 
-## Get started
+## Try it
 
 Prefer Docker or Podman? See the [container deployment guide](docs/containers.md).
 
@@ -102,7 +114,7 @@ The [v0.3.0 release](https://github.com/soulsteads/soulsteads-model-router/relea
 also provides a Linux x86-64 binary archive and SHA-256 checksums. Run the model
 server separately.
 
-## Documentation
+## Guides
 
 - [Architecture](docs/ARCHITECTURE.md): public component boundaries and request paths.
 - [Setup](docs/SETUP.md): build, configuration, first request, and service installer.

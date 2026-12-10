@@ -7,6 +7,36 @@
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/assets/dashboard.css">
   <script src="/assets/dashboard-login.js" defer></script>
+<style id="soulsteads-gateway-theme">
+:root {
+  color-scheme: light;
+  --canvas: #f3f5f7; --surface: #fff; --text: #152333;
+  --secondary: #526274; --border: #d8e0e8; --accent: #146254;
+  --accent-hover: #0d5146; --soft: #e8f3ef; --focus: #1261c1;
+  --rail: #132131; --card-radius: .75rem;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+html { background: var(--canvas); }
+body { margin: 0; background: var(--canvas); color: var(--text); font-family: inherit; line-height: 1.5; }
+header, nav, aside { color: var(--text); }
+body { background: var(--canvas) !important; color: var(--text) !important; }
+aside, [class*="sidebar"], [class*="rail"] { background: var(--rail); color: #fff; }
+aside a, [class*="sidebar"] a, [class*="rail"] a { color: #fff; }
+main, article, .card, .panel, .modal, .dialog { background-color: var(--surface); border: 1px solid var(--border); }
+button, input[type="submit"], input[type="button"] { background-color: var(--accent); color: #fff; border: 1px solid var(--accent); border-radius: .5rem; }
+button:hover, input[type="submit"]:hover, input[type="button"]:hover { background-color: var(--accent-hover); color: #fff; }
+main, section, article, form, .card, .panel, .modal, .dialog { color: var(--text); }
+main, article, .card, .panel, .modal, .dialog, form { border-radius: var(--card-radius); }
+a { color: var(--accent); }
+a:hover, button:hover { color: var(--accent-hover); }
+button, input, select, textarea { font: inherit; }
+button, input[type="submit"], input[type="button"] { min-height: 2.5rem; }
+button, [role="button"], input[type="submit"], input[type="button"] { cursor: pointer; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, [tabindex]:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+input, select, textarea { color: var(--text); background: var(--surface); border-color: var(--border); }
+::placeholder { color: var(--secondary); opacity: 1; }
+@media (max-width: 640px) { body { overflow-wrap: anywhere; } main { width: auto; max-width: 100%; } table { display: block; max-width: 100%; overflow-x: auto; } button, input[type="submit"] { max-width: 100%; } }
+</style>
 </head>
 <body>
   <main class="operator-auth">
