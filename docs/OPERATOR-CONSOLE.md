@@ -8,7 +8,7 @@ Set `SOULSTEADS_ROUTER_DASHBOARD_AUTH` to `key`, `password`, or `both` (default)
 
 ## Browser onboarding
 
-Open `/dashboard` at the console's configured origin, enter the one-time setup code, and complete setup. If you choose key onboarding, save the generated key before leaving the page. The router shows it only once and stores a verifier, not the key. The setup code cannot sign in, and the operator key cannot authorize inference. Sign in with the key or configured username/password to receive a browser session. The key can also authenticate a read-only request to the console listener's `/dashboard/status` using an `Authorization: Bearer` header.
+Open `/dashboard` at the console's configured origin, enter the one-time setup code, and complete setup. If you choose key onboarding, the browser generates the key locally. Save it in your password manager, then select **I saved my key**. Only then does the browser send a verifier to the router. If you leave before confirming, you can start again with the same setup code. If the response is lost after confirmation, reload the page: if setup completed, sign in with your saved key. The router never receives the plaintext key during setup. The setup code cannot sign in, and the operator key cannot authorize inference. Sign in with the key or configured username/password to receive a browser session. The key can also authenticate a read-only request to the console listener's `/dashboard/status` using an `Authorization: Bearer` header.
 
 ## CLI onboarding without a browser
 

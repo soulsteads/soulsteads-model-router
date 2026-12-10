@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Exercise shared web/CLI operator onboarding against the real router."""
+import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
+import secrets
 import socket
 
 import stat
@@ -112,11 +114,17 @@ def check(binary, method, mode='both'):
                 assert r.returncode == 0, r.stderr[:900]
                 key = r.stdout.strip()
             else:
+                assert request(dashboard, '/dashboard/setup/key', {'code': code})[0] == 400
+                assert (state / 'setup-code').is_file()
+                time.sleep(.6)
+                key = secrets.token_urlsafe(32)
+                verifier = list(hashlib.sha256(key.encode()).digest())
                 status, headers, body = request(dashboard, '/dashboard/setup/key', {'code': code,
+                    'verifier': verifier,
                     'password_login': {'username': 'fixture-operator', 'password': 'fixture passphrase not a secret'}})
                 assert status == 201, f'web setup: HTTP {status}'
                 assert ('cache-control', 'no-store') in [(k.lower(), v) for k, v in headers]
-                key = json.loads(body)['key']
+                assert not body, 'setup returned data instead of an empty receipt'
             assert len(key) >= 40
             assert not (state / 'setup-code').exists()
             assert key.encode() not in (state / 'operator.sqlite3').read_bytes()

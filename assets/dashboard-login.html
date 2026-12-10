@@ -38,10 +38,11 @@
       </form>
     <section id="operator-reveal" aria-labelledby="operator-reveal-title" hidden>
       <h2 id="operator-reveal-title">Save your operator key</h2>
-      <p>This is the only time the key is shown. Save it in your password manager.</p>
+      <p>Save this key in your password manager before continuing. The router will not register the key until you confirm that you saved it.</p>
       <label for="operator-generated-key">Generated operator key</label>
       <input id="operator-generated-key" readonly autocomplete="off" spellcheck="false">
       <button id="operator-continue" type="button">I saved my key</button>
+      <p id="operator-reveal-notice" role="status" aria-live="polite"></p>
     </section>
       <p id="operator-notice" role="status">JavaScript is required to sign in.</p>
     </section>

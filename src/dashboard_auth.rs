@@ -443,16 +443,8 @@ async fn setup_key(State(console): State<Shared>, Json(setup): Json<KeySetup>) -
         Ok(p) => p,
         Err(e) => return e,
     };
-    let (key, verifier) = match setup.verifier {
-        Some(v) if v != [0; 32] && setup.password_login.is_none() => (None, v),
-        Some(_) => return problem(StatusCode::BAD_REQUEST, "Invalid verifier submission."),
-        None => match random_token() {
-            Ok(token) => {
-                let v = digest(&token);
-                (Some(token), v)
-            }
-            Err(_) => return unavailable(),
-        },
+    let Some(verifier) = setup.verifier.filter(|v| *v != [0; 32]) else {
+        return problem(StatusCode::BAD_REQUEST, "A saved key verifier is required.");
     };
     let worker = console.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -468,7 +460,7 @@ async fn setup_key(State(console): State<Shared>, Json(setup): Json<KeySetup>) -
     })
     .await;
     match result {
-        Ok(Ok(())) => (StatusCode::CREATED, Json(serde_json::json!({"key":key}))).into_response(),
+        Ok(Ok(())) => StatusCode::CREATED.into_response(),
         Ok(Err(LoginError::Invalid)) => problem(
             StatusCode::UNAUTHORIZED,
             "Invalid setup code or account details.",
