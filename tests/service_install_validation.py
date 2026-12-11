@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Exercise service installation without contacting systemd or any provider."""
+"""Exercise service installation without loading a service or contacting a provider."""
 
 import argparse
 import os
 from pathlib import Path
+import plistlib
 import pwd
 import subprocess
+import sys
 import tempfile
 
 
@@ -20,6 +22,50 @@ def invoke(binary: Path, env: dict[str, str], *args: str) -> subprocess.Complete
     )
 
 
+def check_install(binary: Path, env: dict[str, str], unit: Path, victim: Path) -> bytes:
+    first = invoke(binary, env, "--user")
+    if first.returncode:
+        raise SystemExit(f"user install failed: {first.stderr}")
+    initial = unit.read_bytes()
+    second = invoke(binary, env, "--user")
+    if second.returncode == 0 or not unit.is_file() or unit.read_bytes() != initial:
+        raise SystemExit("second user install did not preserve the existing unit")
+
+    unit.unlink()
+    victim.write_text("unchanged", encoding="utf-8")
+    unit.symlink_to(victim)
+    symlinked = invoke(binary, env, "--user")
+    if symlinked.returncode == 0 or not unit.is_symlink() or unit.readlink() != victim:
+        raise SystemExit("user install did not preserve the symlinked unit")
+    if victim.read_text(encoding="utf-8") != "unchanged":
+        raise SystemExit("user install changed the symlink target")
+    return initial
+
+
+def check_launch_agent(binary: Path, root: Path) -> None:
+    home = root / "home"
+    xdg = root / "xdg config & < >"
+    env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(xdg))
+    label = "org.soulsteads.router"
+    unit = home / "Library" / "LaunchAgents" / f"{label}.plist"
+
+    preview = invoke(binary, env, "--user", "--dry-run")
+    if preview.returncode:
+        raise SystemExit(f"user preview failed: {preview.stderr}")
+    if preview.stdout.splitlines()[0:1] != [f"Would install {unit}"]:
+        raise SystemExit("user preview did not target the LaunchAgents directory")
+    if any(root.iterdir()):
+        raise SystemExit("user --dry-run unexpectedly wrote to the fixture")
+
+    plist = plistlib.loads(check_install(binary, env, unit, root / "victim"))
+    if plist["Label"] != label or plist["RunAtLoad"] is not True:
+        raise SystemExit("unexpected LaunchAgent label or login behavior")
+    if plist["ProgramArguments"] != [str(binary), str(xdg / "soulsteads-router" / "config.yaml")]:
+        raise SystemExit("LaunchAgent did not preserve the executable and XDG policy paths")
+    if plist["EnvironmentVariables"]["XDG_CONFIG_HOME"] != str(xdg):
+        raise SystemExit("LaunchAgent did not preserve XDG_CONFIG_HOME")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", required=True, type=Path)
@@ -27,12 +73,16 @@ def main() -> None:
     binary = args.binary.resolve()
     if not binary.is_file():
         raise SystemExit(f"binary is not a regular file: {binary}")
-    account = pwd.getpwuid(os.getuid()).pw_name
     if os.getuid() == 0:
         raise SystemExit("fixture requires a non-root invoking account")
 
     with tempfile.TemporaryDirectory() as temporary:
-        root = Path(temporary)
+        root = Path(temporary).resolve()
+        if sys.platform == "darwin":
+            check_launch_agent(binary, root)
+            return
+
+        account = pwd.getpwuid(os.getuid()).pw_name
         xdg = root / "xdg config $percent%"
         env = dict(os.environ, HOME=str(root / "home"), XDG_CONFIG_HOME=str(xdg))
         expected_config = xdg / "soulsteads-router" / "config.yaml"
@@ -70,27 +120,8 @@ def main() -> None:
         if "WantedBy=multi-user.target" not in system_preview.stdout:
             raise SystemExit("system preview did not target multi-user.target")
 
-        first = invoke(binary, env, "--user")
-        if first.returncode:
-            raise SystemExit(f"user install failed: {first.stderr}")
         unit = xdg / "systemd" / "user" / "soulsteads-router.service"
-        initial = unit.read_bytes()
-        second = invoke(binary, env, "--user")
-        if second.returncode == 0:
-            raise SystemExit("second user install overwrote an existing unit")
-        if unit.read_bytes() != initial:
-            raise SystemExit("failed user install changed the existing unit")
-
-        symlink_root = root / "symlink-xdg"
-        symlink_unit_dir = symlink_root / "systemd" / "user"
-        symlink_unit_dir.mkdir(parents=True)
-        victim = root / "victim"
-        victim.write_text("unchanged", encoding="utf-8")
-        (symlink_unit_dir / "soulsteads-router.service").symlink_to(victim)
-        symlink_env = dict(env, XDG_CONFIG_HOME=str(symlink_root))
-        symlinked = invoke(binary, symlink_env, "--user")
-        if symlinked.returncode == 0 or victim.read_text(encoding="utf-8") != "unchanged":
-            raise SystemExit("user install followed or replaced a symlinked unit")
+        check_install(binary, env, unit, root / "victim")
 
 
 if __name__ == "__main__":

@@ -154,7 +154,8 @@ if the completion returns `503`.
 Only do this after the foreground checks pass. The installer uses the current
 absolute executable and the XDG policy location
 `$XDG_CONFIG_HOME/soulsteads-router/config.yaml` (or `~/.config/soulsteads-router/config.yaml`).
-It never parses the policy, enables, starts, or restarts a unit.
+The installer does not validate the policy or start or restart the service.
+On macOS, installing the LaunchAgent also sets it up to start at future logins.
 
 For a user service, first copy the reviewed executable somewhere stable on your
 `PATH` (for example `~/.local/bin/soulsteads-router`), then run the copy:
@@ -163,22 +164,28 @@ For a user service, first copy the reviewed executable somewhere stable on your
 install -d "$HOME/.local/bin"
 install -m 755 target/release/soulsteads-router "$HOME/.local/bin/soulsteads-router"
 "$HOME/.local/bin/soulsteads-router" service install --user --dry-run
+"$HOME/.local/bin/soulsteads-router" --check-config "${XDG_CONFIG_HOME:-$HOME/.config}/soulsteads-router/config.yaml"
+```
+
+Review the dry-run output and confirm the policy check passed before installing:
+
+```sh
 "$HOME/.local/bin/soulsteads-router" service install --user
 ```
 
 The write refuses an existing or symlinked unit.
 
-On macOS, review and load `~/Library/LaunchAgents/org.soulsteads.router.plist`
-from your logged-in session. Run the config check against the same policy file
-before loading the service.
+On macOS, load `~/Library/LaunchAgents/org.soulsteads.router.plist` from your
+logged-in session to start it now:
 
 ```sh
-"$HOME/.local/bin/soulsteads-router" --check-config "${XDG_CONFIG_HOME:-$HOME/.config}/soulsteads-router/config.yaml"
 launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/org.soulsteads.router.plist"
 launchctl print "gui/$(id -u)/org.soulsteads.router"
 ```
 
-Stop it with `launchctl bootout "gui/$(id -u)/org.soulsteads.router"`.
+Stop it for the current login session with
+`launchctl bootout "gui/$(id -u)/org.soulsteads.router"`. To prevent it from
+starting at future logins, also move the plist out of `~/Library/LaunchAgents`.
 
 On Linux, review the generated unit at
 `$XDG_CONFIG_HOME/systemd/user/soulsteads-router.service` (or
@@ -194,7 +201,7 @@ systemctl --user start soulsteads-router.service
 systemctl --user status soulsteads-router.service
 ```
 
-For a system service, run the installer as an administrator and select an
+For a Linux system service, run the installer as an administrator and select an
 existing non-root account explicitly. It writes only the fixed
 `/etc/systemd/system/soulsteads-router.service` path; there is no directory
 override. It derives that account's absolute `~/.config/soulsteads-router/config.yaml`
@@ -210,8 +217,9 @@ sudo systemctl start soulsteads-router.service
 sudo systemctl status soulsteads-router.service
 ```
 
-Re-run the real catalog and completion checks after service startup. Use
-`journalctl --user -u soulsteads-router.service` for a user service, or
+Re-run the real catalog and completion checks after service startup.
+
+On Linux, use `journalctl --user -u soulsteads-router.service` for a user service, or
 `sudo journalctl -u soulsteads-router.service` for a system service. Starting
 at boot without an interactive login depends on your host's user-service/linger
 configuration; this guide does not change it.
