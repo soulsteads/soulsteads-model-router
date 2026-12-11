@@ -13,6 +13,18 @@ permissions:
   contents: read
 
 jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - run: cargo build --locked
+    - run: cargo test --locked
+    - run: python3 -B tests/dashboard_http.py
+    - run: python3 -B tests/operator_key_onboarding.py target/debug/soulsteads-router
+    - run: python3 -B tests/audio_http.py
+
   build:
 
     runs-on: ubuntu-latest

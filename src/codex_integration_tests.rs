@@ -332,10 +332,11 @@ fn fixture_with_auth_source(
 ) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let key = dir.path().join("workload.key");
+    let root = dir.path().canonicalize().unwrap();
+    let key = root.join("workload.key");
     fs::write(&key, WORKLOAD).unwrap();
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
-    let path = dir.path().join("policy.json");
+    let path = root.join("policy.json");
     let mut credential = json!({"name":"fixture","key_file":key,"class":"test","aliases":["cloud-test","local-test"],"max_in_flight":2,"burst":100,"operator":operator});
     if let Some(cloud) = cloud {
         credential["cloud_allowed"] = json!(cloud);
@@ -344,7 +345,7 @@ fn fixture_with_auth_source(
         credential["allowed_routes"] = json!(["codex", "local"]);
     }
     let account_path = if persist {
-        dir.path().join("account.json")
+        root.join("account.json")
     } else {
         PathBuf::from("/var/lib/soulsteads-router-nonexistent-fixture/account.json")
     };
@@ -355,7 +356,7 @@ fn fixture_with_auth_source(
         "aliases":{"local-test":{"context_limit":2000,"capabilities":["text","responses"],"routes":[{"route":"local","priority":0}]}}
     });
     if let Some(cli_access) = cli_access {
-        let cli_dir = dir.path().join(".codex");
+        let cli_dir = root.join(".codex");
         fs::create_dir(&cli_dir).unwrap();
         fs::set_permissions(&cli_dir, fs::Permissions::from_mode(0o755)).unwrap();
         let cli_path = cli_dir.join("auth.json");
@@ -1058,7 +1059,8 @@ fn codex_storage_rejects_unsafe_permissions_symlinks_hardlinks_and_git_paths() {
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let path = dir.path().join("account.json");
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("account.json");
     let store = codex_auth::Store::open(&path).unwrap();
     assert!(store.read().is_err());
     store.write(&account()).unwrap();
@@ -1067,24 +1069,24 @@ fn codex_storage_rejects_unsafe_permissions_symlinks_hardlinks_and_git_paths() {
     assert!(store.read().is_err());
     assert!(store.write(&account()).is_err());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    let link = dir.path().join("link.json");
+    let link = root.join("link.json");
     symlink(&path, &link).unwrap();
     let linked = codex_auth::Store::open(&link).unwrap();
     assert!(linked.read().is_err());
     assert!(linked.write(&account()).is_err());
-    fs::hard_link(&path, dir.path().join("hard.json")).unwrap();
+    fs::hard_link(&path, root.join("hard.json")).unwrap();
     assert!(store.read().is_err());
-    let nested = dir.path().join("state");
+    let nested = root.join("state");
     fs::create_dir(&nested).unwrap();
     fs::set_permissions(&nested, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(codex_auth::Store::open(&nested.join("account.json")).is_err());
     fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
-    let alias = dir.path().join("symlink-dir");
+    let alias = root.join("symlink-dir");
     symlink(&nested, &alias).unwrap();
     assert!(codex_auth::Store::open(&alias.join("account.json")).is_err());
     fs::create_dir(nested.join(".git")).unwrap();
     assert!(codex_auth::Store::open(&nested.join("account.json")).is_err());
-    assert!(codex_auth::Store::open(&dir.path().join("state/../account.json")).is_err());
+    assert!(codex_auth::Store::open(&root.join("state/../account.json")).is_err());
 }
 
 async fn assert_native_upstream_error_metric(fixture: &Fixture, expected: u64) {

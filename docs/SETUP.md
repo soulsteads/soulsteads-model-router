@@ -149,7 +149,7 @@ request alone does not prove the backend is serving. Confirm a missing or
 incorrect bearer is rejected, and inspect authenticated `/healthz` or `/status`
 if the completion returns `503`.
 
-## 5. Optional systemd service
+## 5. Optional background service
 
 Only do this after the foreground checks pass. The installer uses the current
 absolute executable and the XDG policy location
@@ -166,7 +166,21 @@ install -m 755 target/release/soulsteads-router "$HOME/.local/bin/soulsteads-rou
 "$HOME/.local/bin/soulsteads-router" service install --user
 ```
 
-The write refuses an existing or symlinked unit. Review the generated unit at
+The write refuses an existing or symlinked unit.
+
+On macOS, review and load `~/Library/LaunchAgents/org.soulsteads.router.plist`
+from your logged-in session. Run the config check against the same policy file
+before loading the service.
+
+```sh
+"$HOME/.local/bin/soulsteads-router" --check-config "${XDG_CONFIG_HOME:-$HOME/.config}/soulsteads-router/config.yaml"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/org.soulsteads.router.plist"
+launchctl print "gui/$(id -u)/org.soulsteads.router"
+```
+
+Stop it with `launchctl bootout "gui/$(id -u)/org.soulsteads.router"`.
+
+On Linux, review the generated unit at
 `$XDG_CONFIG_HOME/systemd/user/soulsteads-router.service` (or
 `~/.config/systemd/user/soulsteads-router.service`) before manually choosing
 any lifecycle action. The user unit intentionally avoids filesystem-namespace

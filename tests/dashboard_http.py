@@ -13,6 +13,7 @@ from pathlib import Path
 from dashboard_onboarding import check_onboarding
 import socket
 import subprocess
+import sys
 
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -112,7 +113,7 @@ def main(browser: bool) -> None:
         raise SystemExit(f"missing compiled router binary: {BINARY}")
     port = reserve_port()
     with fixture_backend() as backend_port, TemporaryDirectory(prefix="router-dashboard-", dir=os.environ.get("TMPDIR")) as raw_dir:
-        directory = Path(raw_dir)
+        directory = Path(raw_dir).resolve()
         os.chmod(directory, 0o700)
         key_path = directory / "operator.key"
         key_path.write_text(KEY)
@@ -305,7 +306,7 @@ def main(browser: bool) -> None:
                 browser_tmp = directory / "t"
                 browser_tmp.mkdir(mode=0o700)
                 module = os.environ.get("SOULSTEADS_PLAYWRIGHT_MODULE")
-                browser_env = dict(os.environ, TMPDIR="/proc/self/cwd/t")
+                browser_env = dict(os.environ, TMPDIR="/proc/self/cwd/t" if sys.platform == "linux" else str(browser_tmp))
                 if module:
                     browser_env["SOULSTEADS_PLAYWRIGHT_MODULE"] = str(Path(module).resolve())
                 subprocess.run(

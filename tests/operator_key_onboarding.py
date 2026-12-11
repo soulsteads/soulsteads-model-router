@@ -48,7 +48,7 @@ def request(port, path, payload=None, *, key=None, origin=None, host=None):
 
 def check(binary, method, mode='both'):
     with tempfile.TemporaryDirectory(prefix='router-operator-key-') as temp:
-        home = Path(temp)
+        home = Path(temp).resolve()
         inference, dashboard, fixture = ports()
         mock = home / 'fixture.key'
         mock.write_text('inference-fixture-key-is-not-a-secret\n')

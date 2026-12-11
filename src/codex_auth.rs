@@ -21,6 +21,9 @@ const STORAGE_ERROR: &str = "Unsafe or unavailable Codex private account storage
 const CLI_AUTH_ERROR: &str = "Codex CLI credentials unavailable; run codex login locally";
 const CLI_AUTH_EXPIRED: &str = "Codex CLI access token expired; run codex login locally";
 const MAX_AUTH: usize = 128 * 1024;
+// MetadataExt::mode is u32 even where the OS uses a narrower mode_t.
+#[allow(clippy::unnecessary_cast)]
+const STICKY_BIT: u32 = libc::S_ISVTX as u32;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -254,7 +257,7 @@ impl Store {
             let uid = unsafe { libc::geteuid() };
             if (metadata.uid() != uid && metadata.uid() != 0)
                 || (metadata.mode() & 0o022 != 0
-                    && !(metadata.uid() == 0 && metadata.mode() & libc::S_ISVTX != 0))
+                    && !(metadata.uid() == 0 && metadata.mode() & STICKY_BIT != 0))
             {
                 return Err(STORAGE_ERROR);
             }
@@ -561,7 +564,7 @@ fn trusted_cli_directory(directory: &File) -> Result<(), &'static str> {
     let uid = unsafe { libc::geteuid() };
     if (metadata.uid() != uid && metadata.uid() != 0)
         || (metadata.mode() & 0o022 != 0
-            && !(metadata.uid() == 0 && metadata.mode() & libc::S_ISVTX != 0))
+            && !(metadata.uid() == 0 && metadata.mode() & STICKY_BIT != 0))
     {
         return Err(CLI_AUTH_ERROR);
     }
