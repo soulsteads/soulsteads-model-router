@@ -93,7 +93,7 @@ pub(super) async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error
             parent.as_raw_fd(),
             name.as_ptr(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            0o600 as libc::mode_t,
+            0o600 as libc::c_uint,
         )
     };
     if fd < 0 {

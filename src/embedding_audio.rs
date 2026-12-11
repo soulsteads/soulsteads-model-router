@@ -43,7 +43,6 @@ pub(crate) fn context_tokens(input: &Value) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use serde_json::{Value, json};
 
     fn wav(samples: usize) -> Vec<u8> {

@@ -12,6 +12,7 @@ use std::{
 
 const SYSTEM_UNIT_DIRECTORY: &str = "/etc/systemd/system";
 const UNIT_NAME: &str = "soulsteads-router.service";
+const LAUNCHD_UNIT_NAME: &str = "org.soulsteads.router.plist";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
@@ -49,18 +50,35 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let config = absolute_clean(&config_home.join("soulsteads-router/config.yaml"))?;
-    let unit = unit_text(
-        &executable,
-        &config,
-        install.scope,
-        account.as_ref(),
-        &config_home,
-    )?;
-    let directory = match install.scope {
-        Scope::User => config_home.join("systemd/user"),
-        Scope::System => PathBuf::from(SYSTEM_UNIT_DIRECTORY),
+    let (directory, name, unit) = if cfg!(target_os = "macos") {
+        if install.scope == Scope::System {
+            return Err("macOS service install supports a per-user LaunchAgent; use --user".into());
+        }
+        let home = env::var_os("HOME").ok_or("HOME is required for a LaunchAgent")?;
+        let directory = absolute_clean(Path::new(&home))?.join("Library/LaunchAgents");
+        (
+            directory,
+            LAUNCHD_UNIT_NAME,
+            launchd_plist(&executable, &config, &config_home)?,
+        )
+    } else {
+        let directory = match install.scope {
+            Scope::User => config_home.join("systemd/user"),
+            Scope::System => PathBuf::from(SYSTEM_UNIT_DIRECTORY),
+        };
+        (
+            directory,
+            UNIT_NAME,
+            unit_text(
+                &executable,
+                &config,
+                install.scope,
+                account.as_ref(),
+                &config_home,
+            )?,
+        )
     };
-    let destination = directory.join(UNIT_NAME);
+    let destination = directory.join(name);
 
     if install.dry_run {
         println!("Would install {}\n\n{unit}", destination.display());
@@ -70,7 +88,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err("system service installation must be run with administrator privileges".into());
     }
     let directory = secure_directory(&directory, install.scope == Scope::User)?;
-    write_new(&directory, UNIT_NAME, unit.as_bytes())?;
+    write_new(&directory, name, unit.as_bytes())?;
     println!(
         "Installed {}. No service was enabled or started.",
         destination.display()
@@ -278,6 +296,43 @@ fn unit_text(
         text.push_str("\n# User service; manage with systemctl --user.\n");
     }
     Ok(text)
+}
+
+fn launchd_plist(executable: &Path, config: &Path, config_home: &Path) -> Result<String, String> {
+    fn xml_path(path: &Path) -> Result<String, String> {
+        let path = path.to_str().ok_or("service paths must be valid UTF-8")?;
+        if path
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}'))
+        {
+            return Err("service paths must be representable in a launchd plist".into());
+        }
+        Ok(path
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;"))
+    }
+
+    let executable = xml_path(executable)?;
+    let config = xml_path(config)?;
+    let config_home = xml_path(config_home)?;
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.soulsteads.router</string>
+  <key>ProgramArguments</key>
+  <array><string>{executable}</string><string>{config}</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>XDG_CONFIG_HOME</key><string>{config_home}</string></dict>
+  <key>Umask</key><integer>63</integer>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+</dict>
+</plist>
+"#
+    ))
 }
 
 fn secure_directory(path: &Path, create: bool) -> Result<File, String> {

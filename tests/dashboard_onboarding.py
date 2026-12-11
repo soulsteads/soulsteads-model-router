@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -139,7 +140,9 @@ def check_onboarding(binary, directory, inference_port, dashboard_port, operator
         browser_state = directory / "browser-operator-state"
         env["SOULSTEADS_ROUTER_DASHBOARD_STATE_DIR"] = str(browser_state)
         script = Path(__file__).with_name("dashboard_onboarding_browser.mjs").resolve()
-        browser_env = dict(os.environ, TMPDIR="/proc/self/cwd/t")
+        browser_tmp = directory / "t"
+        browser_tmp.mkdir(mode=0o700, exist_ok=True)
+        browser_env = dict(os.environ, TMPDIR="/proc/self/cwd/t" if sys.platform == "linux" else str(browser_tmp))
         if module := browser_env.get("SOULSTEADS_PLAYWRIGHT_MODULE"):
             browser_env["SOULSTEADS_PLAYWRIGHT_MODULE"] = str(Path(module).resolve())
         with running():
