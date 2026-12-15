@@ -12,6 +12,7 @@ on:
       - scripts/package-deb.py
       - tests/test_debian_package.py
       - 'tests/test_release_*.py'
+      - tests/release_request_logging.py
       - tests/service_install_validation.py
       - Cargo.toml
       - Cargo.lock
@@ -48,6 +49,10 @@ jobs:
           scripts/build-linux-bundle.sh "$RUNNER_TEMP"
           mkdir -p dist
           tar -czf "dist/soulsteads-model-router-linux-x86_64.tar.gz" -C "$RUNNER_TEMP" "soulsteads-model-router-linux-x86_64"
+      - name: Verify packaged default request logging on loopback
+        run: |
+          python3 -B tests/release_request_logging.py \
+            --binary "$RUNNER_TEMP/soulsteads-model-router-linux-x86_64/soulsteads-router"
       - name: Generate and verify asset checksums
         working-directory: dist
         run: |

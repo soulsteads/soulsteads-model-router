@@ -112,7 +112,11 @@ configure a backend, and make your first request. The
 it needs your actual bind address, key path, model ID, and verified limits.
 The [v0.3.0 release](https://github.com/soulsteads/soulsteads-model-router/releases/tag/v0.3.0)
 also provides a Linux x86-64 binary archive and SHA-256 checksums. Run the model
-server separately.
+server separately. If you run that specific v0.3.0 binary, launch it with
+`RUST_LOG=soulsteads_router=info` (set it in the service environment for
+managed installs) to restore [request correlation logs](docs/request-correlation.md).
+The source default is already fixed, but the v0.3.0 archive is unchanged
+([release tracking issue](https://github.com/soulsteads/soulsteads-model-router/issues/29)).
 
 ## Guides
 
