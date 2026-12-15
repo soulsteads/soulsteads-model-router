@@ -502,15 +502,24 @@ fn fixture_with_policy(
     endpoint: &str,
     policy: Value,
 ) -> (tempfile::TempDir, Arc<Runtime>, HeaderMap) {
-    let dir = tempfile::tempdir().unwrap();
-    let key = dir.path().join("fixture.key");
-    const FIXTURE_KEY: &str = "local-reliability-fixture-key-only";
-    fs::write(&key, FIXTURE_KEY).unwrap();
     let capabilities = match endpoint {
         "embedding" => json!(["text"]),
         "chat" => json!(["text", "responses", "json_schema"]),
         _ => json!(["text", "responses"]),
     };
+    fixture_with_capabilities(routes, endpoint, policy, capabilities)
+}
+
+fn fixture_with_capabilities(
+    routes: &[MockRoute],
+    endpoint: &str,
+    policy: Value,
+    capabilities: Value,
+) -> (tempfile::TempDir, Arc<Runtime>, HeaderMap) {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("fixture.key");
+    const FIXTURE_KEY: &str = "local-reliability-fixture-key-only";
+    fs::write(&key, FIXTURE_KEY).unwrap();
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
     let route_configs: Vec<_> = routes.iter().enumerate().map(|(index, route)| json!({
         "name":format!("route-{index}"), "kind":if endpoint == "embedding" { "embedding" } else { "local" },
@@ -573,6 +582,165 @@ async fn invoke(
         "responses" => responses(State(runtime), headers, body).await,
         _ => embeddings(State(runtime), headers, body).await,
     }
+}
+
+#[tokio::test]
+async fn managed_chat_replays_an_indexed_tool_call_from_a_completion() {
+    let canonical = json!({
+        "id":"call_fixture_0", "type":"function",
+        "function":{"name":"lookup_color","arguments":"{\"name\":\"sky\"}"}
+    });
+    let mut indexed = canonical.clone();
+    indexed["index"] = json!(0);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicU64::new(0));
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let backend = {
+        let calls = calls.clone();
+        let requests = requests.clone();
+        let indexed = indexed.clone();
+        post(move |axum::Json(request): axum::Json<Value>| {
+            let calls = calls.clone();
+            let requests = requests.clone();
+            let indexed = indexed.clone();
+            async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                let is_replay = request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|message| message["role"] == "tool");
+                requests.lock().unwrap().push(request);
+                let choice = if is_replay {
+                    json!({"finish_reason":"stop","message":{"role":"assistant","content":"Sky is blue."}})
+                } else {
+                    json!({"finish_reason":"tool_calls","message":{"role":"assistant",
+                        "content":null,"tool_calls":[indexed]}})
+                };
+                axum::Json(json!({"model":"fixture","choices":[choice]}))
+            }
+        })
+    };
+    let app = axum::Router::new().route("/v1/chat/completions", backend);
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let routes = [MockRoute {
+        address,
+        task,
+        calls,
+    }];
+    let (_dir, runtime, headers) =
+        fixture_with_capabilities(&routes, "chat", json!({}), json!(["text", "tools"]));
+    let first = invoke(
+        runtime.clone(),
+        headers.clone(),
+        "chat",
+        json!({
+            "stream":false,
+            "tools":[{"type":"function","function":{"name":"lookup_color",
+                "parameters":{"type":"object","properties":{"name":{"type":"string"}}}}}],
+            "tool_choice":{"type":"function","function":{"name":"lookup_color"}}
+        }),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first: Value =
+        serde_json::from_slice(&axum::body::to_bytes(first.into_body(), 4096).await.unwrap())
+            .unwrap();
+    assert_eq!(first["choices"][0]["finish_reason"], "tool_calls");
+    let emitted = first["choices"][0]["message"]["tool_calls"][0].clone();
+    assert_eq!(
+        emitted, indexed,
+        "The first request really emitted the provider index"
+    );
+    let history = |call: Value| {
+        json!([
+            {"role":"user","content":"What color is the sky?"},
+            {"role":"assistant","content":null,"tool_calls":[call]},
+            {"role":"tool","tool_call_id":"call_fixture_0","content":"blue"}
+        ])
+    };
+    for call in [emitted, canonical.clone()] {
+        let reply = invoke(
+            runtime.clone(),
+            headers.clone(),
+            "chat",
+            json!({"stream":false,"messages":history(call)}),
+        )
+        .await;
+        let status = reply.status();
+        let bytes = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["choices"][0]["message"]["content"], "Sky is blue.");
+    }
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[0]["tool_choice"]["function"]["name"],
+            "lookup_color"
+        );
+        assert_eq!(requests[1]["messages"], history(canonical.clone()));
+        assert_eq!(requests[2]["messages"], history(canonical.clone()));
+    }
+    let mut invalid_histories = vec![];
+    for patch in [
+        json!({"index":-1}),
+        json!({"index":"0"}),
+        json!({"index":0.5}),
+        json!({"index":128}),
+        json!({"extension":0}),
+        json!({"id":""}),
+        json!({"type":"custom"}),
+        json!({"function":{"name":"not a valid name","arguments":"{}"}}),
+        json!({"function":{"name":"lookup_color","arguments":{}}}),
+    ] {
+        let mut call = canonical.clone();
+        call.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        invalid_histories.push(history(call));
+    }
+    let mut wrong_role = history(canonical.clone());
+    wrong_role[1]["role"] = json!("user");
+    invalid_histories.push(wrong_role);
+    let mut missing_result_id = history(canonical.clone());
+    missing_result_id[2]["tool_call_id"] = json!("");
+    invalid_histories.push(missing_result_id);
+    for invalid in invalid_histories {
+        let response = invoke(
+            runtime.clone(),
+            headers.clone(),
+            "chat",
+            json!({"messages":invalid}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{invalid}");
+    }
+    let (_no_tools_dir, no_tools, no_tools_headers) = fixture(&routes, "chat");
+    let denied = invoke(
+        no_tools,
+        no_tools_headers,
+        "chat",
+        json!({"messages":history(indexed)}),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        String::from_utf8_lossy(
+            &axum::body::to_bytes(denied.into_body(), 4096)
+                .await
+                .unwrap()
+        )
+        .contains("tools are unsupported for this alias")
+    );
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 3);
 }
 
 #[tokio::test]
