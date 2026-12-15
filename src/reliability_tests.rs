@@ -2629,3 +2629,149 @@ async fn managed_chat_stream_keeps_one_completion_id() {
         assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
     }
 }
+
+#[tokio::test]
+async fn managed_responses_normalizes_nullable_structured_text_controls() {
+    use axum::response::IntoResponse;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let texts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicU64::new(0));
+    let upstream = {
+        let texts = texts.clone();
+        let calls = calls.clone();
+        post(move |axum::Json(request): axum::Json<Value>| {
+            let texts = texts.clone();
+            let calls = calls.clone();
+            async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                texts.lock().unwrap().push(request.get("text").cloned());
+                let output = "{\"notebooks\":2}";
+                let reply = json!({"object":"response","model":"fixture","status":"completed",
+                "output":[{"type":"message","status":"completed","content":[
+                    {"type":"output_text","text":output}
+                ]}]});
+                if request["stream"] == true {
+                    let prefix = json!({"type":"response.output_text.delta","delta":output});
+                    let completed = json!({"type":"response.completed","response":reply});
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        format!("data: {prefix}\n\ndata: {completed}\n\n"),
+                    )
+                        .into_response()
+                } else {
+                    axum::Json(reply).into_response()
+                }
+            }
+        })
+    };
+    let upstream = Router::new().route("/v1/responses", upstream);
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let routes = [MockRoute {
+        address,
+        task,
+        calls,
+    }];
+    let caps = json!(["text", "responses", "json_schema", "responses_json_schema"]);
+    let runtime_for = |capabilities: Value| {
+        fixture_with_policy(
+            &routes,
+            "chat",
+            json!({
+                "routes":[{"name":"route-0","kind":"local","base_url":format!("http://{address}/v1"),
+                    "model":"fixture","safe_concurrency":1,"context_limit":4096,
+                    "adapter_version":"fixture","streaming":true,"enabled":true,"capabilities":caps}],
+                "aliases":{"test":{"context_limit":4096,"streaming":true,
+                    "routes":[{"route":"route-0","priority":0}],"capabilities":capabilities}}
+            }),
+        )
+    };
+    let (_dir, runtime, headers) = runtime_for(caps.clone());
+    let (_weak_dir, weak, weak_headers) = runtime_for(json!(["text", "responses", "json_schema"]));
+    let schema = json!({"type":"json_schema","name":"inventory_count",
+        "schema":{"type":"object","properties":{"notebooks":{"type":"integer"}},
+            "required":["notebooks"],"additionalProperties":false}});
+    let mut nullable = schema.clone();
+    nullable["strict"] = Value::Null;
+    let mut explicit = schema.clone();
+    explicit["strict"] = json!(false);
+    let mut invalid = schema.clone();
+    invalid["strict"] = json!("true");
+    for stream in [false, true] {
+        for (text, expected) in [
+            (json!({"format":schema}), Some(json!({"format":schema}))),
+            (json!({"format":nullable}), Some(json!({"format":schema}))),
+            (
+                json!({"format":explicit,"verbosity":null}),
+                Some(json!({"format":explicit})),
+            ),
+            (
+                json!({"format":nullable,"verbosity":null}),
+                Some(json!({"format":schema})),
+            ),
+            (
+                json!({"format":explicit,"verbosity":"low"}),
+                Some(json!({"format":explicit,"verbosity":"low"})),
+            ),
+            (json!({"verbosity":null}), None),
+        ] {
+            let reply = invoke(
+                runtime.clone(),
+                headers.clone(),
+                "responses",
+                json!({"stream":stream,"store":false,"text":text}),
+            )
+            .await;
+            let status = reply.status();
+            let bytes = axum::body::to_bytes(reply.into_body(), 8192).await.unwrap();
+            let body = String::from_utf8_lossy(&bytes);
+            assert_eq!(status, StatusCode::OK, "{text}: {body}");
+            if stream {
+                assert!(body.contains("response.completed"), "{body}");
+            } else {
+                let decoded: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    decoded["output"][0]["content"][0]["text"],
+                    "{\"notebooks\":2}"
+                );
+            }
+            assert_eq!(texts.lock().unwrap().last(), Some(&expected));
+        }
+        let before = routes[0].calls.load(Ordering::Relaxed);
+        for text in [
+            json!({"format":invalid}),
+            json!({"format":schema,"verbosity":"unknown"}),
+            json!({"format":{"type":"json_object","strict":null}}),
+            json!({"format":null}),
+            Value::Null,
+        ] {
+            let reply = invoke(
+                runtime.clone(),
+                headers.clone(),
+                "responses",
+                json!({"stream":stream,"text":text}),
+            )
+            .await;
+            assert_eq!(reply.status(), StatusCode::BAD_REQUEST, "{text}");
+        }
+        let rejected = invoke(
+            weak.clone(),
+            weak_headers.clone(),
+            "responses",
+            json!({
+                "stream":stream,"text":{"format":nullable,"verbosity":null}
+            }),
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            String::from_utf8_lossy(
+                &axum::body::to_bytes(rejected.into_body(), 4096)
+                    .await
+                    .unwrap()
+            )
+            .contains("Model does not support Responses JSON schema")
+        );
+        assert_eq!(routes[0].calls.load(Ordering::Relaxed), before);
+    }
+}

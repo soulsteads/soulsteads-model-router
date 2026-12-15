@@ -1,4 +1,4 @@
-//! Codex CLI compatibility for the managed LOCAL Responses path.
+//! Client compatibility for the managed LOCAL Responses path.
 //!
 //! The Codex CLI sends client-side bookkeeping (`client_metadata`, `prompt_cache_key`,
 //! `include: ["reasoning.encrypted_content"]`), provider-bound opaque reasoning items,
@@ -92,6 +92,23 @@ pub(crate) fn prepare_local(request: &mut Value) -> Result<Report, Response> {
     let Some(object) = request.as_object_mut() else {
         return Ok(report);
     };
+    // SDK request types allow explicit null for these two optional controls.
+    // Consume only their null forms before the ordinary format/capability checks.
+    if let Some(text) = object.get_mut("text").and_then(Value::as_object_mut) {
+        let remove_verbosity = text.get("verbosity").is_some_and(Value::is_null);
+        if remove_verbosity {
+            text.remove("verbosity");
+        }
+        if let Some(format) = text.get_mut("format").and_then(Value::as_object_mut)
+            && format.get("type").and_then(Value::as_str) == Some("json_schema")
+            && format.get("strict").is_some_and(Value::is_null)
+        {
+            format.remove("strict");
+        }
+        if remove_verbosity && text.is_empty() {
+            object.remove("text");
+        }
+    }
     if let Some(metadata) = object.get("client_metadata") {
         validate_metadata(metadata)?;
         object.remove("client_metadata");
