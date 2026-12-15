@@ -92,7 +92,8 @@ Edit the policy before proceeding:
 
 The walkthrough uses a file-backed operator credential for simplicity. Give
 normal clients separate non-operator keys restricted to their aliases. For
-long-lived deployments, use the [verifier-store CLI](KEYS.md); the policy's
+long-lived deployments, see [grant one workload one model](KEYS.md#give-one-workload-access-to-one-model).
+The policy's
 `key_store` and inline `credentials` are mutually exclusive. Runtime key
 rotation/revocation acknowledgments require that store mode.
 
