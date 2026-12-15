@@ -783,11 +783,22 @@ const routingPreviews = new Map();
       payload = data;
       render(payload);
       setActions(true);
+      refreshButton.textContent = "Refresh";
       setConnection("Connected", "serving");
       lastUpdated.textContent = `Updated ${new Date().toLocaleTimeString()}`;
       setNotice("Current status loaded. Refresh is read-only.");
     } catch (error) {
       if (error.name === "AbortError" || ownGeneration !== generation || (!sessionMode && !bearerKey)) return;
+      if (sessionMode) {
+        // A temporary status failure doesn't invalidate the account session.
+        setActions(true);
+        refreshButton.textContent = "Retry";
+        setConnection("Status unavailable", "muted");
+        setNotice(payload
+          ? "Could not refresh router status. Showing the last successful snapshot. Select Retry to try again."
+          : "Could not load router status. Select Retry to try again.", "error");
+        return;
+      }
       signOut();
       setNotice("Status request failed. Status data and the operator key were cleared.", "error");
     } finally {
