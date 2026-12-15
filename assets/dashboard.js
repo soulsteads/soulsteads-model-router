@@ -179,6 +179,12 @@ const routingPreviews = new Map();
       .some((part) => value(part).toLowerCase().includes(query));
   }
 
+  function focusRouteElement(node) {
+    if (!node) return;
+    node.focus({ preventScroll: true });
+    node.scrollIntoView({ block: "center" });
+  }
+
   function renderRoutes(data) {
     clear(routesNode);
     const hasRoutes = data.routes && typeof data.routes === "object" && !Array.isArray(data.routes);
@@ -221,13 +227,14 @@ const routingPreviews = new Map();
       inspect.type = "button";
       inspect.dataset.routeName = name;
       inspect.setAttribute("aria-label", `Inspect ${name} route`);
+      inspect.setAttribute("aria-controls", "route-detail");
       inspect.setAttribute("aria-pressed", String(selectedRoute === name));
       inspect.addEventListener("click", () => {
         selectedRoute = name;
         for (const button of routesNode.querySelectorAll(".route-inspect")) {
           button.setAttribute("aria-pressed", String(button.dataset.routeName === name));
         }
-        renderRouteDetail(data);
+        focusRouteElement(renderRouteDetail(data));
       });
       card.append(inspect);
       routesNode.append(card);
@@ -247,8 +254,17 @@ const routingPreviews = new Map();
     const capacity = active !== null && limit !== null
       ? `${active} active of ${limit} slots (${Math.max(0, limit - active)} available)`
       : "Unavailable";
+    const name = selectedRoute;
+    const heading = element("h3", name);
+    heading.tabIndex = -1;
+    const back = element("button", "Back to selected route", "route-detail-back");
+    back.type = "button";
+    back.addEventListener("click", () => focusRouteElement(
+      [...routesNode.querySelectorAll(".route-inspect")].find((button) => button.dataset.routeName === name),
+    ));
     routeDetail.append(
-      element("h3", selectedRoute),
+      heading,
+      back,
       element("p", `Health: ${value(route.state)} · ${eligibilityLabel(routeEligibility(route))}`, "route-detail-status"),
       definitionList([
         ["Eligibility (snapshot)", eligibilityLabel(routeEligibility(route))],
@@ -265,6 +281,7 @@ const routingPreviews = new Map();
     if (!probes.childElementCount) probes.append(element("p", "No probe diagnostics are available.", "empty"));
     routeDetail.append(probes);
     routeDetail.append(renderBackendTelemetry(route.server_metrics));
+    return heading;
   }
 
   function renderBackendTelemetry(metrics) {

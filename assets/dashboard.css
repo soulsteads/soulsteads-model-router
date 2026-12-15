@@ -80,6 +80,8 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .route-inspect[aria-pressed="true"] { border-color: var(--navy); background: var(--navy); }
 .route-detail { margin-top: 1rem; }
 .route-detail-content h3 { margin: .2rem 0 .5rem; overflow-wrap: anywhere; }
+.route-detail-content h3:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.route-detail-back { margin-bottom: .75rem; }
 .route-detail-status { color: var(--muted); font-weight: 700; }
 .route-detail-probes { display: grid; gap: .65rem; margin-top: .9rem; }
 dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .35rem .7rem; margin: 0; font-size: .9rem; }
