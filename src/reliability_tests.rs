@@ -2459,6 +2459,148 @@ fn response_tool_identity_is_continuable() {
 }
 
 #[tokio::test]
+async fn managed_responses_stream_requires_consistent_function_arguments() {
+    let actual = r#"{"shelf":"A"}"#;
+    let wrong = r#"{"shelf":"B"}"#;
+    let item = |arguments| {
+        json!({"id":"item_lookup","type":"function_call",
+        "call_id":"call_lookup","name":"inventory_lookup","arguments":arguments,"status":"completed"})
+    };
+    for (scenario, valid) in [
+        ("matching", true),
+        ("no-deltas", true),
+        ("arguments-done", false),
+        ("item-done", false),
+        ("completed", false),
+        ("missing-arguments", false),
+        ("matching-incomplete", true),
+        ("incomplete-omits-call", true),
+        ("contradictory-incomplete", false),
+    ] {
+        let arguments = |stage| if scenario == stage { wrong } else { actual };
+        let incomplete = matches!(
+            scenario,
+            "matching-incomplete" | "incomplete-omits-call" | "contradictory-incomplete"
+        );
+        let (terminal, status) = if incomplete {
+            ("response.incomplete", "incomplete")
+        } else {
+            ("response.completed", "completed")
+        };
+        let output = match scenario {
+            "missing-arguments" | "incomplete-omits-call" => json!([]),
+            "contradictory-incomplete" => json!([item(wrong)]),
+            _ => json!([item(arguments("completed"))]),
+        };
+        let mut response = json!({"id":"resp_fixture","object":"response","model":"fixture",
+            "status":status,"output":output});
+        if incomplete {
+            response["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        }
+        let mut added = item("");
+        added["status"] = json!("in_progress");
+        let mut frames = vec![
+            json!({"type":"response.created","response":{"id":"resp_fixture","object":"response","model":"fixture"}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":added}),
+        ];
+        if scenario != "no-deltas" {
+            for delta in [r#"{"shelf":"#, r#""A"}"#] {
+                frames.push(
+                    json!({"type":"response.function_call_arguments.delta","item_id":"item_lookup",
+                    "output_index":0,"delta":delta}),
+                );
+            }
+        }
+        frames.extend([
+            json!({"type":"response.function_call_arguments.done","item_id":"item_lookup",
+                "output_index":0,"name":"inventory_lookup","arguments":arguments("arguments-done")}),
+            json!({"type":"response.output_item.done","output_index":0,"item":item(arguments("item-done"))}),
+            json!({"type":terminal,"response":response}),
+        ]);
+        let wire: String = frames
+            .iter()
+            .map(|frame| format!("data: {frame}\n\n"))
+            .collect();
+        let routes =
+            [mock_http(StatusCode::OK, "text/event-stream", Bytes::from(wire), true).await];
+        let cap = json!(["text", "responses", "tools"]);
+        let (_dir, runtime, headers) = fixture_with_policy(
+            &routes,
+            "chat",
+            json!({
+                "routes":[{"name":"route-0","kind":"local",
+                    "base_url":format!("http://{}/v1",routes[0].address),"model":"fixture",
+                    "safe_concurrency":1,"context_limit":4096,"adapter_version":"fixture",
+                    "capabilities":cap,"streaming":true,"enabled":true}],
+                "aliases":{"test":{"context_limit":4096,"capabilities":cap,
+                    "streaming":true,"routes":[{"route":"route-0","priority":0}]}}
+            }),
+        );
+        let reply = invoke(
+            runtime.clone(),
+            headers,
+            "responses",
+            json!({
+                "input":"Check an inventory shelf.","stream":true,"store":false,
+                "tools":[{"type":"function","name":"inventory_lookup",
+                    "parameters":{"type":"object","properties":{"shelf":{"type":"string"}}}}]
+            }),
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let mut body = reply.into_body().into_data_stream();
+        let mut visible = Vec::new();
+        let mut failures = 0;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+        {
+            match chunk {
+                Ok(bytes) => visible.extend_from_slice(&bytes),
+                Err(_) => failures += 1,
+            }
+        }
+        let visible = String::from_utf8(visible).unwrap();
+        let delivered: Vec<Value> = visible
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        assert!(
+            delivered.iter().all(|event| {
+                event["arguments"] != wrong
+                    && event["item"]["arguments"] != wrong
+                    && event["response"]["output"][0]["arguments"] != wrong
+            }),
+            "{scenario}: {visible}"
+        );
+        if scenario != "no-deltas" {
+            let assembled: String = delivered
+                .iter()
+                .filter(|event| event["type"] == "response.function_call_arguments.delta")
+                .filter_map(|event| event["delta"].as_str())
+                .collect();
+            assert_eq!(assembled, actual, "{scenario}");
+        }
+        assert_eq!(visible.contains(terminal), valid, "{scenario}: {visible}");
+        assert_eq!(failures, usize::from(!valid), "{scenario}");
+        assert_eq!(
+            runtime.route_completions[0].load(Ordering::Relaxed),
+            u64::from(valid)
+        );
+        assert_eq!(
+            runtime.upstream_errors.load(Ordering::Relaxed),
+            u64::from(!valid)
+        );
+        assert_eq!(
+            routes[0].calls.load(Ordering::Relaxed),
+            1,
+            "The stream must not retry"
+        );
+    }
+}
+
+#[tokio::test]
 async fn managed_responses_stream_requires_consistent_final_text() {
     let actual = "The notebook inventory is ready.";
     let wrong = "The notebook inventory is unavailable.";
