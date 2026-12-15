@@ -184,6 +184,7 @@ async fn chat_inner(
             return error;
         }
     };
+    strip_tool_call_history_indexes(&mut request);
     let started = Instant::now();
     let (route_idx, route_permit, prepared) = match forward_validated(
         &runtime,
