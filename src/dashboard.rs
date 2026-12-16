@@ -8,7 +8,7 @@ const DASHBOARD_CSS: &str = include_str!("../assets/dashboard.css");
 const DASHBOARD_JS: &str = include_str!("../assets/dashboard.js");
 const DASHBOARD_LOGIN_HTML: &str = include_str!("../assets/dashboard-login.html");
 const DASHBOARD_LOGIN_JS: &str = include_str!("../assets/dashboard-login.js");
-// Uses the site’s dark rounded tile and docs/assets/product-marks/model-router.png
+// Uses the exact transparent glyph docs/assets/product-marks/model-router.png
 // from soulsteads/soulsteads (glyph blob 311ea7815dae70db385928d1ae6bb636a3855ff5).
 const PRODUCT_TILE: &[u8] = include_bytes!("../assets/favicon.png");
 const FAVICON: &str = include_str!("../assets/favicon.svg");

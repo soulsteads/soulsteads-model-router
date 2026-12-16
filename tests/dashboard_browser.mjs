@@ -160,7 +160,7 @@ try {
     const image = new Image();
     image.src = link.href;
     await image.decode();
-    return image.naturalWidth === 128 && image.naturalHeight === 128;
+    return image.naturalWidth === 200 && image.naturalHeight === 193;
   }), true, "the canonical product tile must decode");
   assert.equal(await page.locator(".sidebar-brand img").getAttribute("src"), "/favicon.png");
   assert(!seen.some(({ url }) => url.pathname === "/status"), "dashboard requested status before form submission");
