@@ -5,14 +5,15 @@ model server, migrate an existing client, or replace another gateway.
 
 ## Quickstart with a release binary
 
-Download the platform-matching archive from the [official releases](https://github.com/soulsteads/soulsteads-model-router/releases), verify its SHA-256 against the published manifest, and put the extracted `soulsteads-router` on your PATH. Python 3 and an already running, same-host OpenAI-compatible model server are required. From this checkout, use a new directory you own:
+With Bash, Python 3, and an already running same-host OpenAI-compatible model server, run this from any directory (no clone required). Review the [quickstart script](../scripts/quickstart.sh) first if you prefer to download it before running.
 
 ```bash
-bash scripts/quickstart.sh --upstream http://127.0.0.1:8000/v1 \
-  --model YOUR_MODEL_ID --context 8192 --state "$HOME/router-first-run"
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-model-router/main/scripts/quickstart.sh | bash -s -- --upstream http://127.0.0.1:8000/v1 --model YOUR_MODEL_ID --context 8192 --state "$HOME/router-first-run"
 ```
 
-Replace the model ID and context limit with those of your server. The script validates a fresh policy, starts on `127.0.0.1:4011`, and checks one text completion through the `local-chat` alias. No model is downloaded, no login is changed, and no service is installed. The generated credential grants just that alias and is not an operator key. The script prints its file location, not the key. Stop with Ctrl-C, or pass `--check` to stop after verification. To reuse the private policy, run `soulsteads-router "$HOME/router-first-run/policy.yaml"` rather than recreating it. Use the full setup below for operator access or Tailnet deployments.
+Replace the model ID and context limit with those of your server. An installed `soulsteads-router` on PATH is used as-is unless you pass `--download`. Otherwise the script downloads the pinned v0.3.0 Linux x86-64 archive (glibc 2.34+), verifies its SHA-256, and extracts only the executable to the new private state directory. On other platforms install a supported binary separately and pass `--binary /path/to/soulsteads-router`. Nothing is installed to PATH.
+
+The script validates the policy, starts on `127.0.0.1:4011`, and checks one text completion through the `local-chat` alias. No model is downloaded, no login is changed, and no service is installed. The generated credential grants just that alias and is not an operator key. The script prints its file location, not the key. Stop with Ctrl-C, or pass `--check` to stop after verification. To reuse your private policy, run the printed executable with its policy path. Use the full setup below for operator access or Tailnet deployments.
 
 ## Prerequisites
 

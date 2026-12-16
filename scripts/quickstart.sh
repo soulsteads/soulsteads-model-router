@@ -4,6 +4,8 @@ set +x
 set -euo pipefail
 exec python3 - "$@" <<'PY'
 import argparse
+import hashlib
+import platform
 import json
 import os
 from pathlib import Path
@@ -11,6 +13,8 @@ import re
 import secrets
 import shutil
 import subprocess
+import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -21,7 +25,9 @@ parser.add_argument("--model", required=True, help="exact upstream model ID")
 parser.add_argument("--context", required=True, type=int, help="tested context limit of that model")
 parser.add_argument("--state", required=True, type=Path, help="new private directory; parent must exist")
 parser.add_argument("--port", default=4011, type=int)
-parser.add_argument("--binary", default="soulsteads-router")
+source = parser.add_mutually_exclusive_group()
+source.add_argument("--binary", help="use this installed executable; do not download")
+source.add_argument("--download", action="store_true", help="use the pinned Linux x86-64 binary")
 parser.add_argument("--check", action="store_true", help="stop after the first successful completion")
 args = parser.parse_args()
 
@@ -32,9 +38,11 @@ if args.port in (4001, int(address[1])) or not 1024 <= args.port <= 65535:
     parser.error("--port must be an unreserved port from 1024 to 65535, distinct from upstream")
 if not args.model.strip() or args.context < 256:
     parser.error("provide a model ID and a tested context limit of at least 256")
-binary = shutil.which(args.binary)
-if not binary:
-    parser.error("install the official Model Router release binary or pass --binary")
+binary = None if args.download else shutil.which(args.binary or "soulsteads-router")
+if args.binary and not binary:
+    parser.error("--binary is not executable; no download attempted")
+if not binary and (platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64")):
+    parser.error("automatic download is Linux x86-64 only; install a binary and pass --binary")
 state = args.state.absolute()
 if state.exists() or state.is_symlink():
     parser.error("--state already exists; use a new directory or restart its existing policy directly")
@@ -45,7 +53,39 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 os.umask(0o077)
-state.mkdir(mode=0o700)
+# Stage and verify the archive before creating configuration or credentials.
+release = "https://github.com/soulsteads/soulsteads-model-router/releases/download/v0.3.0/soulsteads-model-router-linux-x86_64.tar.gz"
+digest = "0c37339d2f4cb595f04bce535100bb7ec5e1c8a43395eb4e141996d8a6e30a38"
+with tempfile.TemporaryDirectory(prefix="router-download-", dir=state.parent) as temporary:
+    extracted = None
+    if not binary:
+        archive = Path(temporary) / "release.tar.gz"
+        checksum = hashlib.sha256()
+        received = 0
+        deadline = time.monotonic() + 90
+        with urllib.request.urlopen(release, timeout=15) as response, archive.open("xb") as output:
+            while chunk := response.read(65536):
+                received += len(chunk)
+                if received > 16 * 1024 * 1024 or time.monotonic() > deadline:
+                    raise SystemExit("Router release download exceeded its time or size limit.")
+                checksum.update(chunk)
+                output.write(chunk)
+        if checksum.hexdigest() != digest:
+            raise SystemExit("Router release SHA-256 did not match; nothing was installed.")
+        with tarfile.open(archive, "r:gz") as bundle:
+            member = bundle.getmember("soulsteads-model-router-linux-x86_64/soulsteads-router")
+            if not member.isfile() or not 0 < member.size <= 64 * 1024 * 1024:
+                raise SystemExit("Router archive did not contain the expected regular executable.")
+            extracted = Path(temporary) / "router"
+            with bundle.extractfile(member) as source, extracted.open("xb") as output:
+                shutil.copyfileobj(source, output)
+    state.mkdir(mode=0o700)
+    if extracted is not None:
+        binary = str(state / "soulsteads-router")
+        with extracted.open("rb") as source, open(binary, "xb") as output:
+            shutil.copyfileobj(source, output)
+        os.chmod(binary, 0o700)
+        print("Verified and extracted Model Router v0.3.0 into the private state directory.", flush=True)
 key = secrets.token_urlsafe(32)
 key_path = state / "client.key"
 policy = state / "policy.yaml"
@@ -98,6 +138,7 @@ try:
         time.sleep(1)
     print(f"Verified one completion on local-chat at {base}.", flush=True)
     print(f"Private client key file: {key_path}", flush=True)
+    print(f"Restart with executable {binary} and policy {policy}.", flush=True)
     if not args.check:
         print("Press Ctrl-C to stop the foreground router.", flush=True)
         raise SystemExit(child.wait())
