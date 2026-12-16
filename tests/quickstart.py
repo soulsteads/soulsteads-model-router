@@ -20,10 +20,15 @@ with fixture_backend() as backend, TemporaryDirectory(prefix="rq-") as directory
         "--upstream", f"http://127.0.0.1:{backend}/v1", "--model", MODEL,
         "--context", "4096", "--state", str(state), "--port", str(reserve_port()), "--check",
     ]
-    first = subprocess.run(command, input=script, check=True, capture_output=True, text=True, timeout=240)
+    first = subprocess.run(command, input=script, capture_output=True, text=True, timeout=240)
     elapsed = time.monotonic() - start
     key_file = state / "client.key"
-    key = key_file.read_text().strip()
+    key = key_file.read_text().strip() if key_file.exists() else ""
+    if first.returncode:
+        output = first.stdout + first.stderr
+        if key:
+            output = output.replace(key, "[redacted]")
+        raise AssertionError(f"quickstart exited {first.returncode}:\n{output[-4000:]}")
     assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
     assert "Verified one completion" in first.stdout, first.stdout
     assert key not in first.stdout and key not in first.stderr
