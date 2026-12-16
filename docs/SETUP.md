@@ -5,10 +5,10 @@ model server, migrate an existing client, or replace another gateway.
 
 ## Quickstart with a release binary
 
-With Bash, Python 3, and an already running same-host OpenAI-compatible model server, run this from any directory (no clone required). Review the [quickstart script](../scripts/quickstart.sh) first if you prefer to download it before running.
+With Bash, Python 3, and an already running same-host OpenAI-compatible model server, run this from any directory (no clone required). Review the [quickstart script](../install.sh) first if you prefer to download it before running.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-model-router/main/scripts/quickstart.sh | bash -s -- --upstream http://127.0.0.1:8000/v1 --model YOUR_MODEL_ID --context 8192 --state "$HOME/router-first-run"
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-model-router/main/install.sh | bash -s -- --upstream http://127.0.0.1:8000/v1 --model YOUR_MODEL_ID --context 8192 --state "$HOME/router-first-run"
 ```
 
 Replace the model ID and context limit with those of your server. An installed `soulsteads-router` on PATH is used as-is unless you pass `--download`. Otherwise the script downloads the pinned v0.3.0 Linux x86-64 archive (glibc 2.34+), verifies its SHA-256, and extracts only the executable to the new private state directory. On other platforms install a supported binary separately and pass `--binary /path/to/soulsteads-router`. Nothing is installed to PATH.

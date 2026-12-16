@@ -10,7 +10,7 @@ from dashboard_http import BINARY, MODEL, ROOT, fixture_backend, reserve_port
 
 
 release = sys.argv[1:] == ["--release"]
-script = (ROOT / "scripts/quickstart.sh").read_text()
+script = (ROOT / "install.sh").read_text()
 
 with fixture_backend() as backend, TemporaryDirectory(prefix="rq-") as directory:
     start = time.monotonic()

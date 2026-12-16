@@ -19,7 +19,7 @@ import time
 import urllib.error
 import urllib.request
 
-parser = argparse.ArgumentParser(description="Start a new loopback-only Model Router and verify one one-token completion.")
+parser = argparse.ArgumentParser(prog="install.sh", description="Start a new loopback-only Model Router and verify one one-token completion.")
 parser.add_argument("--upstream", required=True, help="existing http://127.0.0.1:PORT/v1 model server")
 parser.add_argument("--model", required=True, help="exact upstream model ID")
 parser.add_argument("--context", required=True, type=int, help="tested context limit of that model")
