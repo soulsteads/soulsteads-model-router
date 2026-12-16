@@ -8,6 +8,9 @@ const DASHBOARD_CSS: &str = include_str!("../assets/dashboard.css");
 const DASHBOARD_JS: &str = include_str!("../assets/dashboard.js");
 const DASHBOARD_LOGIN_HTML: &str = include_str!("../assets/dashboard-login.html");
 const DASHBOARD_LOGIN_JS: &str = include_str!("../assets/dashboard-login.js");
+// Uses the site’s dark rounded tile and docs/assets/product-marks/model-router.png
+// from soulsteads/soulsteads (glyph blob 311ea7815dae70db385928d1ae6bb636a3855ff5).
+const PRODUCT_TILE: &[u8] = include_bytes!("../assets/favicon.png");
 const FAVICON: &str = include_str!("../assets/favicon.svg");
 
 fn asset(body: impl Into<Body>, content_type: &'static str) -> Response {
@@ -47,6 +50,7 @@ pub(super) fn legacy_routes<S: Clone + Send + Sync + 'static>(
     Router::new()
         .route("/dashboard", get(page))
         .route("/favicon.svg", get(favicon))
+        .route("/favicon.png", get(product_tile))
         .route("/assets/dashboard.css", get(css))
         .route("/assets/dashboard.js", get(javascript))
 }
@@ -79,6 +83,10 @@ pub(super) async fn javascript() -> Response {
     asset(DASHBOARD_JS, "application/javascript; charset=utf-8")
 }
 
+pub(super) async fn product_tile() -> Response {
+    asset(PRODUCT_TILE, "image/png")
+}
+
 pub(super) async fn favicon() -> Response {
     asset(FAVICON, "image/svg+xml")
 }
@@ -87,6 +95,38 @@ pub(super) async fn favicon() -> Response {
 mod tests {
     use super::*;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn product_tile_serves_the_same_local_image_used_by_both_views() {
+        for response in [account_page(), login_page(true), login_page(false)] {
+            let html = axum::body::to_bytes(response.into_body(), 128 * 1024)
+                .await
+                .unwrap();
+            let html = std::str::from_utf8(&html).unwrap();
+            assert!(html.contains(r#"rel="icon""#));
+            assert!(html.contains(r#"href="/favicon.png""#));
+            assert!(html.contains(r#"src="/favicon.png" width="32" height="32" alt="""#));
+        }
+
+        let router = legacy_routes::<()>(IpAddr::from([127, 0, 0, 1]), false);
+        let response = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/favicon.png")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let bytes = axum::body::to_bytes(response.into_body(), 32 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), PRODUCT_TILE);
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
 
     #[tokio::test]
     async fn legacy_dashboard_routes_require_a_loopback_inference_bind() {
@@ -101,6 +141,7 @@ mod tests {
             for path in [
                 "/dashboard",
                 "/favicon.svg",
+                "/favicon.png",
                 "/assets/dashboard.css",
                 "/assets/dashboard.js",
             ] {
