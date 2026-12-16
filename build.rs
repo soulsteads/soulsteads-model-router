@@ -23,7 +23,10 @@ fn main() {
         PathBuf::from("assets/dashboard.html"),
         PathBuf::from("assets/dashboard.css"),
         PathBuf::from("assets/dashboard.js"),
+        PathBuf::from("assets/dashboard-login.html"),
+        PathBuf::from("assets/dashboard-login.js"),
         PathBuf::from("assets/favicon.svg"),
+        PathBuf::from("assets/favicon.png"),
     ];
     sources(Path::new("src"), &mut paths);
     paths.sort();
@@ -48,7 +51,7 @@ fn main() {
             println!("cargo:rerun-if-changed={}", path.trim());
         }
     }
-    for path in paths {
+    for path in &paths {
         println!("cargo:rerun-if-changed={}", path.display());
         hash.update(path.to_str().expect("UTF-8 source path").as_bytes());
         hash.update([0]);
@@ -73,14 +76,8 @@ fn main() {
             "--untracked-files=all",
             "--",
             "src",
-            "build.rs",
-            "Cargo.toml",
-            "Cargo.lock",
-            "assets/dashboard.html",
-            "assets/dashboard.css",
-            "assets/dashboard.js",
-            "assets/favicon.svg",
         ])
+        .args(&paths)
         .output()
         .ok()
         .filter(|output| output.status.success())

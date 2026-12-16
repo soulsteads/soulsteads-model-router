@@ -155,13 +155,14 @@ try {
     await route.fulfill({ json: triageFixture, headers: { "cache-control": "no-store" } });
   });
   const icon = page.locator('link[rel="icon"]');
-  assert.equal(await icon.getAttribute("href"), "/favicon.svg");
+  assert.equal(await icon.getAttribute("href"), "/favicon.png");
   assert.equal(await icon.evaluate(async (link) => {
     const image = new Image();
     image.src = link.href;
     await image.decode();
-    return image.naturalWidth === 32 && image.naturalHeight === 32;
-  }), true, "dashboard favicon must decode at 32 × 32");
+    return image.naturalWidth === 96 && image.naturalHeight === 96;
+  }), true, "the canonical product tile must decode");
+  assert.equal(await page.locator(".sidebar-brand img").getAttribute("src"), "/favicon.png");
   assert(!seen.some(({ url }) => url.pathname === "/status"), "dashboard requested status before form submission");
   assert.equal(await page.locator("#operator-key").getAttribute("type"), "password");
   assert.equal(await page.locator("#connect-button").isEnabled(), true);

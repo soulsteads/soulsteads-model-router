@@ -13,6 +13,7 @@
 !assets/dashboard-login.html
 !assets/dashboard-login.js
 !assets/favicon.svg
+!assets/favicon.png
 
 # Keep local credentials and Python artifacts out even under source directories.
 **/.env
