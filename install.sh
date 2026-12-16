@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+main() {
 # Prepare and run a same-host, text-only Model Router.
 set +x
 set -euo pipefail
@@ -153,3 +154,6 @@ finally:
             child.kill()
             child.wait()
 PY
+}
+
+main "$@"
