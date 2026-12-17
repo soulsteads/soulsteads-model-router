@@ -138,7 +138,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == release ]]; then
             [[ "$bundle" == "soulsteads-model-router-${RELEASE_TAG}-macos-arm64" ]]
           fi
-          lipo -verify_arch arm64 "$RUNNER_TEMP/$bundle/soulsteads-router"
+          lipo "$RUNNER_TEMP/$bundle/soulsteads-router" -verify_arch arm64
           mkdir -p dist
           COPYFILE_DISABLE=1 tar -czf "dist/$bundle.tar.gz" -C "$RUNNER_TEMP" "$bundle"
           (
