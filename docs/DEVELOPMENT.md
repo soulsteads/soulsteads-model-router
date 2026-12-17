@@ -162,6 +162,21 @@ Keep behavior changes separate from public-release redaction. Do not silently
 relax bind, authentication, capability, capacity, retry, or reload restrictions
 to make a walkthrough appear easier.
 
+## GitHub release builds
+
+Publishing a versioned GitHub release (for example, `gh release create v0.4.0`
+with the tag matching the Cargo package version) builds the tagged source for
+Linux x86-64 and Apple Silicon macOS. The workflow smoke-tests the native
+bundles and attaches both archives and one `SHA256SUMS`. Intel Mac builds are
+not part of the release. Use a mutable release for this post-publication
+workflow; GitHub does not let it add assets to an immutable published release.
+
+Pull requests that change release inputs and manual runs build a Mac test
+artifact without publishing anything. Main-branch dependency/workflow changes
+also warm the separate Apple Silicon release dependency cache. The cache saves
+compiled dependencies, not the release executable; the job always builds and
+checks the tagged executable.
+
 ## Before publishing
 
 1. Retain the [Apache License 2.0](../LICENSE) and package license metadata.

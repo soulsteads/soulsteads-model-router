@@ -110,9 +110,9 @@ Follow the **[setup guide](docs/SETUP.md)** to build, prepare private credential
 configure a backend, and make your first request. The
 [example policy](config/soulsteads-router.example.yaml) starts with one enabled text route;
 it needs your actual bind address, key path, model ID, and verified limits.
-The [v0.3.0 release](https://github.com/soulsteads/soulsteads-model-router/releases/tag/v0.3.0)
-also provides a Linux x86-64 binary archive and SHA-256 checksums. Run the model
-server separately.
+Download a prebuilt archive from [GitHub Releases](https://github.com/soulsteads/soulsteads-model-router/releases).
+Look for Linux x86-64 or Apple Silicon Mac, and use the accompanying `SHA256SUMS`
+to verify your download. Run the model server separately.
 
 ## Guides
 
