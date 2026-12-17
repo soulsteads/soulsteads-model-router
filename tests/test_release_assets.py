@@ -127,6 +127,25 @@ class ReleaseAssetTests(unittest.TestCase):
         self.assertIn("tests/service_install_validation.py --binary", workflow)
         self.assertIn('$CARGO_TARGET_DIR/$target/release/soulsteads-router', workflow)
 
+    def test_intel_macos_qualification_is_build_only_and_separate(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        build = workflow.split("  build-macos-intel:", 1)[1].split("\n  publish:", 1)[0]
+        self.assertIn("runs-on: macos-15-intel", build)
+        self.assertIn("x86_64-apple-darwin", build)
+        self.assertIn('lipo "$RUNNER_TEMP/$bundle/soulsteads-router" -verify_arch x86_64', build)
+        self.assertIn("if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'", build)
+        self.assertNotIn("actions/upload-artifact", build)
+        self.assertIn('"$extracted/$bundle/soulsteads-router"', build)
+        publisher = workflow.split("  publish:", 1)[1]
+        self.assertIn("needs: [build, build-macos]", publisher)
+        self.assertNotIn("macos-x86_64-release-assets", publisher)
+
+    def test_release_bundle_supports_native_intel_macos_target(self):
+        builder = BUILD_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("x86_64-apple-darwin", builder)
+        self.assertIn('[[ $(uname -s) == Darwin && $(uname -m) == x86_64 ]]', builder)
+        self.assertIn('bundle="soulsteads-model-router-v${version}-macos-x86_64"', builder)
+
     def test_uploads_only_the_archive_and_checksum_manifest(self):
         result, uploads = self.publish()
         self.assertEqual(result.returncode, 0, result.stderr)

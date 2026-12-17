@@ -21,6 +21,15 @@ case "$target" in
     [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$ ]]
     bundle="soulsteads-model-router-v${version}-macos-arm64"
     ;;
+  x86_64-apple-darwin)
+    [[ $(uname -s) == Darwin && $(uname -m) == x86_64 ]] || {
+      echo 'The macOS bundle must be built and tested on Intel.' >&2
+      exit 1
+    }
+    version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$ ]]
+    bundle="soulsteads-model-router-v${version}-macos-x86_64"
+    ;;
   *)
     printf 'Unsupported release target: %s\n' "$target" >&2
     exit 2
