@@ -135,23 +135,26 @@ input, select, textarea { color: var(--text); background: var(--surface); border
           <p class="eyebrow">Routing intelligence</p>
           <h2 id="routing-heading" tabindex="-1">Endpoint routing policies</h2>
         </div>
-        <label class="filter-label" for="routing-policy-filter">Search policies
-          <input id="routing-policy-filter" type="search" autocomplete="off" placeholder="Policy, rule, or target" disabled>
-        </label>
+        <div class="policy-toolbar">
+          <label class="filter-label" for="routing-policy-filter">Search policies
+            <input id="routing-policy-filter" type="search" autocomplete="off" placeholder="Policy, rule, or target" disabled>
+          </label>
+          <button id="new-routing-draft" type="button" hidden>New routing policy draft</button>
+        </div>
       </div>
-      <p class="section-note">Preview a new request, not a pinned continuation. Active rules run in order; shadow rules only advise. Maps show configured paths and snapshot health, not permissions or reserved capacity. Previews never run a model.</p>
-      <div id="builder-host"></div>
+      <p class="section-note">Follow configured paths from the virtual alias to its targets. These are not live request decisions: credentials, session pins, request fit and backend availability still matter. See <a href="#alias-heading">Model aliases &amp; endpoints</a> for the backend addresses.</p>
+      <div id="routing-draft"></div>
       <div id="routing-policies" class="list" aria-live="polite"></div>
     </section>
 
     <section class="panel route-detail" aria-labelledby="alias-heading">
       <div class="section-heading">
-        <div><p class="eyebrow">Active policy</p><h2 id="alias-heading" tabindex="-1">Model aliases</h2></div>
+        <div><p class="eyebrow">Configured mappings</p><h2 id="alias-heading" tabindex="-1">Model aliases &amp; endpoints</h2></div>
         <label class="filter-label" for="alias-filter">Search aliases
-          <input id="alias-filter" type="search" autocomplete="off" disabled>
+          <input id="alias-filter" type="search" autocomplete="off" placeholder="Alias, route, model, or address" disabled>
         </label>
       </div>
-      <p class="section-note">Static aliases in the active policy, not grants to particular clients. Change policy on the service host; Refresh reads the current generation.</p>
+      <p class="section-note">See which configured route, upstream model ID, and physical endpoint sit behind each local alias. Proxy addresses are listed separately. These mappings do not grant access or show which endpoint served a request.</p>
       <div id="alias-catalog" class="list" aria-live="polite"></div>
     </section>
 

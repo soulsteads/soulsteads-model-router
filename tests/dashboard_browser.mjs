@@ -46,91 +46,40 @@ try {
   await live.locator("#operator-key").fill(operatorKey);
   await live.locator("#connect-button").click();
   await assertStatus(live, "Connected");
-  const liveMap = live.getByRole("group", { name: "Route map for smart-chat" });
-  assert.equal(await liveMap.count(), 1, "each configured policy needs a branch map");
-  assert.match(await liveMap.innerText(), /large-tools[\s\S]*Local[\s\S]*local \(serving\)/i);
-  assert.match(await liveMap.innerText(), /No match[\s\S]*decision model[\s\S]*local-chat[\s\S]*smart-large[\s\S]*smart-small/i);
-  await live.getByLabel(/Credential class for smart-chat simulation/i).selectOption("test");
-  await live.getByLabel(/Tools for smart-chat simulation/i).check();
-  assert.match(await liveMap.locator('[aria-current="step"]').innerText(), /large-tools/);
-  const draft = live.locator("#policy-builder");
-  assert.equal(await draft.count(), 1, "operator can draft a policy in the browser");
-  const edits = [];
-  const track = request => edits.push(request.method());
-  live.on("request", track);
-  await draft.locator("summary").first().click();
-  const field = name => draft.getByLabel(name, { exact: true });
-  const pick = name => draft.getByRole("combobox", { name, exact: true });
-  const action = name => draft.getByRole("button", { name, exact: true });
-  const yaml = field("Policy YAML");
-  await field("Virtual alias").fill("smart-chat");
-  await pick("Default target").selectOption("smart-small");
-  assert.match(await draft.innerText(), /already in use/);
-  assert.equal(await yaml.inputValue(), "");
-  await field("Virtual alias").fill("my-router");
-  assert.match(await yaml.inputValue(), /default_target: "smart-small"/);
-  assert.doesNotMatch(await yaml.inputValue(), /decision_/);
-  await action("Add rule").click();
-  const first = draft.getByRole("group", { name: "Rule 1", exact: true });
-  await first.getByLabel("Rule ID").fill("use-tools");
-  await first.getByLabel("Target").selectOption("smart-large");
-  assert.equal(await yaml.inputValue(), "", "an empty predicate cannot catch all requests");
-  await first.getByLabel("Tools").selectOption("true");
-  await action("Add rule").click();
-  const second = draft.getByRole("group", { name: "Rule 2", exact: true });
-  await second.getByLabel("Rule ID").fill("small");
-  await second.getByLabel("Target").selectOption("smart-small");
-  await second.getByLabel("Max bytes").fill("1024");
-  await second.getByRole("button", { name: "Move up" }).click();
-  const draftMap = draft.getByRole("group", { name: "Route map for my-router" });
-  assert.match(await draftMap.innerText(), /#1 small[\s\S]*#2 use-tools/);
-  assert.match(await yaml.inputValue(), /small[\s\S]*use-tools/);
-  await first.getByRole("button", { name: "Remove" }).click();
-  assert.doesNotMatch(await yaml.inputValue(), /max_input_bytes/);
-  await pick("Unmatched requests").selectOption("judge");
-  assert.equal(await yaml.inputValue(), "");
-  assert.doesNotMatch(await pick("Decision model").innerText(), /cloud-chat|smart-chat/);
-  await pick("Decision model").selectOption("local-chat");
-  await field("Local · smart-small").check();
-  await field("Cloud · copilot · cloud-chat").check();
-  await field("Timeout (seconds)").fill("31");
-  assert.equal(await yaml.inputValue(), "");
-  await field("Timeout (seconds)").fill("7");
-  await field("Decision guidance").fill('Keep simple work local.\nUse "cloud-chat" for complex reasoning.');
-  const output = await yaml.inputValue();
-  assert.match(output, /decision_model: "local-chat"/);
-  assert.match(output, /decision_timeout_seconds: 7/);
-  assert.match(output, /decision_targets: .*cloud-chat/);
-  assert.doesNotMatch(output, /default_target|cloud_allowed|allowed_routes/);
-  assert.match(await draftMap.innerText(), /Cloud · copilot/i);
-  assert.match(await draft.innerText(), /cloud_allowed/);
-  await draft.getByLabel(/Tools for draft simulation/i).check();
-  assert.match(await draftMap.locator('[aria-current="step"]').innerText(), /use-tools/);
-  await draft.getByLabel(/Tools for draft simulation/i).uncheck();
-  assert.match(await draftMap.locator('[aria-current="step"]').innerText(), /decision model/i);
-  await pick("Mode").selectOption("shadow");
-  assert.match(await yaml.inputValue(), /default_target: "smart-small"/);
-  assert.doesNotMatch(await yaml.inputValue(), /decision_/);
-  await pick("Mode").selectOption("active");
-  await pick("Unmatched requests").selectOption("reject");
-  assert.match(await draftMap.innerText(), /No match · Reject/);
-  assert.doesNotMatch(await yaml.inputValue(), /default_target|decision_/);
-  await pick("Unmatched requests").selectOption("judge");
-  assert.equal(await yaml.inputValue(), output);
-  const downloaded = live.waitForEvent("download");
-  await action("Download YAML").click();
-  const file = await downloaded;
-  await file.saveAs("draft.yaml");
-  assert.equal(await readFile("draft.yaml", "utf8"), output);
-  assert.deepEqual(edits, [], "drafts, scenarios and downloads stay in the browser");
-  live.off("request", track);
-  await live.setViewportSize({ width: 320, height: 800 });
-  assert.ok(await draft.evaluate(node => node.scrollWidth <= node.clientWidth + 1 && node.getBoundingClientRect().right <= innerWidth));
-  await live.setViewportSize({ width: 1280, height: 800 });
+  const selectionMap = live.getByRole("list", { name: "Selection order for smart-chat" });
+  assert.deepEqual(await selectionMap.getByRole("heading", { level: 4 }).allTextContents(), ["Ordered rules", "Local decision model", "Default target"]);
+  assert.match(await selectionMap.innerText(), /A failed decision never uses the default/);
+  assert.match(await selectionMap.innerText(), /Cloud candidates\s+fixture-cloud/);
+  const rulesGrid = live.getByRole("table", { name: "Ordered rules for smart-chat" });
+  assert.deepEqual(await rulesGrid.getByRole("columnheader").allTextContents(), ["Rule", "Match conditions", "Target"]);
+  const firstRule = rulesGrid.getByRole("row", { name: /large-tools/ });
+  assert.match(await firstRule.getByRole("cell", { name: /tools required/ }).innerText(), /class: test/);
+  assert.match(await firstRule.getByRole("cell", { name: /smart-large/ }).innerText(), /local \(serving\) · qwen-fixture/);
+  const [rulesBounds, judgeBounds] = await selectionMap.getByRole("listitem").evaluateAll((items) =>
+    items.slice(0, 2).map((node) => ({ left: node.getBoundingClientRect().left, top: node.getBoundingClientRect().top })));
+  assert.ok(judgeBounds.left > rulesBounds.left && judgeBounds.top === rulesBounds.top, "desktop decision path sits alongside the rules");
+  const livePolicy = live.locator(".routing-policy").filter({ has: selectionMap });
+  assert.equal(await livePolicy.getByLabel(/Input size in bytes/).isVisible(), false);
+  assert.equal(await selectionMap.locator('[aria-current="step"]').count(), 0, "closed preview does not imply a selected route");
+  await livePolicy.getByText("Preview a request", { exact: true }).click();
+  assert.match(await selectionMap.locator('[aria-current="step"]').innerText(), /small-simple/);
+  await livePolicy.getByLabel(/Credential class for smart-chat simulation/).selectOption("test");
+  await livePolicy.getByLabel(/Tools for smart-chat simulation/).check();
+  assert.match(await selectionMap.locator('[aria-current="step"]').innerText(), /large-tools/);
+  await livePolicy.getByLabel(/Credential class for smart-chat simulation/).selectOption("");
+  assert.equal(await selectionMap.locator('[aria-current="step"]').count(), 0, "an indeterminate text match must not highlight a path");
+  assert.equal(await livePolicy.getByRole("table", { name: "Policy alias grants" }).isVisible(), false);
+  assert.equal(await live.getByRole("button", { name: "New routing policy draft" }).isVisible(), false);
   const search = live.getByRole("searchbox", { name: "Search aliases" });
   await search.fill("UNASSIGNED");
   assert.match(await live.locator("#alias-catalog").innerText(), /unassigned-chat[\s\S]*Context limit\s+768[\s\S]*Fallback only/);
   assert.doesNotMatch(await live.locator("#alias-catalog").innerText(), /local-chat/);
+  const directMapping = live.locator("#alias-catalog").getByRole("article").filter({ has: live.getByRole("heading", { name: "unassigned-chat", exact: true }) });
+  assert.match(await directMapping.innerText(), /Upstream model\s+qwen-fixture[\s\S]*Physical endpoint\s+http:\/\/127\.0\.0\.1:\d+\/v1/);
+  assert.equal(await directMapping.getByRole("link").count(), 0, "backend addresses are plain text, not navigation targets");
+  await search.fill("QWEN-FIXTURE");
+  assert.deepEqual((await live.locator("#alias-catalog h3").allTextContents()).sort(), ["local-chat", "smart-large", "smart-small", "unassigned-chat"]);
+  await search.fill("UNASSIGNED");
   const inspectLive = live.getByRole("button", { name: "Inspect local route" });
   await inspectLive.focus();
   await live.keyboard.press("Enter");
@@ -151,23 +100,6 @@ try {
   assert.match(await liveDetails.innerText(), /Native backend telemetry[\s\S]*Partial[\s\S]*Backend slots\s+3[\s\S]*Running requests\s+1/);
   await live.locator("#refresh-button").click();
   await assertStatus(live, "Connected");
-  assert.equal(await yaml.inputValue(), output, "refresh retains the draft");
-  // A familiar name must not silently switch an existing selection to cloud.
-  await live.route(`${base}/status`, async route => {
-    const response = await route.fetch();
-    const body = await response.json();
-    body.routing_targets["smart-small"] = "codex";
-    await route.fulfill({ response, json: body });
-  });
-  await live.locator("#refresh-button").click();
-  await assertStatus(live, "Connected");
-  assert.equal(await yaml.inputValue(), "", "provider drift invalidates export");
-  assert.equal(await action("Download YAML").isDisabled(), true);
-  assert.equal(await field("Virtual alias").inputValue(), "my-router");
-  assert.match(await draft.innerText(), /smart-small: local → codex/);
-  await action("Confirm updated providers").click();
-  assert.match(await draftMap.innerText(), /Cloud · codex/i);
-  assert.equal(await yaml.inputValue(), output);
   assert.equal(await search.inputValue(), "UNASSIGNED");
   assert.match(await live.locator("#alias-catalog").innerText(), /unassigned-chat[\s\S]*768/);
   await search.fill("not-in-catalog");
@@ -175,7 +107,6 @@ try {
   await live.locator("#signout-button").click();
   assert.equal(await search.inputValue(), "");
   assert.equal(await search.isDisabled(), true);
-  assert.equal(await yaml.count(), 0, "sign-out clears the draft");
   assert.deepEqual(liveErrors, []);
   await live.close();
 
@@ -188,7 +119,7 @@ try {
   const triageFixture = {
     routes: {
       "alpha-healthy": {
-        base_url: "http://private-backend.invalid/v1", physical_route: "private-route-id",
+        base_url: "http://127.0.0.1:43901/proxy/v1", physical_route: "private-route-id",
         model: "healthy-model", enabled: true, state: "serving", model_present: true,
         active: 1, limit: 4, attempts_total: 17, attempts_5m: 3,
         traffic_percent_total: 50, traffic_percent_5m: 60,
@@ -217,13 +148,26 @@ try {
         last_probe: { stage: "fixture-internal-label", outcome: "fixture-internal-label", latency_ms: 8, age_seconds: 5 },
       },
       "zeta-unobserved": {
-        model: "unobserved-model", enabled: true, state: "unknown", model_present: false, active: 0, limit: 2,
+        base_url: (() => {
+          const url = new URL("http://127.0.0.1/v1");
+          url.username = "fixture-user";
+          url.password = "fixture-hidden-value";
+          return url.href;
+        })(), physical_route: "missing-physical", model: "unobserved-model", enabled: true, state: "unknown", model_present: false, active: 0, limit: 2,
+      },
+      "private-route-id": {
+        base_url: "http://100.64.1.2:43902/fixture-physical/v1", model: "healthy-model", enabled: true,
+        state: "serving", model_present: true, active: 0, limit: 2,
       },
     },
     alias_catalog: {
       "fixture-catalog-alias": { endpoint: "chat", context_limit: 4096, routes: [
         { name: "alpha-healthy", priority: 1, fallback_only: false, enabled: true },
         { name: "beta-full", priority: 2, fallback_only: true, enabled: true },
+        { name: "gamma-degraded", priority: 3, fallback_only: false, enabled: false },
+      ] },
+      "unresolved-alias": { endpoint: "chat", context_limit: 1024, routes: [
+        { name: "zeta-unobserved", priority: 1, fallback_only: false, enabled: true },
       ] },
     },
     credentials: { "private-operator-name": { class: "private-class", operator: true, aliases: { "private-alias": [] } } },
@@ -235,6 +179,7 @@ try {
           rules: [
             { id: "route-large", target: "target-large", when: { user_text: null, credential_classes: ["fixture-class"], endpoints: [], stream: null, tools: true, image: null, min_input_bytes: null, max_input_bytes: null } },
             { id: "route-small", target: "target-small", when: { user_text: null, credential_classes: [], endpoints: [], stream: false, tools: false, image: null, min_input_bytes: null, max_input_bytes: null } },
+            { id: "literal-class", target: "target-large", when: { credential_classes: ["__none__"], stream: true } },
           ],
           decision_model: "target-judge",
           decision_targets: ["target-large", "target-small"],
@@ -249,7 +194,7 @@ try {
           "target-judge": { kind: "local", endpoints: ["chat"], routes: ["gamma-degraded"] },
         },
         credential_grants: { "fixture-credential": ["fixture-routing-alias", "target-large"], "other-credential": [] },
-        credential_classes: ["fixture-class"],
+        credential_classes: ["fixture-class", "__none__"],
       },
     },
     audit: { policy_generation: 9, policy_sha256: "private-policy-digest", routing_policies: {} },
@@ -282,20 +227,35 @@ try {
   await page.locator("#operator-key").fill(operatorKey);
   await page.locator("#connect-button").click();
   await assertStatus(page, "Connected");
-  assert.match(await page.locator("#route-result-count").innerText(), /6 routes/);
+  assert.match(await page.locator("#route-result-count").innerText(), /7 routes/);
   assert.match(await page.locator("#summary").innerText(), /Eligible now/);
   assert.match(await page.locator("#alias-catalog").innerText(), /fixture-catalog-alias[\s\S]*Context limit[\s\S]*4,096[\s\S]*beta-full[\s\S]*Fallback only/);
   assert.doesNotMatch(await page.locator("#alias-catalog").innerText(), /private-alias|private-operator-name/);
+  const aliasCatalog = page.locator("#alias-catalog");
+  const mapSearch = page.getByRole("searchbox", { name: "Search aliases" });
+  await mapSearch.fill("43902");
+  assert.deepEqual(await aliasCatalog.getByRole("heading", { level: 3 }).allTextContents(), ["fixture-catalog-alias"]);
+  const proxyMapping = aliasCatalog.getByRole("listitem").filter({ hasText: "alpha-healthy" });
+  assert.match(await proxyMapping.innerText(), /Upstream model\s+healthy-model[\s\S]*Proxy endpoint\s+http:\/\/127\.0\.0\.1:43901\/proxy\/v1[\s\S]*Physical route\s+private-route-id[\s\S]*Physical endpoint\s+http:\/\/100\.64\.1\.2:43902\/fixture-physical\/v1/);
+  const disabledMapping = aliasCatalog.getByRole("listitem").filter({ hasText: "gamma-degraded" });
+  assert.match(await disabledMapping.innerText(), /Disabled for alias[\s\S]*degraded-model/);
+  await mapSearch.fill("missing-physical");
+  assert.deepEqual(await aliasCatalog.getByRole("heading", { level: 3 }).allTextContents(), ["unresolved-alias"]);
+  assert.match(await aliasCatalog.innerText(), /Proxy endpoint\s+Unavailable[\s\S]*Physical route\s+missing-physical[\s\S]*Physical endpoint\s+Unavailable/);
+  assert.doesNotMatch(await aliasCatalog.innerText(), /fixture-hidden-value/);
+  await mapSearch.clear();
   const routingText = await page.locator("#routing-policies").innerText();
   assert.match(routingText, /fixture-routing-alias[\s\S]*active mode[\s\S]*version fixture-1/i);
-  assert.match(routingText, /#2 route-large → target-large[\s\S]*class: fixture-class[\s\S]*tools required/);
-  assert.match(routingText, /#3 route-small → target-small[\s\S]*no streaming[\s\S]*no tools/);
+  assert.match(routingText, /#2\s+route-large[\s\S]*class: fixture-class[\s\S]*tools required[\s\S]*target-large/);
+  assert.match(routingText, /#3\s+route-small[\s\S]*no streaming[\s\S]*no tools[\s\S]*target-small/);
   assert.match(routingText, /decision model[\s\S]*target-judge[\s\S]*gamma-degraded \(unreachable\)/i);
-  assert.match(routingText, /routes: alpha-healthy \(serving\)/);
-  assert.match(routingText, /fixture-credential[\s\S]*granted/);
+  assert.match(routingText, /alpha-healthy \(serving\) · healthy-model/);
   assert.doesNotMatch(routingText, /Reachable endpoints|no reachable enabled endpoints/i);
-  assert.match(routingText, /other-credential[\s\S]*not granted/);
+  assert.doesNotMatch(routingText, /fixture-credential|other-credential|fixture-policy-sha/);
   assert.doesNotMatch(routingText, /0123456789abcdef0123456789abcdef/);
+  const shadowMap = page.getByRole("list", { name: "Selection order for fixture-shadow" });
+  assert.deepEqual(await shadowMap.getByRole("heading", { level: 4 }).allTextContents(), ["Default target", "Ordered rules", "Local decision model"]);
+  assert.match(await shadowMap.innerText(), /Never invoked in shadow mode/);
   const routingSearch = page.getByRole("searchbox", { name: "Search policies" });
   await routingSearch.fill("route-large");
   assert.match(await page.locator("#routing-policies").innerText(), /fixture-routing-alias/);
@@ -303,7 +263,28 @@ try {
   assert.match(await page.locator("#routing-policies").innerText(), /No routing policies match/i);
   await routingSearch.fill("");
   assert.match(await page.locator("#routing-policies").innerText(), /fixture-routing-alias/);
+  const activeCard = page.locator(".routing-policy").filter({ has: page.getByRole("heading", { name: /fixture-routing-alias/ }) });
+  const smallRules = activeCard.getByRole("table", { name: "Ordered rules for fixture-routing-alias" });
+  const smallFirstRule = smallRules.getByRole("row", { name: /route-large/ });
+  const [ruleTop, conditionTop, targetTop] = await smallFirstRule.getByRole("cell").evaluateAll((cells) => cells.map((node) => node.getBoundingClientRect().top));
+  assert.ok(ruleTop < conditionTop && conditionTop < targetTop, "narrow rule rows stack without horizontal scrolling");
+  await activeCard.getByText("Access & policy details", { exact: true }).click();
+  const grants = activeCard.getByRole("table", { name: "Policy alias grants" });
+  assert.equal(await grants.getByRole("row", { name: /^fixture-credential / }).getByRole("cell", { name: /^granted$/i }).count(), 1);
+  assert.equal(await grants.getByRole("row", { name: /^other-credential / }).getByRole("cell", { name: /^not granted$/i }).count(), 1);
+  assert.match(await activeCard.innerText(), /fixture-policy-sha/);
+  const previewToggle = activeCard.locator("summary").filter({ hasText: "Preview a request" });
+  await previewToggle.press("Enter");
   const sim = page.locator(".routing-sim-result").first();
+  assert.match(await sim.innerText(), /Rule route-small matches → target-small/);
+  assert.match(await activeCard.innerText(), /Request size \(bytes\)/);
+  const previewClass = page.getByLabel(/Credential class for fixture-routing-alias simulation/i);
+  const previewStream = page.getByLabel(/Streaming for fixture-routing-alias simulation/i);
+  await previewStream.check();
+  assert.match(await sim.innerText(), /No rule matched\.[\s\S]*decision model target-judge/, "no credential selection is not a real class");
+  await previewClass.selectOption("__none__");
+  assert.match(await sim.innerText(), /Rule literal-class matches → target-large/);
+  await previewStream.uncheck();
   await page.getByLabel(/Credential class for fixture-routing-alias simulation/i).selectOption("fixture-class");
   await page.getByLabel(/Tools for fixture-routing-alias simulation/i).check();
   assert.match(await sim.innerText(), /Rule route-large matches → target-large/);
@@ -318,7 +299,7 @@ try {
   await page.getByLabel(/Image for fixture-routing-alias simulation/i).check();
   assert.match(await sim.innerText(), /Indeterminate.*text-first.*target-large/);
   assert.doesNotMatch(await sim.innerText(), /matches →|alpha-healthy|beta-full|decision model/);
-  const activePreview = page.locator(".routing-policy").filter({ has: page.getByRole("heading", { name: /fixture-routing-alias/ }) }).locator(".routing-sim");
+  const activePreview = activeCard.locator(".routing-sim");
   await activePreview.getByLabel(/^Credential class/).selectOption("fixture-class");
   await activePreview.getByLabel(/^Endpoint/).selectOption("responses");
   await activePreview.getByLabel(/^Input size/).fill("3072");
@@ -340,6 +321,8 @@ try {
 
   await page.locator("#refresh-button").click();
   await assertStatus(page, "Connected");
+  assert.equal(await sim.isVisible(), true, "an open preview stays open on refresh");
+  assert.equal(await grants.isVisible(), true, "open details stay open on refresh");
   assert.deepEqual(await readPreview(), expectedPreview, "refresh must preserve the preview inputs");
   assert.equal(await sim.innerText(), verdict, "refresh must recompute the same verdict on unchanged data");
   const originalProjection = activeRouting.projection;
@@ -350,9 +333,8 @@ try {
   assert.match(await sim.innerText(), /Configured shadow default: target-small/, "refresh must use the updated policy");
   activeRouting.projection = originalProjection;
   await routingSearch.fill("");
-  const shadowMap = page.getByRole("group", { name: "Route map for fixture-shadow" });
-  assert.match(await shadowMap.innerText(), /Advisory[\s\S]*Baseline[\s\S]*target-small/i);
-  assert.doesNotMatch(await shadowMap.innerText(), /target-judge/);
+  const shadowCard = page.locator(".routing-policy").filter({ has: page.getByRole("heading", { name: /fixture-shadow/ }) });
+  await shadowCard.getByText("Preview a request", { exact: true }).click();
   const shadow = page.locator(".routing-sim-result").last();
   await page.getByLabel(/Credential class for fixture-shadow simulation/i).selectOption("fixture-class");
   await page.getByLabel(/Tools for fixture-shadow simulation/i).check();
@@ -360,6 +342,7 @@ try {
   assert.doesNotMatch(await shadow.innerText(), /alpha-healthy|decision model/);
   await page.getByLabel(/Image for fixture-shadow simulation/i).check();
   assert.match(await shadow.innerText(), /Configured shadow default: target-small[\s\S]*Advisory match indeterminate: text-first → target-large/);
+  assert.match(await shadowCard.locator('[aria-current="step"]').innerText(), /Default target[\s\S]*target-small/);
   assert.equal(await page.locator("#route-result-count").getAttribute("aria-live"), "polite");
   assert.equal(await page.getByLabel("Eligibility").getAttribute("id"), "route-eligibility-filter");
   await page.locator("#route-filter").focus();
@@ -391,7 +374,7 @@ try {
   assert.match(details, /serving: success/);
   assert.match(details, /Last failed probe/);
   assert.match(details, /Native backend telemetry[\s\S]*Partial[\s\S]*Backend slots[\s\S]*4[\s\S]*Running requests[\s\S]*1/);
-  assert.doesNotMatch(details, /private-backend|private-route-id/);
+  assert.match(details, /Upstream model\s+healthy-model[\s\S]*Proxy endpoint\s+http:\/\/127\.0\.0\.1:43901\/proxy\/v1[\s\S]*Physical route\s+private-route-id[\s\S]*Physical endpoint\s+http:\/\/100\.64\.1\.2:43902\/fixture-physical\/v1/);
   await page.getByRole("button", { name: "Inspect beta-full route" }).click();
   assert.match(await page.locator("#route-detail").innerText(), /Native backend telemetry[\s\S]*Stale/);
   assert.doesNotMatch(await page.locator("#route-detail").innerText(), /Backend slots\s+12/);
@@ -401,17 +384,17 @@ try {
   assert.equal(diagnosticsDownload.suggestedFilename(), "model-router-safe-diagnostics.json");
   const diagnosticsText = await readFile(await diagnosticsDownload.path(), "utf8");
   const diagnostics = JSON.parse(diagnosticsText);
-  assert.equal(diagnostics.routes.length, 6);
+  assert.equal(diagnostics.routes.length, 7);
   assert.deepEqual(Object.keys(diagnostics).sort(), ["generated_at", "routes", "schema_version", "scope"]);
   assert.deepEqual(Object.keys(diagnostics.routes[0]).sort(), ["capacity", "eligibility", "health", "id", "model_present", "probes"]);
   assert.deepEqual(Object.keys(diagnostics.routes[0].capacity).sort(), ["active", "available", "limit"]);
   assert.deepEqual(Object.keys(diagnostics.routes[0].probes).sort(), ["last_failed", "latest"]);
-  assert.deepEqual(diagnostics.routes.map((route) => route.id).sort(), ["Route 1", "Route 2", "Route 3", "Route 4", "Route 5", "Route 6"]);
+  assert.deepEqual(diagnostics.routes.map((route) => route.id).sort(), ["Route 1", "Route 2", "Route 3", "Route 4", "Route 5", "Route 6", "Route 7"]);
   const unknown = diagnostics.routes.find((route) => route.eligibility === "unknown" && route.probes.latest);
   assert.equal(unknown.probes.latest.stage, null, "export must omit unrecognized diagnostic labels");
   assert.equal(unknown.probes.latest.outcome, null);
   assert.match(JSON.stringify(diagnostics), /eligible/);
-  for (const privateValue of ["alpha-healthy", "healthy-model", "private-backend", "private-route-id", "private-backend-metric", "private-operator-name", "private-alias", "private-policy-digest", "fixture-catalog-alias", operatorKey]) {
+  for (const privateValue of ["alpha-healthy", "healthy-model", "private-backend", "private-route-id", "43901", "43902", "fixture-hidden-value", "private-backend-metric", "private-operator-name", "private-alias", "private-policy-digest", "fixture-catalog-alias", operatorKey]) {
     assert.equal(diagnosticsText.includes(privateValue), false, `safe diagnostics leaked ${privateValue}`);
   }
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "mobile page overflows");

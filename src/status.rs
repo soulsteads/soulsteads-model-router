@@ -591,44 +591,11 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
             (name.clone(), json!({"endpoint": endpoint, "context_limit": alias.context_limit, "routes": routes}))
         }).collect();
     json!({"routes": routes, "alias_catalog": alias_catalog, "credentials": credentials, "leases": leases, "audit":crate::audit_identity::status(runtime),
-        "routing_targets": routing_targets(&runtime.policy.config),
         "routing_policies": routing_policies_payload(&runtime.policy.config, &active_credentials),
         "lease_ttl_seconds": lease_ttl, "traffic_window_seconds": 300,
         "requests_total": runtime.requests.load(Ordering::Relaxed),
         "rejects_total": runtime.rejects.load(Ordering::Relaxed),
         "upstream_errors_total": runtime.upstream_errors.load(Ordering::Relaxed)})
-}
-
-// Drafts need concrete names even before the first virtual policy exists.
-// Do not project account metadata, provider model IDs or credential grants.
-fn routing_targets(config: &config::Config) -> Value {
-    let mut targets = serde_json::Map::new();
-    for (name, alias) in &config.aliases {
-        if alias.endpoint == config::Endpoint::Chat && alias.passthrough_route.is_none() {
-            targets.insert(name.clone(), json!("local"));
-        }
-    }
-    if let Some(name) = &config.codex.alias {
-        targets.insert(
-            name.clone(),
-            json!(if config.codex.enabled {
-                "codex"
-            } else {
-                "disabled"
-            }),
-        );
-    }
-    for model in &config.copilot.models {
-        targets.insert(
-            model.alias.clone(),
-            json!(if config.copilot.enabled {
-                "copilot"
-            } else {
-                "disabled"
-            }),
-        );
-    }
-    Value::Object(targets)
 }
 
 // Display allowlist: the audit identity projection includes private matcher literals.

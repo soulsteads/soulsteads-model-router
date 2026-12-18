@@ -1228,7 +1228,7 @@ fn read_key(path: &str) -> Result<Vec<u8>, String> {
     Ok(key)
 }
 
-fn concrete_routing_target(config: &Config, target: &str) -> bool {
+pub(crate) fn concrete_routing_target(config: &Config, target: &str) -> bool {
     config
         .aliases
         .get(target)
@@ -1244,7 +1244,39 @@ pub(crate) fn validate_routing_policies(
     if config.routing_policies.len() > 128 {
         return Err("too many routing policies".into());
     }
-    for (name, policy) in &config.routing_policies {
+    validate_routing_entries(
+        config,
+        alias_name_re,
+        config
+            .routing_policies
+            .iter()
+            .map(|(name, policy)| (name.as_str(), policy)),
+    )
+}
+
+const ALIAS_NAME_PATTERN: &str = "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$";
+
+pub(crate) fn validate_routing_draft(
+    config: &Config,
+    name: &str,
+    policy: &RoutingPolicy,
+) -> Result<(), String> {
+    let name_re = Regex::new(ALIAS_NAME_PATTERN).expect("fixed alias pattern");
+    if !name_re.is_match(name) {
+        return Err("Invalid virtual alias. Use 1–64 letters, digits, dots, dashes or underscores; start with a letter or digit.".into());
+    }
+    if config.routing_policies.len() >= 128 && !config.routing_policies.contains_key(name) {
+        return Err("Too many routing policies.".into());
+    }
+    validate_routing_entries(config, &name_re, [(name, policy)])
+}
+
+fn validate_routing_entries<'a>(
+    config: &Config,
+    alias_name_re: &Regex,
+    entries: impl IntoIterator<Item = (&'a str, &'a RoutingPolicy)>,
+) -> Result<(), String> {
+    for (name, policy) in entries {
         if (policy.mode == RoutingMode::Shadow && policy.default_target.is_none())
             || policy.version.as_ref().is_some_and(|version| {
                 version.is_empty()
@@ -1543,7 +1575,7 @@ pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
             (_, None) => {}
         }
     }
-    let alias_name_re = Regex::new("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$").unwrap();
+    let alias_name_re = Regex::new(ALIAS_NAME_PATTERN).unwrap();
     for (name, alias) in &config.aliases {
         if !alias_name_re.is_match(name) {
             return Err("invalid alias name".into());
