@@ -1,5 +1,132 @@
 use super::*;
 
+async fn wait_for_upstream_release(runtime: &Runtime) {
+    let permit = tokio::time::timeout(Duration::from_secs(5), runtime.semaphores[0].acquire())
+        .await
+        .expect("upstream drain must be bounded")
+        .expect("route semaphore must stay open");
+    drop(permit);
+}
+
+// A local backend can continue to generate after the downstream client vanishes.
+// Keep the upstream response open until the fixture explicitly finishes it.
+async fn local_disconnect_keeps_capacity(streaming: bool, first_output_timeout: bool) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicU64::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let reply = |content| json!({"model":"fixture","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":content}}]});
+    let primary_reply = reply("primary");
+    let backend = {
+        let (calls, started, finish, primary_reply) = (
+            calls.clone(),
+            started.clone(),
+            finish.clone(),
+            primary_reply.clone(),
+        );
+        axum::Router::new().fallback(axum::routing::post(move || {
+            let (calls, started, finish, primary_reply) =
+                (calls.clone(), started.clone(), finish.clone(), primary_reply.clone());
+            async move {
+                if calls.fetch_add(1, Ordering::Relaxed) != 0 {
+                    return axum::response::IntoResponse::into_response(axum::Json(primary_reply));
+                }
+                started.notify_one();
+                if !streaming || first_output_timeout {
+                    finish.notified().await;
+                    return axum::response::IntoResponse::into_response(axum::Json(primary_reply));
+                }
+                let body = Body::from_stream(async_stream::stream! {
+                    yield Ok::<_, std::io::Error>(Bytes::from_static(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"start\"},\"finish_reason\":null}]}\n\n"));
+                    finish.notified().await;
+                    yield Ok(Bytes::from_static(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+                });
+                axum::response::IntoResponse::into_response(([(header::CONTENT_TYPE,"text/event-stream")],body))
+            }
+        }))
+    };
+    let routes = [
+        MockRoute {
+            address,
+            task: tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() }),
+            calls,
+        },
+        mock_route(reply("fallback")).await,
+    ];
+    let policy = if first_output_timeout {
+        json!({"class_timeout_budgets":{"test":{"attempt_seconds":2,"total_seconds":2,"min_retry_seconds":2,"first_output_seconds":1}}})
+    } else {
+        json!({})
+    };
+    let (_dir, runtime, headers) = fixture_with_policy(&routes, "chat", policy);
+    let class = runtime.auth.read().unwrap().credentials["fixture"]
+        .class_semaphore
+        .clone();
+    let idle_class_capacity = class.available_permits();
+    let first = tokio::spawn(invoke(
+        runtime.clone(),
+        headers.clone(),
+        "chat",
+        json!({"stream":streaming}),
+    ));
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    if first_output_timeout {
+        let response = first.await.unwrap();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    } else if streaming {
+        use futures_util::StreamExt;
+        let mut body = first.await.unwrap().into_body().into_data_stream();
+        let chunk = tokio::time::timeout(Duration::from_secs(2), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&chunk).contains("start"));
+        drop(body);
+    } else {
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+    }
+    assert_eq!(
+        runtime.semaphores[0].available_permits(),
+        0,
+        "client disconnect must not free a busy backend slot"
+    );
+    assert_eq!(class.available_permits(), idle_class_capacity - 1);
+    let next = invoke(runtime.clone(), headers.clone(), "chat", json!({})).await;
+    assert_eq!(next.status(), StatusCode::OK);
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+    assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+    finish.notify_one();
+    let permit = tokio::time::timeout(Duration::from_secs(2), runtime.semaphores[0].acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(permit);
+    assert_eq!(class.available_permits(), idle_class_capacity);
+    let next = invoke(runtime, headers, "chat", json!({})).await;
+    assert_eq!(next.status(), StatusCode::OK);
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn local_stream_disconnect_keeps_capacity_until_upstream_finishes() {
+    local_disconnect_keeps_capacity(true, false).await;
+}
+
+#[tokio::test]
+async fn local_nonstream_disconnect_keeps_capacity_until_upstream_finishes() {
+    local_disconnect_keeps_capacity(false, false).await;
+}
+
+#[tokio::test]
+async fn local_first_output_timeout_keeps_capacity_until_upstream_finishes() {
+    local_disconnect_keeps_capacity(true, true).await;
+}
+
 #[tokio::test]
 async fn reported_finish_reason_requires_a_recognized_json_value() {
     let reply = |text, reason: Option<Value>| {
@@ -217,6 +344,7 @@ async fn remediation_stream_errors_and_premature_done_fail_without_replay() {
         assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
         assert_eq!(runtime.upstream_errors.load(Ordering::Relaxed), 1);
         assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
+        wait_for_upstream_release(&runtime).await;
         assert_eq!(runtime.semaphores[0].available_permits(), 1);
         assert_eq!(
             runtime.auth.read().unwrap().credentials["fixture"]
@@ -1427,6 +1555,7 @@ async fn sse_framing_and_errors_are_validated_without_replay() {
             runtime.upstream_errors.load(Ordering::Relaxed),
             u64::from(!valid)
         );
+        wait_for_upstream_release(&runtime).await;
         assert_eq!(runtime.semaphores[0].available_permits(), 1);
         assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
     }
@@ -2223,7 +2352,7 @@ async fn nested_errors_and_event_only_responses_failures_cannot_complete() {
 }
 
 #[tokio::test]
-async fn stream_cancellation_releases_class_and_physical_permits() {
+async fn stream_cancellation_releases_class_and_physical_permits_after_drain() {
     let routes = vec![
         mock_http(
             StatusCode::OK,
@@ -2239,6 +2368,7 @@ async fn stream_cancellation_releases_class_and_physical_permits() {
     assert!(stream.next().await.unwrap().is_ok());
     assert_eq!(runtime.semaphores[0].available_permits(), 0);
     drop(stream);
+    wait_for_upstream_release(&runtime).await;
     assert_eq!(runtime.semaphores[0].available_permits(), 1);
     assert_eq!(
         runtime.auth.read().unwrap().credentials["fixture"]
@@ -2396,6 +2526,7 @@ async fn streaming_tools_cannot_invent_missing_metadata() {
                 .is_err()
         );
         assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
+        wait_for_upstream_release(&runtime).await;
         assert_eq!(runtime.semaphores[0].available_permits(), 1);
     }
 }
@@ -2421,6 +2552,7 @@ async fn stream_tool_assembly_has_a_global_call_limit() {
             .is_err()
     );
     assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
+    wait_for_upstream_release(&runtime).await;
     assert_eq!(runtime.semaphores[0].available_permits(), 1);
 }
 
@@ -2566,6 +2698,7 @@ async fn responses_event_content_errors_are_rejected_before_exposure() {
         assert!(stream.next().await.unwrap().is_err());
         drop(stream);
         assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
+        wait_for_upstream_release(&runtime).await;
         assert_eq!(runtime.semaphores[0].available_permits(), 1);
     }
 }

@@ -38,7 +38,7 @@ impl StreamFailure {
 }
 
 pub(super) struct PreparedStream {
-    pub response: reqwest::Response,
+    pub response: crate::upstream::UpstreamResponse,
     pub clock: Option<ProgressClock>,
     pub handed_off: tokio::time::Instant,
     pub expected_choices: u64,
@@ -567,8 +567,8 @@ fn normalize_event(
 pub(super) fn validated_sse(
     runtime: Arc<Runtime>,
     route_idx: usize,
-    route_permit: OwnedSemaphorePermit,
-    class_permit: OwnedSemaphorePermit,
+    route_permit: Arc<OwnedSemaphorePermit>,
+    class_permit: Arc<OwnedSemaphorePermit>,
     prepared: PreparedStream,
     alias: String,
     responses: bool,
@@ -589,8 +589,8 @@ pub(super) fn validated_sse(
 pub(super) fn validated_sse_with_tools(
     runtime: Arc<Runtime>,
     route_idx: usize,
-    route_permit: OwnedSemaphorePermit,
-    class_permit: OwnedSemaphorePermit,
+    route_permit: Arc<OwnedSemaphorePermit>,
+    class_permit: Arc<OwnedSemaphorePermit>,
     prepared: PreparedStream,
     alias: String,
     responses: bool,
@@ -603,7 +603,7 @@ pub(super) fn validated_sse_with_tools(
         let mut clock = prepared.clock;
         let expected_choices = prepared.expected_choices;
         if let Some(clock) = &mut clock { clock.pause(prepared.handed_off.elapsed()); }
-        let mut upstream = Some(Box::pin(prepared.response.bytes_stream()));
+        let mut upstream = Some(prepared.response);
         let mut decoder = SseDecoder::default();
         let mut response_state = ResponseStreamState::default();
         let mut tools = ChatToolFragments { expected_choices: Some(expected_choices), ..ChatToolFragments::default() };
@@ -612,15 +612,15 @@ pub(super) fn validated_sse_with_tools(
         let failure = 'upstream: loop {
             if let Some(failure) = clock.as_ref().and_then(|clock| clock.failure_at(tokio::time::Instant::now())) { break failure; }
             let next = if let Some(clock) = &clock {
-                match tokio::time::timeout_at(clock.deadline(), upstream.as_mut().unwrap().next()).await {
+                match tokio::time::timeout_at(clock.deadline(), upstream.as_mut().unwrap().chunk()).await {
                     Ok(next) => next,
                     Err(_) => break clock.failure_at(tokio::time::Instant::now()).unwrap(),
                 }
-            } else { upstream.as_mut().unwrap().next().await };
+            } else { upstream.as_mut().unwrap().chunk().await };
             let chunk = match next {
-                Some(Ok(chunk)) => chunk,
-                Some(Err(error)) => break if error.is_timeout() { StreamFailure::Deadline } else { StreamFailure::Transport },
-                None => break StreamFailure::Invalid("Upstream SSE ended without terminal"),
+                Ok(Some(chunk)) => chunk,
+                Err(error) => break if error.is_timeout() { StreamFailure::Deadline } else { StreamFailure::Transport },
+                Ok(None) => break StreamFailure::Invalid("Upstream SSE ended without terminal"),
             };
             let mut input = chunk.as_ref();
             loop {
@@ -644,7 +644,8 @@ pub(super) fn validated_sse_with_tools(
                         saw_chat_choices |= choice_bearing;
                         if terminal {
                             if !responses {crate::audit::backend("complete");}
-                            drop(upstream.take());
+                            upstream.as_mut().unwrap().complete();
+                        drop(upstream.take());
                             drop(permits.take());
                             mark_success(&runtime, route_idx);
                             runtime.route_completions[route_idx].fetch_add(1, Ordering::Relaxed);

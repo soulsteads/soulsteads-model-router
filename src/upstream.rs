@@ -1,5 +1,6 @@
 use super::*;
 use base64::Engine;
+use tokio::sync::OwnedSemaphorePermit;
 
 pub(super) const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -83,8 +84,65 @@ impl UpstreamFailure {
     }
 }
 
-async fn bounded_json(mut response: reqwest::Response) -> Result<Value, UpstreamFailure> {
+// Keep managed local generation charged to both admission limits if the caller
+// disconnects. Dropping the HTTP connection alone does not stop all backends.
+struct LocalCapacity {
+    _route: Arc<OwnedSemaphorePermit>,
+    _class: Arc<OwnedSemaphorePermit>,
+}
+
+pub(super) struct UpstreamResponse {
+    response: Option<reqwest::Response>,
+    capacity: Option<LocalCapacity>,
+}
+
+impl UpstreamResponse {
+    fn response(&self) -> &reqwest::Response {
+        self.response
+            .as_ref()
+            .expect("upstream response is present")
+    }
+
+    pub(super) async fn chunk(&mut self) -> Result<Option<Bytes>, reqwest::Error> {
+        let result = self
+            .response
+            .as_mut()
+            .expect("upstream response is present")
+            .chunk()
+            .await;
+        if !matches!(&result, Ok(Some(_))) {
+            self.complete();
+        }
+        result
+    }
+
+    pub(super) fn complete(&mut self) {
+        // A validated terminal event or the end of the HTTP exchange no longer
+        // needs a background drain.
+        self.capacity.take();
+    }
+}
+
+impl Drop for UpstreamResponse {
+    fn drop(&mut self) {
+        let (Some(capacity), Some(mut response)) = (self.capacity.take(), self.response.take())
+        else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                // Discard output without buffering it and retain the original
+                // reqwest timeout. This is one attempt, never a fallback/retry.
+                while let Ok(Some(_)) = response.chunk().await {}
+                drop(capacity);
+            });
+        }
+    }
+}
+
+async fn bounded_json(mut response: UpstreamResponse) -> Result<Value, UpstreamFailure> {
     if response
+        .response()
         .content_length()
         .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
     {
@@ -133,7 +191,8 @@ pub(super) async fn forward_validated(
     started: Instant,
     contract: ResponseContract,
     mut selection: Option<&mut super::model_routing::Selection>,
-) -> Result<(usize, tokio::sync::OwnedSemaphorePermit, ValidatedBody), Response> {
+    class_permit: Option<&Arc<OwnedSemaphorePermit>>,
+) -> Result<(usize, Arc<OwnedSemaphorePermit>, ValidatedBody), Response> {
     let expected_choices = request["n"].as_u64().unwrap_or(1);
     let mut tried = Vec::new();
     let mut last_failure: Option<UpstreamFailure> = None;
@@ -239,43 +298,70 @@ pub(super) async fn forward_validated(
         } else {
             None
         };
-        let send = async {
+        let permit = Arc::new(permit);
+        let capacity = class_permit
+            .filter(|_| candidate.config.kind == config::RouteKind::Local)
+            .map(|class| LocalCapacity {
+                _route: permit.clone(),
+                _class: class.clone(),
+            });
+        let retain_capacity = capacity.is_some();
+        let client = runtime.client.clone();
+        let execute = async move {
             let outbound = outbound.map_err(|_| UpstreamFailure::Transport)?;
-            if let Some(seconds) = first {
-                tokio::time::timeout_at(
-                    attempt_started + Duration::from_secs(seconds).min(stream_hard_timeout),
-                    runtime.client.execute(outbound),
-                )
-                .await
-                .map_err(|_| {
-                    if stream_hard_timeout <= Duration::from_secs(seconds) {
-                        UpstreamFailure::Timeout
-                    } else {
-                        UpstreamFailure::FirstOutputTimeout
+            let response = client.execute(outbound).await.map_err(|error| {
+                if error.is_timeout() {
+                    UpstreamFailure::Timeout
+                } else {
+                    UpstreamFailure::Transport
+                }
+            })?;
+            Ok(UpstreamResponse {
+                response: Some(response),
+                capacity,
+            })
+        };
+        let send = async {
+            if retain_capacity {
+                let (result, reply) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    // Don't dispatch if the caller already left. Once sent, the
+                    // attempt retains capacity independently of the caller.
+                    if !result.is_closed() {
+                        let _ = result.send(execute.await);
                     }
-                })?
-                .map_err(|error| {
-                    if error.is_timeout() {
-                        UpstreamFailure::Timeout
-                    } else {
-                        UpstreamFailure::Transport
-                    }
-                })
+                });
+                reply.await.map_err(|_| UpstreamFailure::Transport)?
             } else {
-                runtime.client.execute(outbound).await.map_err(|error| {
-                    if error.is_timeout() {
-                        UpstreamFailure::Timeout
-                    } else {
-                        UpstreamFailure::Transport
-                    }
-                })
+                execute.await
             }
         };
-        let failure = match send.await {
-            Ok(response) if response.status().is_success() => {
-                http_status = Some(response.status().as_u16());
+        let reply = if let Some(seconds) = first {
+            let first_timeout = Duration::from_secs(seconds);
+            let deadline = attempt_started + first_timeout.min(stream_hard_timeout);
+            let expired = || {
+                if stream_hard_timeout <= first_timeout {
+                    UpstreamFailure::Timeout
+                } else {
+                    UpstreamFailure::FirstOutputTimeout
+                }
+            };
+            if tokio::time::Instant::now() >= deadline {
+                Err(expired())
+            } else {
+                tokio::time::timeout_at(deadline, send)
+                    .await
+                    .unwrap_or_else(|_| Err(expired()))
+            }
+        } else {
+            send.await
+        };
+        let failure = match reply {
+            Ok(response) if response.response().status().is_success() => {
+                http_status = Some(response.response().status().as_u16());
                 if stream {
                     if response
+                        .response()
                         .headers()
                         .get(header::CONTENT_TYPE)
                         .and_then(|value| value.to_str().ok())
@@ -328,9 +414,11 @@ pub(super) async fn forward_validated(
                     }
                 }
             }
-            Ok(response) => {
-                http_status = Some(response.status().as_u16());
-                UpstreamFailure::Rejected(response.status())
+            Ok(mut response) => {
+                let status = response.response().status();
+                http_status = Some(status.as_u16());
+                response.complete();
+                UpstreamFailure::Rejected(status)
             }
             Err(failure) => failure,
         };
@@ -439,8 +527,14 @@ fn valid_choice_indexes(choices: &[Value]) -> bool {
 fn managed_choice_indexes_allow_a_legacy_single_choice() {
     use serde_json::json;
     assert!(valid_choice_indexes(&[json!({})]));
-    assert!(valid_choice_indexes(&[json!({"index": 1}), json!({"index": 0})]));
-    assert!(!valid_choice_indexes(&[json!({"index": 0}), json!({"index": 0})]));
+    assert!(valid_choice_indexes(&[
+        json!({"index": 1}),
+        json!({"index": 0})
+    ]));
+    assert!(!valid_choice_indexes(&[
+        json!({"index": 0}),
+        json!({"index": 0})
+    ]));
     assert!(!valid_choice_indexes(&[json!({"index": 1})]));
     assert!(!valid_choice_indexes(&[json!({}), json!({"index": 1})]));
 }

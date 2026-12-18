@@ -56,6 +56,7 @@ async fn audit_deadline_after_selection_records_no_send_or_retry() {
                 started,
                 ResponseContract::Chat,
                 None,
+                None,
             )
             .await
             .err()
@@ -327,6 +328,7 @@ async fn audit_attempt_timeline_successful_recovery_and_metrics() {
                 None,
                 Instant::now(),
                 ResponseContract::Chat,
+                None,
                 None,
             )
             .await
