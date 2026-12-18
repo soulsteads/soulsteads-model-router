@@ -30,7 +30,7 @@ MODEL = "qwen-fixture"
 
 
 @contextmanager
-def fixture_backend(*, complete_chat=False):
+def fixture_backend(*, complete_chat=False, on_chat=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -64,6 +64,8 @@ def fixture_backend(*, complete_chat=False):
             if data.get("model") != MODEL or data.get("max_tokens") != 1:
                 self.reply({}, 400)
                 return
+            if on_chat is not None:
+                on_chat(data)
             if complete_chat:
                 self.reply({"id": "chatcmpl-quickstart", "object": "chat.completion", "created": 1,
                             "model": MODEL, "choices": [{"index": 0, "finish_reason": "stop",

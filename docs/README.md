@@ -13,6 +13,7 @@ installation. The gateway package remains `soulsteads-router` and ships the
    your host, backend, and client request shapes.
 2. [Setup](SETUP.md): build it, prepare a private policy/key, and verify a request.
 3. [Operations](OPERATIONS.md): inspect live status and update safely.
+4. [Debian package](DEBIAN.md): build and install the `.deb`.
 
 ## Operators
 

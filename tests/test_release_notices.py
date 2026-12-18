@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 
-BUILD_SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/build-linux-bundle.sh'
+BUILD_SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/build-release-bundle.sh'
 
 
 @unittest.skipUnless(BUILD_SCRIPT.is_file(), 'requires the source checkout release builder')

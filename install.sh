@@ -5,7 +5,10 @@ set +x
 set -euo pipefail
 exec python3 - "$@" <<'PY'
 import argparse
+from collections import deque
+from contextlib import closing
 import hashlib
+from http.client import HTTPConnection, HTTPException
 import platform
 import json
 import os
@@ -13,11 +16,13 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import socket
 import subprocess
+import sys
 import tarfile
 import tempfile
+from threading import Condition, Thread
 import time
-import urllib.error
 import urllib.request
 
 parser = argparse.ArgumentParser(prog="install.sh", description="Start a new loopback-only Model Router and verify one one-token completion.")
@@ -47,12 +52,12 @@ if not binary and (platform.system() != "Linux" or platform.machine() not in ("x
 state = args.state.absolute()
 if state.exists() or state.is_symlink():
     parser.error("--state already exists; use a new directory or restart its existing policy directly")
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *unused, **kwargs):
-        return None
-
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+try:
+    with socket.socket() as reservation:
+        reservation.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        reservation.bind(("127.0.0.1", args.port))
+except OSError:
+    parser.error("Router port is unavailable; choose a free --port")
 os.umask(0o077)
 # Stage and verify the archive before creating configuration or credentials.
 release = "https://github.com/soulsteads/soulsteads-model-router/releases/download/v0.3.0/soulsteads-model-router-linux-x86_64.tar.gz"
@@ -112,39 +117,108 @@ base = f"http://127.0.0.1:{args.port}/v1"
 body = json.dumps({"model": "local-chat", "messages": [
     {"role": "user", "content": "Reply with one short greeting."}], "max_tokens": 1,
 }).encode()
-request = urllib.request.Request(base + "/chat/completions", data=body, headers={
-    "Authorization": "Bearer " + key, "Content-Type": "application/json",
-})
-child = subprocess.Popen([binary, str(policy)], cwd=state)
+rejections = deque(maxlen=32)
+log_changed = Condition()
+
+def forward_logs(output):
+    with output:
+        for line in output:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                record = None
+            if isinstance(record, dict):
+                fields = record.get("fields", {})
+                span = record.get("span", {})
+                if (isinstance(fields, dict) and isinstance(span, dict)
+                        and fields.get("message") == "request rejected or failed"
+                        and fields.get("status") == 401):
+                    with log_changed:
+                        rejections.append(span.get("request_id"))
+                        log_changed.notify_all()
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+def verified_completion(connection, deadline):
+    # A port check cannot authenticate the peer. Correlate a no-key request
+    # with this child's private log pipe, then reuse the same TCP connection.
+    established = connection.sock
+    connection.auto_open = False  # Never reconnect with the key in flight.
+    connection.request("GET", "/v1/models")
+    with connection.getresponse() as response:
+        request_id = response.getheader("X-Request-ID", "")
+        if response.status != 401 or not re.fullmatch(r"[0-9a-f]{32}", request_id):
+            raise SystemExit("Could not verify that the launched Router owns the connection.")
+        if len(response.read(4097)) > 4096:
+            raise SystemExit("Router readiness reply exceeded its size limit.")
+    with log_changed:
+        confirmed = log_changed.wait_for(lambda: request_id in rejections,
+                                         timeout=max(0, min(2, deadline - time.monotonic())))
+    if (not confirmed or connection.sock is not established
+            or child.poll() is not None or time.monotonic() >= deadline):
+        raise SystemExit("Could not verify that the launched Router owns the connection.")
+    connection.request("POST", "/v1/chat/completions", body, {
+        "Authorization": "Bearer " + key, "Content-Type": "application/json",
+    })
+    with connection.getresponse() as response:
+        if response.status == 503:
+            return None
+        if response.status != 200:
+            raise SystemExit(f"Router completion returned HTTP {response.status}.")
+        raw = response.read(65537)
+        if len(raw) > 65536:
+            raise SystemExit("Router completion reply exceeded its size limit.")
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError("Expected a completion object")
+        return payload
+
+# v0.3.0's default filter does not name the shipped crate. Require the
+# request-ID evidence even if a caller's ambient logging filter disables it.
+child = subprocess.Popen([binary, str(policy)], cwd=state, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                         env={**os.environ, "RUST_LOG": "soulsteads_router=info"})
+log_reader = Thread(target=forward_logs, args=(child.stdout,), daemon=True)
+verified = False
 try:
+    log_reader.start()
     deadline = time.monotonic() + 90
     while True:
         if child.poll() is not None:
             raise SystemExit("Router stopped before verification; see the preceding logs.")
-        try:
-            with opener.open(request, timeout=10) as response:
-                payload = json.load(response)
-            content = payload["choices"][0]["message"].get("content")
-            if payload.get("model") != "local-chat" or not isinstance(content, str) or not content.strip():
-                raise SystemExit("Router returned no usable text on the local-chat alias.")
-            break
-        except urllib.error.HTTPError as error:
-            if error.code != 503:
-                raise SystemExit(f"Router completion returned HTTP {error.code}.") from None
-        except urllib.error.URLError as error:
-            if not isinstance(error.reason, ConnectionRefusedError):
-                raise SystemExit(f"Router completion could not connect: {error.reason}") from None
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise SystemExit("No eligible route after 90 seconds; check the upstream model ID and logs.")
-        time.sleep(1)
+        with closing(HTTPConnection("127.0.0.1", args.port, timeout=min(10, remaining))) as connection:
+            try:
+                connection.connect()
+            except ConnectionRefusedError:
+                time.sleep(min(0.2, remaining))
+                continue
+            try:
+                payload = verified_completion(connection, deadline)
+            except (HTTPException, OSError, ValueError):
+                raise SystemExit("Router verification could not complete on the checked connection.") from None
+            if payload is not None:
+                try:
+                    content = payload["choices"][0]["message"]["content"]
+                    model = payload["model"]
+                except (IndexError, KeyError, TypeError):
+                    raise SystemExit("Router returned no usable text on the local-chat alias.") from None
+                if model != "local-chat" or not isinstance(content, str) or not content.strip():
+                    raise SystemExit("Router returned no usable text on the local-chat alias.")
+                break
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
     print(f"Verified one completion on local-chat at {base}.", flush=True)
+    verified = True
     print(f"Private client key file: {key_path}", flush=True)
     print(f"Restart with executable {binary} and policy {policy}.", flush=True)
     if not args.check:
         print("Press Ctrl-C to stop the foreground router.", flush=True)
         raise SystemExit(child.wait())
 except KeyboardInterrupt:
-    pass
+    if not verified:
+        raise SystemExit(130) from None
 finally:
     if child.poll() is None:
         child.terminate()
@@ -153,6 +227,8 @@ finally:
         except subprocess.TimeoutExpired:
             child.kill()
             child.wait()
+    if log_reader.ident is not None:
+        log_reader.join(timeout=2)
 PY
 }
 
