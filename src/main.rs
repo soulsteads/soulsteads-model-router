@@ -88,9 +88,14 @@ async fn reload_policy(app: &AppState) -> Result<(), String> {
     let current = app.current();
     validate_reload(&current.policy, &candidate)?;
     let next = make_runtime(candidate, Some(&current))?;
+    publish_reload(app, &current, next);
+    Ok(())
+}
+
+// Callers hold reload_lock through validation and publication.
+fn publish_reload(app: &AppState, current: &Runtime, next: Arc<Runtime>) {
     info!(build_source_sha256=audit_identity::BUILD, old_policy_sha256=%current.policy_digest, policy_sha256=%next.policy_digest, old_policy_generation=current.policy_generation, policy_generation=next.policy_generation, "policy activated");
     *app.current.write().unwrap() = next;
-    Ok(())
 }
 
 async fn policy_control_loop(app: Arc<AppState>, listener: UnixListener) {
@@ -138,9 +143,6 @@ const MAX_AFFINITY_LEASES: usize = 4096;
 // and configuration keep every indexed observation, counter, lease and shared
 // physical semaphore meaningful while older generations drain.
 fn validate_reload(current: &Policy, candidate: &Policy) -> Result<(), String> {
-    if current.config.routing_policies != candidate.config.routing_policies {
-        return Err("routing policy authority cannot change on reload; restart required".into());
-    }
     if current.config.hindsight != candidate.config.hindsight {
         return Err("Hindsight authority cannot change on reload; restart required".into());
     }
@@ -177,6 +179,35 @@ fn validate_reload(current: &Policy, candidate: &Policy) -> Result<(), String> {
         .any(|(old, new)| old.key != new.key)
     {
         return Err("route credential material cannot change on reload".into());
+    }
+    if current.config.routing_policies != candidate.config.routing_policies {
+        // This is a separate lane from local catalog reload. Compare the full
+        // typed configuration, not the deliberately lossy audit projection.
+        let mut expected = current.config.clone();
+        expected
+            .routing_policies
+            .clone_from(&candidate.config.routing_policies);
+        if expected.key_store.is_some() {
+            // Derived from the verifier snapshot, checked against live auth in
+            // make_runtime (key issuance can postdate this policy generation).
+            expected
+                .credentials
+                .clone_from(&candidate.config.credentials);
+        }
+        if expected != candidate.config {
+            return Err("reload routing policies separately from other configuration".into());
+        }
+        for (name, old) in &current.config.routing_policies {
+            // Shadow bypasses active pins and cannot track earlier placements.
+            // Never redirect an existing continuation to a new shadow baseline.
+            if let Some(new) = candidate.config.routing_policies.get(name)
+                && new.mode == config::RoutingMode::Shadow
+                && (old.mode != new.mode || old.default_target != new.default_target)
+            {
+                return Err("switching to a shadow baseline requires a drained restart".into());
+            }
+        }
+        return Ok(());
     }
     if candidate.config.routes.iter().any(|route| {
         let adapter = route.adapter_version.to_ascii_lowercase();

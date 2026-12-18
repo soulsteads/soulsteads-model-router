@@ -12,7 +12,7 @@ use std::{
 };
 use tokenizers::Tokenizer;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub bind: IpAddr,
@@ -276,7 +276,7 @@ fn default_affinity_lease() -> u64 {
     900
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetryPolicy {
     pub max_attempts: usize,
@@ -451,7 +451,7 @@ mod timeout_budget_tests {
     }
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ClassTimeoutBudget {
     pub attempt_seconds: u64,
@@ -800,7 +800,7 @@ pub enum RouteKind {
     Embedding,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Alias {
     #[serde(default)]
@@ -1018,7 +1018,7 @@ impl RoutingPolicy {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TokenizerSpec {
     pub file: String,
@@ -1050,7 +1050,7 @@ impl Endpoint {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AliasRoute {
     pub route: String,
@@ -1061,7 +1061,7 @@ pub struct AliasRoute {
     pub enabled: bool,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Matcher {
     pub id: String,
@@ -1069,7 +1069,7 @@ pub struct Matcher {
     pub source: MatcherSource,
     pub regex: String,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MatcherSource {
     UserAgent,

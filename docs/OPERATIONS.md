@@ -43,8 +43,9 @@ on a separate loopback port. The Tailnet inference listener does not serve a web
 UI. If the account console is disabled, a loopback-bound inference listener still
 serves the legacy dashboard, which reads `/status` with an operator bearer key.
 
-The dashboard is observational: Refresh fetches the latest status; it has no controls
-for routing, policy reload, credentials, or backend configuration. Route triage
+The dashboard is read-only by default. Refresh always fetches status only. A
+separately enabled [operator session](OPERATOR-CONSOLE.md#review-and-activate-staged-routing-changes)
+can activate routing changes already staged on the host. Route triage
 adds search by route/model/state, eligibility filters, per-route capacity and
 probe drill-down, and a **Download redacted diagnostics** action. Search **Model
 aliases** to see a static alias's endpoint, context limit, route priorities, and
@@ -89,21 +90,17 @@ workstation.
 
 ### Dashboard and host responsibilities
 
-This map follows the live implementation, not a general admin-console promise.
-The dashboard calls only operator-authenticated `GET /status` (`src/main.rs`,
-`src/status.rs`), and the page performs no management writes. A bearer accepted by
-`/status` is not an admin-writer credential: it cannot invoke the local policy or
-key-store control paths, and the router exposes no corresponding management HTTP
-endpoint. Any inference permissions configured for that identity remain separate
-and unchanged. No dashboard control can reach a writer.
-Existing local CLI writers remain separate authorities and must not be proxied
-through this page.
+The legacy dashboard uses operator-authenticated `GET /status`. A status bearer
+cannot reload policies or reach the key store. On the account console, only an
+opted-in operator session can preview and activate staged routing changes via
+`POST /dashboard/routing/reload`. This is not a proxy for either CLI socket.
+There is no file upload, credential editor or service restart endpoint.
 
 | Operator domain | Readable contract and dashboard scope | Existing management path and boundary |
 | --- | --- | --- |
-| Routing and alias policy | The dashboard shows the static alias catalog, a routing-policy summary with hashed decision prompts and counts or presence flags instead of text predicates, and alias grants from the active credentials. The local request-shape preview reports private text predicates as indeterminate and shows shadow defaults separately from advisory rule matches. Neither alias grants nor the preview establish effective endpoint reachability or dispatch (`src/status.rs::status_payload`). | Use the local routing diagnostics to inspect selection. Reviewed alias, catalog, priority, and matcher edits can use the [local reload procedure](#reload-policy-or-restart-safely); routing-policy changes are restart-only. The status bearer cannot invoke either. |
+| Routing and alias policy | The dashboard shows the static alias catalog, a routing-policy summary with hashed decision prompts and counts or presence flags instead of text predicates, and alias grants from the active credentials. The local request-shape preview reports private text predicates as indeterminate and shows shadow defaults separately from advisory rule matches. Neither alias grants nor the preview establish effective endpoint reachability or dispatch (`src/status.rs::status_payload`). | Use the local routing diagnostics to inspect selection. Use the [local reload procedure](#reload-policy-or-restart-safely) for routing policies or, separately, reviewed local-Qwen catalog edits. The status bearer cannot invoke reload. |
 | Backend health and slots | `/status` supplies route state, model presence, recent/failed probe fields, and active/limit counts; it also carries `server_metrics` (`src/status.rs::status_payload`). The dashboard drills into health/probes/capacity and deliberately leaves raw endpoint and telemetry fields out of the shareable export. Backend sampling is display-only, not routing evidence or a write path (`src/backend_telemetry.rs`, `docs/OPERATIONS.md#backend-telemetry`). | The router exposes no dashboard writer for backend health, model loading, slots, or backend configuration. Backend-specific administration and any service restart are separate, locally authorized operations; a route-status bearer does not grant them. |
-| Live config and reload | The browser has only the current status snapshot. `soulsteads-router --check-config "$CONFIG"` validates a candidate; it does not activate it (`src/main.rs`, `docs/OPERATIONS.md#reload-policy-or-restart-safely`). | `soulsteads-router reload "$CONFIG"` is the existing narrow local writer. It is not an HTTP endpoint and is not a generic backend-swap facility. Changes outside its documented scope need the owning service's reviewed restart/rollback procedure. |
+| Live config and reload | The account console can optionally review a redacted diff against the active generation. `soulsteads-router --check-config "$CONFIG"` validates a candidate; it does not activate it (`src/main.rs`, `docs/OPERATIONS.md#reload-policy-or-restart-safely`). | `soulsteads-router reload "$CONFIG"` is the existing narrow local writer. It is not an HTTP endpoint and is not a generic backend-swap facility. Changes outside its documented scope need the owning service's reviewed restart/rollback procedure. |
 | Usage | `/status` includes aggregate request/reject/upstream-error counters and per-route lifetime/5-minute attempt counts and shares; `/metrics` serves Prometheus measurements (`src/status.rs`). The page shows status counters and route-attempt shares, not per-client usage or billing. | Read-only only: there is no router writer to change, reset, or delete these counters. Attempts are not unique requests and process-lifetime counters reset at restart. |
 | Keys and roles | The authenticated status snapshot contains credential identity/class/operator/alias metadata, but not raw keys (`src/status.rs::status_payload`). The dashboard does not render the credential map or key-store contents. A non-operator client credential is rejected by the status handler. | `soulsteads-router keys` is the separate local lifecycle CLI; the key store/control socket is not an HTTP API (`src/main.rs`, `KEYS.md`). Issue/rotate/revoke/backup/restore operations require that local authority. The dashboard status credential cannot reach them; do not expose the store or return raw key material in a UI. |
 
@@ -219,10 +216,31 @@ an invalid candidate leaves its active generation unchanged. In-flight requests
 retain their policy snapshot and share the same physical admission pool with
 new requests.
 
-The supported reload scope is deliberately narrow: reviewed local-Qwen
-alias/catalog, priority, and matcher edits. Listener address/port, credential
-authority, every ordered route declaration, and upstream credential bytes must
-stay unchanged. Reload cannot add, remove, resize, reorder, enable, disable, or
+Use the same config path the service opened. The daemon rereads **its own file**,
+not a candidate supplied by the CLI. Keep a private backup before replacing it.
+After reload, verify the generation and policy hash in status. If rejected, restore
+the file before a future restart. To undo an accepted change, restore the previous
+file, check and reload it, then confirm the old hash at a **new** generation.
+
+Make only one kind of change per reload:
+
+- **Virtual routing policies:** edit only `routing_policies`, including rule order,
+  defaults, text conditions, versions and local decision-model settings. This works
+  with unchanged non-Qwen and cloud catalogs too. A new alias grants no access;
+  remove grants separately before deleting an alias. Policy reload cannot pick up
+  changes to the live verifier set or enable cloud access for a credential.
+- **Local Qwen catalog:** keep routing policies unchanged for reviewed alias,
+  priority and matcher edits.
+
+Active [session pins](ROUTING.md#session-pins-memory-only) survive reload. If a
+pinned target is no longer eligible, the router refuses the session with HTTP 409
+instead of moving it. Shadow mode does not use pins. Switching an existing active
+policy to shadow or changing a shadow baseline requires a drained restart, even
+for rollback. Promoting shadow to active is allowed; start fresh sessions because
+stateful continuations without pins will be refused.
+
+Listener address/port, credential authority, every ordered route declaration,
+provider configuration and upstream credential bytes must stay unchanged. Reload cannot add, remove, resize, reorder, enable, disable, or
 retarget physical routes. It is not a general-purpose backend swap command.
 Credential lifecycle changes use the separate [key manager](KEYS.md).
 

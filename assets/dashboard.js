@@ -107,6 +107,8 @@
 
   function clearData(message) {
     payload = null;
+    clear(byId("reload-host"));
+    document.querySelector(".masthead .subtitle").textContent = "Read-only operator dashboard";
     routingPreviews.clear();
     routingDisclosures.clear();
     closeRoutingDraft();
@@ -492,6 +494,15 @@
     return sessionMode && targets && typeof targets === "object" && !Array.isArray(targets) ? targets : null;
   }
 
+  function selectionTargets(data, catalog) {
+    return Object.fromEntries(Object.entries(catalog).map(([name, kind]) => {
+      const routes = namedEntry(data.alias_catalog, name)?.routes;
+      const enabled = kind === "local" && Array.isArray(routes) ? routes.filter((entry) =>
+        entry?.enabled === true && namedEntry(data.routes, entry.name)?.enabled === true).map((entry) => entry.name) : [];
+      return [name, { kind, routes: enabled }];
+    }));
+  }
+
   function closeRoutingDraft() {
     clear(draftMount);
     refreshDraft = null;
@@ -733,12 +744,7 @@
           has_regex: Boolean(text.regex), case_sensitive: text.case_sensitive,
         } : null } };
       });
-      const targets = Object.fromEntries(Object.entries(catalog).map(([name, kind]) => {
-        const routes = namedEntry(payload.alias_catalog, name)?.routes;
-        const enabled = kind === "local" && Array.isArray(routes) ? routes.filter((entry) =>
-          entry?.enabled === true && namedEntry(payload.routes, entry.name)?.enabled === true).map((entry) => entry.name) : [];
-        return [name, { kind, routes: enabled }];
-      }));
+      const targets = selectionTargets(payload, catalog);
       const classes = projection.rules.flatMap((rule) => rule.when.credential_classes || []);
       const draft = { projection, targets, credential_classes: [...new Set(classes)].sort() };
       clear(draftPreview);
@@ -1043,6 +1049,91 @@
     rerun();
   }
 
+  function renderReload(data) {
+    const host = byId("reload-host");
+    clear(host);
+    const enabled = sessionMode && data.routing_reload_enabled === true;
+    document.querySelector(".masthead .subtitle").textContent = enabled
+      ? "Operator dashboard · Routing reload enabled" : "Read-only operator dashboard";
+    if (!enabled) return;
+    const panel = element("article", undefined, "routing-policy");
+    const review = element("button", "Review staged changes");
+    const notice = element("p", "", "notice");
+    notice.setAttribute("role", "status");
+    const details = element("div");
+    panel.append(element("h3", "Reload routing policies"),
+      element("p", "Reads the router’s config file, not the draft above. Back it up and stage only routing policy changes on the host. To roll back, stage the backup and review again.", "section-note"),
+      review, notice, details);
+    host.append(panel);
+
+    async function submit(body) {
+      const response = await fetch("/dashboard/routing/reload", {
+        method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      if (response.status === 401) window.location.replace("/dashboard");
+      if (!response.ok) throw Error();
+      return response.json();
+    }
+    review.addEventListener("click", async () => {
+      clear(details);
+      review.disabled = true;
+      notice.textContent = "Validating the staged configuration…";
+      try {
+        const result = await submit({ action: "preview" });
+        if (!panel.isConnected) return;
+        if (result.generation !== data.audit.policy_generation) {
+          notice.textContent = "The active generation changed. Refresh before reviewing.";
+          return;
+        }
+        const catalog = draftTargets(data);
+        if (!catalog) {
+          notice.textContent = "The routing target catalog is unavailable. Refresh before reviewing.";
+          return;
+        }
+        const targets = selectionTargets(data, catalog);
+        for (const [name, next] of Object.entries(result.changes)) {
+          const old = namedEntry(data.routing_policies, name);
+          details.append(element("h4", `${next ? old ? "Change" : "Add" : "Remove"} · ${name}`));
+          for (const [label, policy] of [["Active", old], ["Staged", next]]) {
+            if (!policy) continue;
+            const projection = policy.projection;
+            details.append(element("p", `${label} · ${projection.mode} · version ${value(projection.version)} · ${policy.policy_sha256}`, "route-meta"),
+              selectionMap(data, `${label}: ${name}`, { ...policy, targets }, projection, projection.mode).map);
+          }
+        }
+        notice.textContent = `Validated against generation ${result.generation}. Check private text and model guidance in the file. Activation changes new requests, not grants. Review expires in two minutes.`;
+        const activate = element("button", "Activate reviewed changes");
+        const cancel = element("button", "Dismiss review");
+        cancel.addEventListener("click", () => { clear(details); notice.textContent = "Review dismissed. The file is still staged."; });
+        activate.addEventListener("click", async () => {
+          review.disabled = activate.disabled = cancel.disabled = true;
+          notice.textContent = "Activating and checking live status…";
+          const unknown = "Activation not verified. Refresh and check the live generation before retrying.";
+          try {
+            const receipt = await submit({ action: "activate", ticket: result.ticket });
+            const active = await loadStatus();
+            if (!active) throw Error();
+            const feedback = host.querySelector('[role="status"]');
+            if (feedback) feedback.textContent = active.audit.policy_generation === receipt.generation
+              && receipt.generation === result.generation + 1 && active.audit.policy_sha256 === result.sha256 && receipt.sha256 === result.sha256
+              ? `Verified active generation ${receipt.generation}.` : unknown;
+          } catch {
+            clear(details);
+            notice.textContent = unknown;
+            review.disabled = false;
+          }
+        });
+        details.append(activate, cancel);
+      } catch {
+        clear(details);
+        notice.textContent = "No valid routing-only change to review. Check the file with --check-config and refresh.";
+      } finally {
+        review.disabled = false;
+      }
+    });
+  }
+
   function renderRoutingPolicies(data) {
     clear(routingNode);
     const policies = data.routing_policies;
@@ -1246,6 +1337,7 @@
     if (!catalog) closeRoutingDraft();
     else refreshDraft?.(catalog, data.audit.policy_sha256);
     renderRoutingPolicies(data);
+    renderReload(data);
     renderAliasCatalog(data);
   }
 
@@ -1301,6 +1393,7 @@
       setConnection("Connected", "serving");
       lastUpdated.textContent = `Updated ${new Date().toLocaleTimeString()}`;
       setNotice("Current status loaded. Refresh is read-only.");
+      return data;
     } catch (error) {
       if (error.name === "AbortError" || ownGeneration !== generation || (!sessionMode && !bearerKey)) return;
       if (sessionMode) {

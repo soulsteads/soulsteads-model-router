@@ -190,7 +190,8 @@ writable policy directory. Neither socket is an HTTP API.
 Reload validates and atomically publishes a candidate generation. It rejects
 changes to listener/credential authority and every ordered route declaration,
 including endpoint, capacity, capabilities, enablement, and upstream credentials.
-The supported scope is reviewed local-Qwen alias/catalog, priority, and matcher
-edits. See [operations](OPERATIONS.md#reload-policy-or-restart-safely) before
+Reload virtual routing policies separately from local-Qwen catalog edits. A
+routing-only reload requires the same verifier snapshot as live authentication;
+it cannot issue, refresh or revoke keys. See [operations](OPERATIONS.md#reload-policy-or-restart-safely) before
 changing a running gateway; key lifecycle acknowledgment does not authorize a
 backend or policy migration.

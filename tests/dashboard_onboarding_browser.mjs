@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const [origin] = process.argv.slice(2);
@@ -125,6 +125,28 @@ try {
   const deterministic = JSON.parse(await draft.getByLabel("Validated config fragment").inputValue()).routing_policies["draft-policy"];
   assert.equal("decision_model" in deterministic, false);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
+
+  const source = readFileSync("policy.yaml", "utf8");
+  writeFileSync("policy.yaml", source.replace("2026-12-01", "browser-v2"));
+  await page.getByRole("button", { name: "Review staged changes" }).click();
+  const review = page.locator("#reload-host");
+  await review.getByText(/browser-v2/).waitFor();
+  for (const label of ["Active", "Staged"]) {
+    const comparison = review.getByRole("list", { name: `Selection order for ${label}: smart-chat` });
+    assert.deepEqual(await comparison.getByRole("heading", { level: 4 }).allTextContents(),
+      ["Ordered rules", "Local decision model", "Default target"]);
+    assert.equal(await comparison.getByText("smart-large", { exact: true }).first().isVisible(), true);
+  }
+  const snapshot = () => page.evaluate(async () => (await (await fetch("/dashboard/status")).json()).routing_policies["smart-chat"].projection.version);
+  assert.equal(await snapshot(), "2026-12-01");
+  await review.getByRole("button", { name: "Activate reviewed changes" }).click();
+  await review.getByText(/Verified active generation/).waitFor();
+  assert.equal(await snapshot(), "browser-v2");
+  writeFileSync("policy.yaml", source);
+  await page.getByRole("button", { name: "Review staged changes" }).click();
+  await review.getByRole("button", { name: "Activate reviewed changes" }).click();
+  await review.getByText(/Verified active generation/).waitFor();
+  assert.equal(await snapshot(), "2026-12-01");
 
   const filter = page.getByLabel("Search routes");
   await filter.fill("local");
