@@ -139,7 +139,8 @@ input, select, textarea { color: var(--text); background: var(--surface); border
           <input id="routing-policy-filter" type="search" autocomplete="off" placeholder="Policy, rule, or target" disabled>
         </label>
       </div>
-      <p class="section-note">Rules are evaluated in order; the first match selects the target alias. Decision-model paths judge between their listed targets. Targets are aliases, not grants: a credential can only reach targets in its own catalog. Endpoint health is joined from this status snapshot.</p>
+      <p class="section-note">Preview a new request, not a pinned continuation. Active rules run in order; shadow rules only advise. Maps show configured paths and snapshot health, not permissions or reserved capacity. Previews never run a model.</p>
+      <div id="builder-host"></div>
       <div id="routing-policies" class="list" aria-live="polite"></div>
     </section>
 
