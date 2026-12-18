@@ -1,5 +1,7 @@
 # GitHub Copilot (native)
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 Soulsteads Router can send OpenAI-compatible Chat Completions and Responses requests directly to GitHub Copilot. This provider is configured separately from ordinary routes; it does not relax generic route URL policy or depend on LiteLLM.
 
 ## Configuration

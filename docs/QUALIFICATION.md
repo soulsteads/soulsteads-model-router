@@ -1,5 +1,7 @@
 # Observed compatibility
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 These are bounded development observations, not certification of every model or
 client. Recheck the exact deployment using [setup](SETUP.md) and
 [development checks](DEVELOPMENT.md). The gateway never treats this table as an

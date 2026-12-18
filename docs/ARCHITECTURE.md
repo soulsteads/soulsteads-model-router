@@ -1,5 +1,7 @@
 # Architecture
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 Soulsteads Model Router is an authenticated OpenAI-compatible gateway in front of separately operated inference servers. It exposes configured aliases, evaluates requests against the selected alias and credential, and forwards eligible work to configured upstream routes. It does not host models, load them, or own the underlying inference servers and their global capacity.
 
 ## Dispatch modes and configuration authority

@@ -1,5 +1,7 @@
 # Audio embeddings prototype
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 The opt-in `embeddinggemma-2` alias accepts one inline WAV clip or the existing text input shapes at `POST /v1/embeddings`. This is for creating vectors for audio search, not transcription, speech synthesis, or audio in chat. Other managed embedding aliases keep their existing text API.
 
 ```json

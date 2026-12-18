@@ -1,5 +1,7 @@
 # Set up Soulsteads Model Router
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 This guide starts a text-only gateway in the foreground. It does not install a
 model server, migrate an existing client, or replace another gateway.
 

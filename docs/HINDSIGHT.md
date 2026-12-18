@@ -1,5 +1,7 @@
 # Optional Hindsight connection
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 Soulsteads Router can expose **explicit** retain, recall and reflect operations backed by
 an existing Hindsight HTTP server. The integration is disabled by default.
 Hindsight is not an inference dependency: Soulsteads Router never calls memory from chat,

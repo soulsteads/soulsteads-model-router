@@ -146,8 +146,7 @@ body { display: grid; grid-template-columns: 14.625rem minmax(0, 1fr); min-heigh
 .sidebar a { text-decoration: none; }
 .sidebar-brand { display: flex; align-items: center; gap: .7rem; padding: .45rem .55rem 1.15rem; color: white; line-height: 1.25; }
 .sidebar-brand img { flex: none; object-fit: contain; }
-.sidebar-brand strong, .sidebar-brand small { display: block; }
-.sidebar-brand small { margin-top: .15rem; color: #b5c7d8; }
+.sidebar-brand strong { display: block; font-size: 1.05rem; }
 #operator-nav { display: grid; gap: .75rem; }
 .nav-group { display: grid; gap: .2rem; padding-top: .5rem; border-top: 1px solid var(--rail-border); }
 .nav-label { padding: .12rem .55rem; color: #b5c7d8; font-size: .73rem; font-weight: 700; letter-spacing: .055em; text-transform: uppercase; }
@@ -193,6 +192,7 @@ body { display: grid; grid-template-columns: 14.625rem minmax(0, 1fr); min-heigh
 }
 
 .operator-card {
+  border-top: 3px solid var(--indigo);
   width: min(100%, 28rem);
   margin: 0;
 }
@@ -229,4 +229,20 @@ body { display: grid; grid-template-columns: 14.625rem minmax(0, 1fr); min-heigh
 /* Author input and label rules must not override the browser's hidden state. */
 body:has(#operator-form) [hidden] {
   display: none !important;
+}
+
+.masthead { border-block-start: 3px solid var(--indigo); }
+.stat, td, .timestamp { font-variant-numeric: tabular-nums; }
+.stat { box-shadow: 0 2px 6px rgb(19 33 49 / 4%); }
+.panel :is(h1, h2), .masthead h1 { text-wrap: balance; }
+@media (pointer: coarse) { .nav-group a, input:not([type=checkbox]), select, button { min-height: 44px; } }
+
+.sidebar-brand .suite-label {
+  display: block;
+  color: #a6f0d7;
+  font-size: .7rem;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: .12em;
+  text-transform: uppercase;
 }
