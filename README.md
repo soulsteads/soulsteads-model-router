@@ -62,6 +62,10 @@ It does not depend on LiteLLM. The optional [passthrough mode](docs/full-passthr
 **bypasses managed capacity and safety checks**; leave it off unless you need and
 accept its different contract.
 
+[![Model Router showing a connected local route and its available capacity](docs/images/router-dashboard.png)](docs/images/router-dashboard.png)
+
+*The read-only dashboard connected to a local test backend. See the [operator guide](docs/OPERATOR-CONSOLE.md) for sign-in options.*
+
 ## Before you start
 
 > [!IMPORTANT]
