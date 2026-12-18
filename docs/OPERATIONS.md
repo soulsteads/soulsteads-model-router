@@ -204,6 +204,25 @@ generation faster. Set client deadlines deliberately, validate configuration,
 and use an authorized safe update rather than copying another deployment's
 workload budgets.
 
+### Capacity after an unconfirmed transport failure
+
+For managed local Chat and Responses routes, if a request's transport fails
+after it may have reached the backend, the router keeps the physical slot
+unavailable. A hard timeout ends the HTTP exchange; it does not confirm that
+generation stopped. A failure to establish the connection does not hold a slot.
+This does not reserve the workload's class permit, so that workload can still
+use another backend when routing policy allows it.
+
+The operator status includes a `quarantined` count in each route's status.
+Routes that share a physical backend report the same count. It is part of
+`active`, not additional capacity, and survives policy reloads. A successful
+health probe
+does not prove that the abandoned request ended and does not clear the count.
+Before restarting the router to clear quarantined slots, verify that the
+affected backends have no running or queued work (or stop that work with a
+backend-supported operation), and drain the router normally. A process restart
+does not cancel work already running on a backend.
+
 ## Reload policy or restart safely
 
 ```sh

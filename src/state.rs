@@ -100,6 +100,7 @@ pub(crate) struct Runtime {
     pub(crate) codex_client: reqwest::Client,
     pub(crate) hindsight_client: Option<reqwest::Client>,
     pub(crate) semaphores: Vec<Arc<Semaphore>>,
+    pub(crate) local_capacity_quarantine: Arc<crate::upstream::LocalCapacityQuarantine>,
     pub(crate) qualification_locks: Vec<Arc<tokio::sync::Mutex<()>>>,
     pub(crate) observations: Arc<Mutex<Vec<RouteObservation>>>,
     pub(crate) backend_telemetry: Arc<Mutex<Vec<crate::backend_telemetry::Track>>>,

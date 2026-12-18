@@ -35,8 +35,12 @@ async fn progress_backpressure_pause_is_not_idle_but_hard_limit_still_applies() 
             assert!(stream.next().await.is_none());
         }
         drop(stream);
-        wait_for_upstream_release(&runtime).await;
-        assert_eq!(runtime.semaphores[0].available_permits(), 1);
+        if succeeds {
+            wait_for_upstream_release(&runtime).await;
+            assert_eq!(runtime.local_capacity_quarantine.count(0), 0);
+        } else {
+            assert_local_capacity_quarantined(&runtime).await;
+        }
         assert_eq!(
             runtime.auth.read().unwrap().credentials["fixture"]
                 .class_semaphore
@@ -51,7 +55,7 @@ async fn progress_backpressure_pause_is_not_idle_but_hard_limit_still_applies() 
 }
 
 #[tokio::test]
-async fn progress_disconnect_before_or_after_first_poll_releases_permits_after_drain() {
+async fn progress_disconnect_quarantines_capacity_before_or_after_first_poll() {
     for poll in [false, true] {
         let routes = vec![
             mock_http(
@@ -69,8 +73,7 @@ async fn progress_disconnect_before_or_after_first_poll_releases_permits_after_d
             assert!(stream.next().await.unwrap().is_ok());
         }
         drop(stream);
-        wait_for_upstream_release(&runtime).await;
-        assert_eq!(runtime.semaphores[0].available_permits(), 1);
+        assert_local_capacity_quarantined(&runtime).await;
         assert_eq!(
             runtime.auth.read().unwrap().credentials["fixture"]
                 .class_semaphore
@@ -170,7 +173,8 @@ async fn hard_deadline_without_progress_clock_is_local_timeout() {
     assert_eq!(error.to_string(), "deadline_exceeded");
     assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
     assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
-    assert_eq!(runtime.semaphores[0].available_permits(), 1);
+    drop(stream);
+    assert_local_capacity_quarantined(&runtime).await;
     assert_eq!(
         runtime.auth.read().unwrap().credentials["fixture"]
             .class_semaphore
@@ -226,8 +230,7 @@ async fn malformed_and_transport_errors_without_progress_clock_invalidate_qualif
             assert!(stream.next().await.unwrap().is_ok());
         }
         assert!(stream.next().await.unwrap().is_err());
-        wait_for_upstream_release(&runtime).await;
-        assert_eq!(runtime.semaphores[0].available_permits(), 1);
+        assert_local_capacity_quarantined(&runtime).await;
         assert_eq!(
             runtime.auth.read().unwrap().credentials["fixture"]
                 .class_semaphore
@@ -284,8 +287,7 @@ async fn progress_enabled_malformed_and_transport_errors_still_invalidate_qualif
             assert!(stream.next().await.unwrap().is_ok());
         }
         assert!(stream.next().await.unwrap().is_err());
-        wait_for_upstream_release(&runtime).await;
-        assert_eq!(runtime.semaphores[0].available_permits(), 1);
+        assert_local_capacity_quarantined(&runtime).await;
         assert_eq!(
             runtime.auth.read().unwrap().credentials["fixture"]
                 .class_semaphore

@@ -84,11 +84,50 @@ impl UpstreamFailure {
     }
 }
 
+// Holds only physical route permits, bounded by configured capacity. An
+// ambiguous transport failure cannot confirm generation stopped. Reloads
+// preserve this state along with the semaphores it protects.
+#[derive(Default)]
+pub(crate) struct LocalCapacityQuarantine {
+    held: Mutex<HashMap<usize, Vec<Arc<OwnedSemaphorePermit>>>>,
+}
+
+impl LocalCapacityQuarantine {
+    pub(super) fn count(&self, physical_route: usize) -> usize {
+        self.held.lock().unwrap().get(&physical_route).map_or(0, Vec::len)
+    }
+
+    fn hold(&self, physical_route: usize, permit: Arc<OwnedSemaphorePermit>) -> usize {
+        let mut held = self.held.lock().unwrap();
+        let slots = held.entry(physical_route).or_default();
+        slots.push(permit);
+        slots.len()
+    }
+}
+
 // Keep managed local generation charged to both admission limits if the caller
 // disconnects. Dropping the HTTP connection alone does not stop all backends.
 struct LocalCapacity {
-    _route: Arc<OwnedSemaphorePermit>,
+    route: Arc<OwnedSemaphorePermit>,
     _class: Arc<OwnedSemaphorePermit>,
+    quarantine: Arc<LocalCapacityQuarantine>,
+    physical_route: usize,
+    physical_name: String,
+}
+
+impl LocalCapacity {
+    fn on_transport_error(self, error: &reqwest::Error) {
+        // The request was not sent when establishing the connection failed.
+        if error.is_connect() {
+            return;
+        }
+        let reason = if error.is_timeout() { "timeout" } else { "transport" };
+        let slots = self.quarantine.hold(self.physical_route, self.route);
+        tracing::warn!(route = %self.physical_name, reason, slots,
+            "quarantined local capacity after unconfirmed upstream termination");
+        // The workload permit is released. Only the physical slot is uncertain;
+        // the workload must still be able to use a different backend.
+    }
 }
 
 pub(super) struct UpstreamResponse {
@@ -110,10 +149,19 @@ impl UpstreamResponse {
             .expect("upstream response is present")
             .chunk()
             .await;
-        if !matches!(&result, Ok(Some(_))) {
-            self.complete();
+        match result {
+            Ok(None) => {
+                self.complete();
+                Ok(None)
+            }
+            Ok(Some(chunk)) => Ok(Some(chunk)),
+            Err(error) => {
+                if let Some(capacity) = self.capacity.take() {
+                    capacity.on_transport_error(&error);
+                }
+                Err(error)
+            }
         }
-        result
     }
 
     pub(super) fn complete(&mut self) {
@@ -133,8 +181,16 @@ impl Drop for UpstreamResponse {
             runtime.spawn(async move {
                 // Discard output without buffering it and retain the original
                 // reqwest timeout. This is one attempt, never a fallback/retry.
-                while let Ok(Some(_)) = response.chunk().await {}
-                drop(capacity);
+                loop {
+                    match response.chunk().await {
+                        Ok(Some(_)) => continue,
+                        Ok(None) => break,
+                        Err(error) => {
+                            capacity.on_transport_error(&error);
+                            break;
+                        }
+                    }
+                }
             });
         }
     }
@@ -301,21 +357,34 @@ pub(super) async fn forward_validated(
         let permit = Arc::new(permit);
         let capacity = class_permit
             .filter(|_| candidate.config.kind == config::RouteKind::Local)
-            .map(|class| LocalCapacity {
-                _route: permit.clone(),
-                _class: class.clone(),
+            .map(|class| {
+                let physical_route = physical_route_index(&runtime.policy, idx).unwrap_or(idx);
+                LocalCapacity {
+                    route: permit.clone(),
+                    _class: class.clone(),
+                    quarantine: runtime.local_capacity_quarantine.clone(),
+                    physical_route,
+                    physical_name: runtime.policy.routes[physical_route].config.name.clone(),
+                }
             });
         let retain_capacity = capacity.is_some();
         let client = runtime.client.clone();
         let execute = async move {
             let outbound = outbound.map_err(|_| UpstreamFailure::Transport)?;
-            let response = client.execute(outbound).await.map_err(|error| {
-                if error.is_timeout() {
-                    UpstreamFailure::Timeout
-                } else {
-                    UpstreamFailure::Transport
+            let response = match client.execute(outbound).await {
+                Ok(response) => response,
+                Err(error) => {
+                    let failure = if error.is_timeout() {
+                        UpstreamFailure::Timeout
+                    } else {
+                        UpstreamFailure::Transport
+                    };
+                    if let Some(capacity) = capacity {
+                        capacity.on_transport_error(&error);
+                    }
+                    return Err(failure);
                 }
-            })?;
+            };
             Ok(UpstreamResponse {
                 response: Some(response),
                 capacity,
