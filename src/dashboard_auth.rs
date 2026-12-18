@@ -291,8 +291,16 @@ async fn router_status(State(console): State<Shared>, headers: HeaderMap) -> Res
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DraftIntent {
+    Create,
+    Replace,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RoutingDraft {
+    intent: DraftIntent,
     alias: String,
     policy: config::RoutingPolicy,
 }
@@ -317,6 +325,26 @@ async fn validate_routing_draft(State(console): State<Shared>, request: Request)
         }
     };
     let runtime = console.app.current();
+    let exists = runtime
+        .policy
+        .config
+        .routing_policies
+        .contains_key(&draft.alias);
+    match (draft.intent, exists) {
+        (DraftIntent::Create, true) => {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "This virtual alias already exists. Start a replacement draft to replace it.",
+            );
+        }
+        (DraftIntent::Replace, false) => {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "This virtual alias no longer exists. Start a new routing policy draft to create it.",
+            );
+        }
+        _ => {}
+    }
     match config::validate_routing_draft(&runtime.policy.config, &draft.alias, &draft.policy) {
         Ok(()) => {
             Json(json!({"valid": true, "policy_sha256": runtime.policy_digest})).into_response()

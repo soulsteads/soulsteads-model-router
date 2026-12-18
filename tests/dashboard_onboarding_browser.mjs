@@ -32,6 +32,12 @@ try {
   assert.deepEqual(await map.getByRole("heading", { level: 4 }).allTextContents(), ["Ordered rules", "Local decision model", "Default target"]);
   await page.getByRole("button", { name: "New routing policy draft" }).click();
   const draft = page.getByRole("region", { name: "Routing policy draft" });
+  await draft.getByLabel("Virtual alias").fill("smart-chat");
+  await draft.getByLabel("Default target").selectOption("local-chat");
+  await draft.getByRole("button", { name: "Validate draft" }).click();
+  await draft.getByText(/already exists.*replacement draft/i).waitFor();
+  assert.equal(await draft.getByRole("button", { name: "Download YAML" }).isVisible(), false);
+  assert.equal(await draft.getByLabel("Validated config fragment").isVisible(), false);
   await draft.getByLabel("Virtual alias").fill("draft-policy");
   await draft.getByLabel("Default target").selectOption("local-chat");
   await draft.getByRole("button", { name: "Add rule" }).click();

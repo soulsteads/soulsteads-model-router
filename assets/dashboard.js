@@ -785,7 +785,7 @@
         const response = await fetch("/dashboard/routing/validate", {
           method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ alias: draftAlias, policy }),
+          body: JSON.stringify({ intent: replacement ? "replace" : "create", alias: draftAlias, policy }),
         });
         if (!current()) return;
         if (response.status === 401) {
