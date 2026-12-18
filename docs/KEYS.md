@@ -1,5 +1,7 @@
 # Soulsteads Router key manager
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 `soulsteads-router keys` is a local administrator CLI. It has no HTTP route. A Soulsteads Router
 policy can set `key_store: /absolute/path/to/keys.sqlite3` and omit
 `credentials` to authenticate inference requests against an in-memory

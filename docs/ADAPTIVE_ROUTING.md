@@ -1,5 +1,7 @@
 # Adaptive routing: outcome qualification
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 The first adaptive-routing building block is an **offline outcome scorecard**.
 It evaluates operator-supplied, reviewed results for exact model/backend versions.
 It does not train a model, change a running router, grant cloud access, replay

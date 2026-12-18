@@ -1,5 +1,7 @@
 # Operator console
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 The operator console listens on loopback, separately from the inference API. Running it is optional. Set `SOULSTEADS_ROUTER_DASHBOARD_PORT` and `SOULSTEADS_ROUTER_DASHBOARD_STATE_DIR` together. Choose a **nonexistent** state directory under a trusted, writable parent for first run. The service creates the private directory and a one-time `setup-code` file; it does not initialize an existing empty directory. If initialized state is damaged, restore it from backup rather than trying to reinitialize it.
 
 ## Choose the sign-in method

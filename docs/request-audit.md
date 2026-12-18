@@ -1,5 +1,7 @@
 # Request audit
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 Request audit records explain routing decisions and request delivery. Audit events use the existing structured tracing JSON output; they do not change routing, retry, deadline, concurrency, or admission behavior. The worker writes records to stdout. Under the optional user service, the systemd journal supplies retention and rotation; foreground runs need their own stdout capture. Audit adds no service, durable store, or dedicated file/database/network I/O on the inference path.
 
 ## Privacy and identity

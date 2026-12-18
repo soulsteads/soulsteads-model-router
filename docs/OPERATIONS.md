@@ -1,5 +1,7 @@
 # Operate the gateway
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 Use this guide after the [setup walkthrough](SETUP.md) succeeds. Commands assume
 `soulsteads-router` is on `PATH`; otherwise use `target/release/soulsteads-router` from the checkout.
 Set `CONFIG` to the policy used by the **running** listener, not an example or an

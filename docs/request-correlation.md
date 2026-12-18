@@ -1,5 +1,7 @@
 # Request correlation
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 Soulsteads Router generates a fresh opaque 128-bit ID for each incoming HTTP request. It returns the ID in `X-Request-ID`, replacing any caller-supplied value so arbitrary caller metadata does not become log identity. IDs are correlation metadata, not credentials.
 
 Structured JSON events expose the ID in `span.request_id` (and the request entry of `spans`). Route selection, skips, upstream failures, retries, and successful routing inside the handler share the request span. Body polling is instrumented too, so stream errors after response headers retain the original ID.

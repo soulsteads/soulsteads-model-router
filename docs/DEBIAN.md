@@ -1,5 +1,7 @@
 # Debian package
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 Build an amd64 `.deb` from a Git checkout on Debian 13 or Ubuntu 24.04. Install
 `build-essential`, `binutils`, `pkg-config`, `cmake`, `libssl-dev`, `dpkg`,
 `python3` (3.11 or newer), and Rust 1.100.0 via `rustup`.

@@ -1,5 +1,7 @@
 # Rules and decision-model routing
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 Routing policies add **virtual model aliases** in front of existing managed local,
 Codex, and Copilot aliases. Existing aliases are unchanged when
 `routing_policies` is omitted. Policies do not host models or grant permissions.

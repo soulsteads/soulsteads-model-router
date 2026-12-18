@@ -1,5 +1,7 @@
 # Optional integrations
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 These integrations are not required for the [minimal setup](SETUP.md). They are
 not installed automatically, and their external binaries, model assets, and
 project versions need separate verification.

@@ -1,16 +1,10 @@
 # Soulsteads Model Router
 
-<p align="center">
-  <img src="assets/banner.svg" alt="Soulsteads Model Router" width="800" />
-</p>
+![Model Router — One endpoint for your models.](assets/masthead.svg)
 
-<p align="center">
-  <strong>Route OpenAI-compatible requests across your own inference servers through one endpoint.<br/>
-  <a href="docs/README.md">Documentation</a></strong><br/>
-  Route OpenAI-compatible requests across your own inference servers without overbooking them.
-</p>
+**[Setup](docs/SETUP.md) · [Routing](docs/ROUTING.md) · [All guides](docs/README.md)**
 
-<p align="center">
+<p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0" /></a>
   <a href="https://github.com/soulsteads/soulsteads-model-router/actions/workflows/rust.yml"><img src="https://github.com/soulsteads/soulsteads-model-router/actions/workflows/rust.yml/badge.svg?branch=main" alt="GitHub Actions checks" /></a>
   <a href="https://github.com/soulsteads/soulsteads-model-router/releases/latest"><img src="https://img.shields.io/github/v/release/soulsteads/soulsteads-model-router" alt="Latest GitHub release" /></a>

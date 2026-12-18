@@ -1,5 +1,7 @@
 # Compatibility and limits
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 Soulsteads Model Router exposes an OpenAI-compatible subset, not every OpenAI
 feature. Capabilities belong to the exact backend model, server version, and
 endpoint you have tested. A shared model-family name or a successful
