@@ -12,6 +12,29 @@ Set `SOULSTEADS_ROUTER_DASHBOARD_AUTH` to `key`, `password`, or `both` (default)
 
 Open `/dashboard` at the console's configured origin, enter the one-time setup code, and complete setup. If you choose key onboarding, the browser generates the key locally. Save it in your password manager, then select **I saved my key**. Only then does the browser send a verifier to the router. If you leave before confirming, you can start again with the same setup code. If the response is lost after confirmation, reload the page: if setup completed, sign in with your saved key. The router never receives the plaintext key during setup. The setup code cannot sign in, and the operator key cannot authorize inference. Sign in with the key or configured username/password to receive a browser session. The key can also authenticate a read-only request to the console listener's `/dashboard/status` using an `Authorization: Bearer` header.
 
+## Design a route without changing live traffic
+
+Open **Routing policies → Build a routing policy**. Give the new virtual alias a
+unique name and add optional rules in priority order. For example, route tool
+requests to a capable local alias, then choose **Ask a local decision model**
+for unmatched requests. Select a managed local chat alias as the decision model,
+check the local and cloud candidates, and describe when the extra cost of cloud
+is justified. Alternatively, select a fixed default or reject unmatched requests.
+Shadow mode serves the default for every request and never calls a decision model.
+
+The map highlights the simulated path for a new request. It does not send a
+prompt, predict the model's choice, check grants, or reserve capacity. A private
+text match can be indeterminate. The editor creates **new** policies over existing
+aliases; it does not edit physical servers or reconstruct redacted text rules.
+The draft survives a status refresh in this tab, not sign-out or page reload.
+
+**Download YAML** includes your guidance. Keep it private. Merge the alias into
+`routing_policies` in a candidate configuration (do not duplicate the top-level
+key). Check [routing permissions and limits](ROUTING.md): a workload needs the
+virtual alias, judge, targets and routes, and cloud requires separate opt-in.
+Run `soulsteads-router --check-config candidate.yaml` and review the result
+before a controlled restart. The dashboard cannot grant access or apply a draft.
+
 ## CLI onboarding without a browser
 
 On the router host, run the command as the user that owns the console state, while the console is running:

@@ -142,6 +142,11 @@ def main(browser: bool) -> None:
                     "  unassigned-chat: {context_limit: 512, capabilities: [text], routes: [{route: local, priority: 9, fallback_only: true}]}",
                     "  smart-large: {context_limit: 1024, capabilities: [text], routes: [{route: local, priority: 1}]}",
                     "  smart-small: {context_limit: 1024, capabilities: [text], routes: [{route: local, priority: 1}]}",
+                    "copilot:",
+                    "  enabled: true",
+                    "  auth_source: oauth_token_file",
+                    f"  oauth_token_file: {directory}/no-provider-key",
+                    "  models: [{alias: cloud-chat, model: fixture-private-model, endpoint: chat_completions}]",
                     "routing_policies:",
                     "  smart-chat:",
                     "    mode: active",
@@ -229,6 +234,11 @@ def main(browser: bool) -> None:
             metrics = row["server_metrics"]
             assert (metrics["status"], metrics["slots_total"], metrics["requests_running"]) == ("partial", 3, 1), metrics
             assert set(("routes", "requests_total", "rejects_total", "upstream_errors_total")) <= set(payload)
+            assert payload.get("routing_targets") == {
+                "local-chat": "local", "smart-small": "local", "smart-large": "local",
+                "unassigned-chat": "local", "cloud-chat": "copilot",
+            }, payload.get("routing_targets")
+            assert "fixture-private-model" not in json.dumps(payload["routing_targets"])
             policies = payload["routing_policies"]
             assert set(policies) == {"smart-chat"}, policies
             smart = policies["smart-chat"]
@@ -323,6 +333,15 @@ def main(browser: bool) -> None:
                     check=True,
                     timeout=60,
                 )
+                # Merge the downloaded entry into the synthetic policy and check it
+                # with the real parser, never reload it or contact a provider.
+                draft = (directory / "draft.yaml").read_text()
+                assert draft.startswith("routing_policies:\n")
+                candidate = directory / "candidate.yaml"
+                candidate.write_text(source + draft.removeprefix("routing_policies:\n"))
+                subprocess.run([str(BINARY), "--check-config", "./candidate.yaml"],
+                               cwd=directory, check=True, capture_output=True, timeout=10)
+                assert "my-router" not in json.loads(request(f"{base}/status", KEY)[2])["routing_policies"]
         finally:
             process.terminate()
             try:
