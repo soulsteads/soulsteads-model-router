@@ -77,7 +77,14 @@ def check_onboarding(binary, directory, inference_port, dashboard_port, operator
     code_file = state / "setup-code"
 
     with running():
-        assert b"data-first-run" in call("/dashboard")[2]
+        _, _, login_page = call("/dashboard")
+        assert b"data-first-run" in login_page
+        assert b'<link rel="icon" href="/favicon.png" type="image/png">' in login_page
+        assert b'<img src="/favicon.png" width="32" height="32" alt="">' in login_page
+        icon_status, icon_headers, icon_bytes = call("/favicon.png")
+        assert icon_status == 200 and icon_headers["Content-Type"] == "image/png"
+        assert icon_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+        assert call("/favicon.png", port=inference_port)[0] == 404
         assert state.stat().st_mode & 0o777 == 0o700
         assert code_file.stat().st_mode & 0o777 == 0o600
         code = code_file.read_text().strip()

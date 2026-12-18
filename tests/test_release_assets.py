@@ -1,6 +1,7 @@
 """Exercise the release workflow's publisher without contacting GitHub."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -11,10 +12,12 @@ import unittest
 
 
 ARCHIVE = "soulsteads-model-router-linux-x86_64.tar.gz"
+TAG = "v0.3.0"
+MAC_ARCHIVE = f"soulsteads-model-router-{TAG}-macos-arm64.tar.gz"
 MANIFEST = "SHA256SUMS"
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
-BUILD_SCRIPT = ROOT / "scripts/build-linux-bundle.sh"
+BUILD_SCRIPT = ROOT / "scripts/build-release-bundle.sh"
 
 
 def publisher_script():
@@ -34,11 +37,20 @@ class ReleaseAssetTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.dist = root / "dist"
         self.dist.mkdir()
-        self.archive = self.dist / ARCHIVE
-        self.manifest = self.dist / MANIFEST
-        self.archive.write_bytes(b"synthetic archive contents")
+        linux = self.dist / "linux"
+        macos = self.dist / "macos"
+        linux.mkdir()
+        macos.mkdir()
+        self.archive = linux / ARCHIVE
+        self.mac_archive = macos / MAC_ARCHIVE
+        self.manifest = linux / MANIFEST
+        self.mac_manifest = macos / MANIFEST
+        self.archive.write_bytes(b"synthetic Linux archive contents")
+        self.mac_archive.write_bytes(b"synthetic Mac archive contents")
         self.entry = self.checksum_entry(self.archive)
+        self.mac_entry = self.checksum_entry(self.mac_archive)
         self.manifest.write_bytes(self.entry)
+        self.mac_manifest.write_bytes(self.mac_entry)
 
         self.uploads = root / "uploads"
         self.uploads.touch()
@@ -49,17 +61,19 @@ class ReleaseAssetTests(unittest.TestCase):
             "HOME": str(root),
             "LC_ALL": "C",
             "RELEASE_ID": "1",
-            "RELEASE_TAG": "fixture",
+            "RELEASE_TAG": TAG,
             "GITHUB_REPOSITORY": "example/router",
             "GITHUB_SHA": "a" * 40,
             "UPLOAD_LOG": str(self.uploads),
+            "STUB_RELEASE": json.dumps({"tag_name": TAG, "draft": False}),
+            "STUB_ASSETS": "[[]]",
         }
         self.stub(stubs / "gh", """
             case "$*" in
               'api repos/example/router/releases/1')
-                printf '%s\\n' '{"tag_name":"fixture","draft":false}' ;;
+                printf '%s\\n' "$STUB_RELEASE" ;;
               'api --paginate --slurp repos/example/router/releases/1/assets?per_page=100')
-                printf '%s\\n' '[[]]' ;;
+                printf '%s\\n' "$STUB_ASSETS" ;;
               *) exit 2 ;;
             esac
         """)
@@ -105,25 +119,45 @@ class ReleaseAssetTests(unittest.TestCase):
         self.assertIn("scripts/build-linux-bundle.sh", WORKFLOW.read_text(encoding="utf-8"))
         workflow = BUILD_SCRIPT.read_text(encoding="utf-8")
         self.assertIn("--bin soulsteads-router", workflow)
-        self.assertIn('/release/soulsteads-router" "$RUNNER_TEMP/$bundle/soulsteads-router"', workflow)
+        self.assertIn('install -m 0755 "$binary" "$RUNNER_TEMP/$bundle/soulsteads-router"', workflow)
         self.assertIn('"$RUNNER_TEMP/$bundle/soulsteads-router" --check-config', workflow)
 
     def test_release_build_smoke_tests_the_service_installer(self):
         workflow = BUILD_SCRIPT.read_text(encoding="utf-8")
         self.assertIn("tests/service_install_validation.py --binary", workflow)
-        self.assertIn('$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/soulsteads-router', workflow)
+        self.assertIn('$CARGO_TARGET_DIR/$target/release/soulsteads-router', workflow)
 
     def test_uploads_only_the_archive_and_checksum_manifest(self):
         result, uploads = self.publish()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertCountEqual(uploads, [ARCHIVE, MANIFEST])
+        self.assertEqual(uploads, [ARCHIVE, MAC_ARCHIVE, MANIFEST])
+        self.assertEqual((self.dist / MANIFEST).read_bytes(), self.entry + self.mac_entry)
+
+    def test_resumes_after_an_identical_mac_archive_was_uploaded(self):
+        self.env["STUB_ASSETS"] = json.dumps([[
+            {"name": MAC_ARCHIVE, "state": "uploaded",
+             "digest": f"sha256:{hashlib.sha256(self.mac_archive.read_bytes()).hexdigest()}"}
+        ]])
+        result, uploads = self.publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(uploads, [ARCHIVE, MANIFEST])
+
+    def test_existing_mac_archive_with_different_bytes_prevents_all_uploads(self):
+        self.env["STUB_ASSETS"] = json.dumps([[
+            {"name": MAC_ARCHIVE, "state": "uploaded", "digest": "sha256:" + "0" * 64}
+        ]])
+        self.assert_no_uploads()
+
+    def test_immutable_release_prevents_all_uploads(self):
+        self.env["STUB_RELEASE"] = json.dumps({"tag_name": TAG, "draft": False, "immutable": True})
+        self.assert_no_uploads()
 
     def test_unlisted_file_prevents_every_upload(self):
-        (self.dist / "unexpected.txt").write_bytes(b"not a release asset")
+        (self.archive.parent / "unexpected.txt").write_bytes(b"not a release asset")
         self.assert_no_uploads()
 
     def test_hidden_file_prevents_every_upload(self):
-        (self.dist / ".unexpected").touch()
+        (self.mac_archive.parent / ".unexpected").touch()
         self.assert_no_uploads()
 
     def test_missing_archive_prevents_every_upload(self):
@@ -145,6 +179,27 @@ class ReleaseAssetTests(unittest.TestCase):
 
     def test_checksum_mismatch_prevents_every_upload(self):
         self.archive.write_bytes(b"different contents")
+        self.assert_no_uploads()
+
+
+    def test_missing_mac_archive_prevents_every_upload(self):
+        self.mac_archive.unlink()
+        self.assert_no_uploads()
+
+    def test_mac_checksum_mismatch_prevents_every_upload(self):
+        self.mac_archive.write_bytes(b"different Mac contents")
+        self.assert_no_uploads()
+
+    def test_other_version_of_mac_archive_prevents_every_upload(self):
+        wrong = self.mac_archive.with_name(MAC_ARCHIVE.replace(TAG, "v9.0.0"))
+        self.mac_archive.rename(wrong)
+        self.mac_manifest.write_bytes(self.checksum_entry(wrong))
+        self.assert_no_uploads()
+
+    def test_tag_moved_since_publication_prevents_upload(self):
+        self.stub(Path(self.env["PATH"].split(os.pathsep)[0]) / "git", """
+            printf '%s\\trefs/tags/%s\\n' 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' "$RELEASE_TAG"
+        """)
         self.assert_no_uploads()
 
 

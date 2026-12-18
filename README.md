@@ -110,9 +110,9 @@ Follow the **[setup guide](docs/SETUP.md)** to build, prepare private credential
 configure a backend, and make your first request. The
 [example policy](config/soulsteads-router.example.yaml) starts with one enabled text route;
 it needs your actual bind address, key path, model ID, and verified limits.
-The [v0.3.0 release](https://github.com/soulsteads/soulsteads-model-router/releases/tag/v0.3.0)
-also provides a Linux x86-64 binary archive and SHA-256 checksums. Run the model
-server separately.
+Download a prebuilt archive from [GitHub Releases](https://github.com/soulsteads/soulsteads-model-router/releases).
+Look for Linux x86-64 or Apple Silicon Mac, and use the accompanying `SHA256SUMS`
+to verify your download. Run the model server separately.
 
 ## Guides
 
@@ -123,25 +123,8 @@ server separately.
 - [Keys](docs/KEYS.md): verifier store, credential lifecycle, backup, and restore.
 - [Development](docs/DEVELOPMENT.md): tests, known fixture limitations, release checks.
 - [Migration](docs/MIGRATION.md): move an existing client safely, with rollback.
+- [Debian package](docs/DEBIAN.md): build and install the `.deb`.
 - [All documentation](docs/README.md): observability, advanced modes, and integrations.
-
-## Debian package
-
-Build an amd64 `.deb` from a Git checkout on Debian 13 or Ubuntu 24.04. Install
-`build-essential`, `binutils`, `pkg-config`, `cmake`, `libssl-dev`, `dpkg`,
-`python3` (3.11 or newer), and Rust 1.100.0 via `rustup`.
-Router packaging also needs `jq`, `openssl`, and `systemd-analyze` for offline checks.
-
-```sh
-scripts/build-deb.sh dist/debian
-```
-
-The package installs `soulsteads-router` under `/usr/bin` and preserves the release
-license and dependency notices. Install it with `sudo apt install ./dist/debian/*.deb`
-from the checkout. Installation does not create or start a service. A build
-reflects the build host’s library ABI; use one of the stated distributions for
-portable artifacts. The release workflow also builds a downloadable test `.deb`
-on pull requests or manual runs, without attaching it to a GitHub Release.
 
 ## License and release status
 

@@ -172,7 +172,7 @@ def main(browser: bool) -> None:
             assert 'type="password"' in text
             assert 'src="/assets/dashboard.js"' in text
             assert 'href="/assets/dashboard.css"' in text
-            assert '<link rel="icon" type="image/svg+xml" href="/favicon.svg">' in text
+            assert '<link rel="icon" type="image/png" href="/favicon.png">' in text
             assert KEY not in text
             assert "http://" not in text and "https://" not in text
             csp = headers.get("content-security-policy", "")
@@ -192,6 +192,13 @@ def main(browser: bool) -> None:
                 assert code == 200, (path, code, body)
                 assert content_type in headers.get("content-type", ""), headers
                 assert KEY not in body.decode()
+
+            assert '<img src="/favicon.png" width="32" height="32" alt="">' in text
+            code, headers, icon = request(f"{base}/favicon.png")
+            assert code == 200, code
+            assert headers.get("content-type") == "image/png"
+            assert headers.get("x-content-type-options") == "nosniff"
+            assert icon == (ROOT / "assets" / "favicon.png").read_bytes()
 
             code, headers, icon = request(f"{base}/favicon.svg")
             assert code == 200, code

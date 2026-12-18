@@ -518,7 +518,7 @@ impl ResponsesText {
                     }
                 }
             }
-            "response.completed" | "response.done" => {
+            "response.completed" | "response.incomplete" | "response.done" => {
                 let output = &event["response"]["output"];
                 // Configured tails may contain usage but no output snapshot.
                 if kind == "response.done" && output.is_null() {

@@ -50,8 +50,21 @@ try {
   await search.fill("UNASSIGNED");
   assert.match(await live.locator("#alias-catalog").innerText(), /unassigned-chat[\s\S]*Context limit\s+768[\s\S]*Fallback only/);
   assert.doesNotMatch(await live.locator("#alias-catalog").innerText(), /local-chat/);
-  await live.getByRole("button", { name: "Inspect local route" }).click();
+  const inspectLive = live.getByRole("button", { name: "Inspect local route" });
+  await inspectLive.focus();
+  await live.keyboard.press("Enter");
   const liveDetails = live.locator("#route-detail-content");
+  const liveHeading = liveDetails.getByRole("heading", { name: "local", exact: true });
+  assert.equal(await liveHeading.evaluate((node) => {
+    const rect = node.getBoundingClientRect();
+    return node === document.activeElement && rect.top >= 0 && rect.bottom <= innerHeight;
+  }), true, "Inspect both reveals the selected details and focuses the route heading");
+  await live.keyboard.press("Tab");
+  const backToRoute = live.getByRole("button", { name: "Back to selected route" });
+  assert.equal(await backToRoute.evaluate((node) => node === document.activeElement), true);
+  await live.keyboard.press("Enter");
+  assert.equal(await inspectLive.evaluate((node) => node === document.activeElement), true,
+    "The return action restores focus to the invoking route");
   assert.match(await liveDetails.innerText(), /0 active of 1 slots/);
   assert.match(await liveDetails.innerText(), /serving: success \(200\)/);
   assert.match(await liveDetails.innerText(), /Native backend telemetry[\s\S]*Partial[\s\S]*Backend slots\s+3[\s\S]*Running requests\s+1/);
@@ -155,13 +168,14 @@ try {
     await route.fulfill({ json: triageFixture, headers: { "cache-control": "no-store" } });
   });
   const icon = page.locator('link[rel="icon"]');
-  assert.equal(await icon.getAttribute("href"), "/favicon.svg");
+  assert.equal(await icon.getAttribute("href"), "/favicon.png");
   assert.equal(await icon.evaluate(async (link) => {
     const image = new Image();
     image.src = link.href;
     await image.decode();
-    return image.naturalWidth === 32 && image.naturalHeight === 32;
-  }), true, "dashboard favicon must decode at 32 × 32");
+    return image.naturalWidth === 96 && image.naturalHeight === 96;
+  }), true, "the canonical product tile must decode");
+  assert.equal(await page.locator(".sidebar-brand img").getAttribute("src"), "/favicon.png");
   assert(!seen.some(({ url }) => url.pathname === "/status"), "dashboard requested status before form submission");
   assert.equal(await page.locator("#operator-key").getAttribute("type"), "password");
   assert.equal(await page.locator("#connect-button").isEnabled(), true);
