@@ -324,7 +324,15 @@ pub(super) fn validate_tool_contract(
                 let call = call
                     .as_object()
                     .ok_or_else(|| tool_error("invalid assistant tool call"))?;
-                if call.len() != 3
+                // Some compatible providers include a tool-call index even
+                // in completed replies, and clients replay it verbatim.
+                let valid_fields = call.len() == 3
+                    || (call.len() == 4
+                        && call
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|index| index < 128));
+                if !valid_fields
                     || call.get("type").and_then(Value::as_str) != Some("function")
                     || !call
                         .get("id")
@@ -353,6 +361,23 @@ pub(super) fn validate_tool_contract(
         }
     }
     Ok(uses_tools)
+}
+
+// A validated completed assistant call has an ID and needs no
+// provider/stream ordering index when it is sent back as history.
+pub(super) fn strip_tool_call_history_indexes(request: &mut Value) {
+    for message in request
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            for call in calls.iter_mut().filter_map(Value::as_object_mut) {
+                call.remove("index");
+            }
+        }
+    }
 }
 
 // Keep Axum Response as the direct validation error contract.

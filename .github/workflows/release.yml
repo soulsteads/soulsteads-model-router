@@ -4,10 +4,19 @@ on:
   workflow_dispatch:
   release:
     types: [published]
+  push:
+    branches: [main]
+    # Warm the Apple Silicon release cache on main after dependency/workflow changes.
+    paths:
+      - .github/workflows/release.yml
+      - scripts/build-release-bundle.sh
+      - Cargo.toml
+      - Cargo.lock
   pull_request:
     paths:
       - .github/workflows/release.yml
       - scripts/build-linux-bundle.sh
+      - scripts/build-release-bundle.sh
       - scripts/build-deb.sh
       - scripts/package-deb.py
       - tests/test_debian_package.py
@@ -28,7 +37,8 @@ permissions:
 
 jobs:
   build:
-    name: Build and verify release assets
+    name: Build and verify Linux release assets
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
@@ -43,6 +53,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake libssl-dev
           rustup toolchain install 1.100.0 --profile minimal --target x86_64-unknown-linux-gnu
+      - name: Locate the existing Cargo target directory
+        id: cargo-target
+        run: |
+          target=$(realpath -m --relative-to "$GITHUB_WORKSPACE" "$RUNNER_TEMP/release-target")
+          printf 'directory=%s\n' "$target" >> "$GITHUB_OUTPUT"
+      - name: Cache compiled Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        continue-on-error: true
+        env:
+          RUSTUP_TOOLCHAIN: '1.100.0'
+        with:
+          prefix-key: router-release-v1
+          env-vars: CARGO CC CFLAGS CXX CMAKE RUST ImageOS
+          cache-bin: 'false'
+          key: x86_64-unknown-linux-gnu
+          workspaces: . -> ${{ steps.cargo-target.outputs.directory }}
+          save-if: ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
       - name: Build and package the production executable
         shell: bash
         run: |
@@ -81,10 +108,62 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  build-macos:
+    name: Build and verify macOS Apple Silicon release assets
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_STRIP: debuginfo
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Prepare native Rust toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-apple-darwin
+      - name: Cache compiled Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        continue-on-error: true
+        with:
+          prefix-key: router-release-macos-v1
+          key: aarch64-apple-darwin-release
+          env-vars: CARGO CC CFLAGS CXX CMAKE RUST ImageOS
+          cache-bin: 'false'
+          cache-workspace-crates: 'false'
+          save-if: ${{ ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+      - name: Build and smoke-test the macOS bundle
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          bundle=$(scripts/build-release-bundle.sh "$RUNNER_TEMP" aarch64-apple-darwin)
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            [[ "$bundle" == "soulsteads-model-router-${RELEASE_TAG}-macos-arm64" ]]
+          fi
+          lipo "$RUNNER_TEMP/$bundle/soulsteads-router" -verify_arch arm64
+          mkdir -p dist
+          COPYFILE_DISABLE=1 tar -czf "dist/$bundle.tar.gz" -C "$RUNNER_TEMP" "$bundle"
+          (
+            cd dist
+            shasum -a 256 "$bundle.tar.gz" > SHA256SUMS
+            shasum -a 256 -c SHA256SUMS
+          )
+      - name: Save verified macOS archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-arm64-release-assets
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
   publish:
     name: Attach assets to the published release
     if: github.event_name == 'release' && github.event.action == 'published'
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -95,7 +174,11 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-assets
-          path: dist
+          path: dist/linux
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: macos-arm64-release-assets
+          path: dist/macos
       - name: Verify and upload assets without replacing existing files
         working-directory: dist
         shell: bash
@@ -104,25 +187,28 @@ jobs:
           RELEASE_ID: ${{ github.event.release.id }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          archive=soulsteads-model-router-linux-x86_64.tar.gz
-          files=("$archive" SHA256SUMS)
-          shopt -s dotglob nullglob
-          entries=(*)
-          if [[ ${#entries[@]} -ne ${#files[@]} ]]; then
-            echo 'Expected exactly the release archive and SHA256SUMS.' >&2
-            exit 1
-          fi
-          for file in "${files[@]}"; do
-            if [[ ! -f "$file" || -L "$file" ]]; then
-              printf 'Expected a regular, non-symlink release asset: %s\n' "$file" >&2
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$ ]]
+          linux_archive=soulsteads-model-router-linux-x86_64.tar.gz
+          mac_archive="soulsteads-model-router-${RELEASE_TAG}-macos-arm64.tar.gz"
+          files=("$linux_archive" "$mac_archive" SHA256SUMS)
+
+          verify_platform() (
+            cd -- "$1"
+            archive=$2
+            shopt -s dotglob nullglob
+            entries=(*)
+            if [[ ${#entries[@]} -ne 2 || ! -f "$archive" || -L "$archive" || ! -f SHA256SUMS || -L SHA256SUMS ]]; then
+              echo 'Expected exactly one regular release archive and its checksum.' >&2
               exit 1
             fi
-          done
-          # Compare against the producer's exact single-record format; never read paths from the manifest.
-          if ! sha256sum -- "$archive" | cmp -s -- SHA256SUMS -; then
-            echo 'SHA256SUMS must contain exactly the matching checksum for the release archive.' >&2
-            exit 1
-          fi
+            # Compare exactly; never follow paths named inside an artifact manifest.
+            sha256sum -- "$archive" | cmp -s -- SHA256SUMS -
+          )
+          verify_platform linux "$linux_archive"
+          verify_platform macos "$mac_archive"
+          mv -- "linux/$linux_archive" "macos/$mac_archive" .
+          sha256sum -- "$linux_archive" "$mac_archive" > SHA256SUMS
+
           [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
           release=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")
           jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .draft == false' <<< "$release" > /dev/null

@@ -345,6 +345,7 @@ pub(super) async fn from_env(
         .route("/dashboard/logout", post(logout))
         .route("/dashboard/status", get(router_status))
         .route("/favicon.svg", get(dashboard::favicon))
+        .route("/favicon.png", get(dashboard::product_tile))
         .route("/assets/dashboard.css", get(dashboard::css))
         .route("/assets/dashboard.js", get(dashboard::javascript))
         .route("/assets/dashboard-login.js", get(dashboard::login_script))
