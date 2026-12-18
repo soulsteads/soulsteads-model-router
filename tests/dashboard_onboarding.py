@@ -113,14 +113,19 @@ def check_onboarding(binary, directory, inference_port, dashboard_port, operator
         draft_path = "/dashboard/routing/validate"
         original_policy = (directory / "policy.yaml").read_bytes()
         original_status = json.loads(body)
-        draft = {"alias": "draft-policy", "policy": {"default_target": "local-chat"}}
+        draft = {"intent": "create", "alias": "draft-policy", "policy": {"default_target": "local-chat"}}
         result, _, _ = post(draft_path, draft)
         assert result == 401, f"draft validation requires a browser session, got {result}"
         assert call(draft_path, method="POST", data=draft, headers={"Cookie": cookie})[0] == 403
         assert call(draft_path, method="POST", data=draft, port=inference_port)[0] == 404
+        collision = draft | {"alias": "smart-chat"}
+        result, _, rejected = post(draft_path, collision, cookie)
+        assert result == 422 and b"replacement draft" in rejected, (result, rejected)
         result, headers, validated = post(draft_path, draft, cookie)
         assert result == 200 and headers["Cache-Control"] == "no-store", (result, validated)
         assert json.loads(validated) == {"valid": True, "policy_sha256": original_status["audit"]["policy_sha256"]}
+        assert post(draft_path, collision | {"intent": "replace"}, cookie)[0] == 200
+        assert post(draft_path, draft | {"intent": "replace"}, cookie)[0] == 422
         assert original_status["routing_authoring"]["targets"] == {
             "fixture-cloud": "codex", "local-chat": "local", "smart-large": "local",
             "smart-small": "local", "unassigned-chat": "local",
