@@ -130,6 +130,7 @@ def main(browser: bool) -> None:
                     f"port: {port}",
                     "refresh_seconds: 3600",
                     "affinity_lease_seconds: 60",
+                    "codex: {enabled: false, alias: fixture-cloud}",
                     "credentials:",
                     f"  - {{name: operator, key_file: {key_path}, aliases: [local-chat, smart-chat, smart-large, smart-small], class: test, operator: true}}",
                     f"  - {{name: fixture-client, key_file: {client_path}, aliases: [local-chat, smart-chat, smart-large], class: test}}",
@@ -142,11 +143,6 @@ def main(browser: bool) -> None:
                     "  unassigned-chat: {context_limit: 512, capabilities: [text], routes: [{route: local, priority: 9, fallback_only: true}]}",
                     "  smart-large: {context_limit: 1024, capabilities: [text], routes: [{route: local, priority: 1}]}",
                     "  smart-small: {context_limit: 1024, capabilities: [text], routes: [{route: local, priority: 1}]}",
-                    "copilot:",
-                    "  enabled: true",
-                    "  auth_source: oauth_token_file",
-                    f"  oauth_token_file: {directory}/no-provider-key",
-                    "  models: [{alias: cloud-chat, model: fixture-private-model, endpoint: chat_completions}]",
                     "routing_policies:",
                     "  smart-chat:",
                     "    mode: active",
@@ -157,7 +153,7 @@ def main(browser: bool) -> None:
                     "      - {id: keyword-rule, target: smart-small, when: {user_text: {keywords: [fixture-keyword-marker]}}}",
                     "      - {id: regex-rule, target: smart-small, when: {user_text: {regex: fixture-regex-marker, case_sensitive: true}}}",
                     "    decision_model: local-chat",
-                    "    decision_targets: [smart-large, smart-small]",
+                    "    decision_targets: [smart-large, smart-small, fixture-cloud]",
                     "    decision_prompt: classify the request",
                     "",
                 ]
@@ -234,11 +230,6 @@ def main(browser: bool) -> None:
             metrics = row["server_metrics"]
             assert (metrics["status"], metrics["slots_total"], metrics["requests_running"]) == ("partial", 3, 1), metrics
             assert set(("routes", "requests_total", "rejects_total", "upstream_errors_total")) <= set(payload)
-            assert payload.get("routing_targets") == {
-                "local-chat": "local", "smart-small": "local", "smart-large": "local",
-                "unassigned-chat": "local", "cloud-chat": "copilot",
-            }, payload.get("routing_targets")
-            assert "fixture-private-model" not in json.dumps(payload["routing_targets"])
             policies = payload["routing_policies"]
             assert set(policies) == {"smart-chat"}, policies
             smart = policies["smart-chat"]
@@ -264,7 +255,7 @@ def main(browser: bool) -> None:
                               "tools": None, "image": None, "min_input_bytes": None, "max_input_bytes": None}},
                 ],
                 "decision_model": "local-chat",
-                "decision_targets": ["smart-large", "smart-small"],
+                "decision_targets": ["smart-large", "smart-small", "fixture-cloud"],
                 "decision_timeout_seconds": 10,
                 "decision_prompt_sha256": smart["projection"]["decision_prompt_sha256"],
                 "default_target": None,
@@ -273,6 +264,7 @@ def main(browser: bool) -> None:
             assert smart["projection"]["decision_prompt_sha256"] == hashlib.sha256(b"classify the request").hexdigest()
             assert re.fullmatch(r"[0-9a-f]{64}", smart["policy_sha256"])
             assert smart["targets"] == {
+                "fixture-cloud": {"kind": "codex", "endpoints": None, "routes": []},
                 "local-chat": {"kind": "local", "endpoints": ["chat"], "routes": ["local"]},
                 "smart-large": {"kind": "local", "endpoints": ["chat"], "routes": ["local"]},
                 "smart-small": {"kind": "local", "endpoints": ["chat"], "routes": ["local"]},
@@ -333,15 +325,6 @@ def main(browser: bool) -> None:
                     check=True,
                     timeout=60,
                 )
-                # Merge the downloaded entry into the synthetic policy and check it
-                # with the real parser, never reload it or contact a provider.
-                draft = (directory / "draft.yaml").read_text()
-                assert draft.startswith("routing_policies:\n")
-                candidate = directory / "candidate.yaml"
-                candidate.write_text(source + draft.removeprefix("routing_policies:\n"))
-                subprocess.run([str(BINARY), "--check-config", "./candidate.yaml"],
-                               cwd=directory, check=True, capture_output=True, timeout=10)
-                assert "my-router" not in json.loads(request(f"{base}/status", KEY)[2])["routing_policies"]
         finally:
             process.terminate()
             try:

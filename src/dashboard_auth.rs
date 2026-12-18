@@ -1,12 +1,12 @@
 //! Loopback-only operator UI. Sessions do not authorize the inference listener.
 use super::{
-    AppState, dashboard,
+    AppState, config, dashboard,
     dashboard_accounts::{Accounts, LoginError, digest, random_token},
     status,
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
@@ -269,10 +269,64 @@ async fn logout(State(console): State<Shared>, headers: HeaderMap) -> Response {
 }
 
 async fn router_status(State(console): State<Shared>, headers: HeaderMap) -> Response {
-    if !console.signed_in(&headers) && !status_key_valid(&console, &headers) {
+    let signed_in = console.signed_in(&headers);
+    if !signed_in && !status_key_valid(&console, &headers) {
         return problem(StatusCode::UNAUTHORIZED, "Sign in to view router status.");
     }
-    Json(status::status_payload(&console.app.current())).into_response()
+    let runtime = console.app.current();
+    let mut payload = status::status_payload(&runtime);
+    if signed_in {
+        let config = &runtime.policy.config;
+        let targets: std::collections::BTreeMap<_, _> = config
+            .aliases
+            .keys()
+            .chain(config.codex.alias.iter())
+            .chain(config.copilot.models.iter().map(|model| &model.alias))
+            .filter(|alias| config::concrete_routing_target(config, alias))
+            .map(|alias| (alias, crate::routing_plan::kind_of(config, alias)))
+            .collect();
+        payload["routing_authoring"] = json!({"targets": targets});
+    }
+    Json(payload).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoutingDraft {
+    alias: String,
+    policy: config::RoutingPolicy,
+}
+
+async fn validate_routing_draft(State(console): State<Shared>, request: Request) -> Response {
+    if !console.signed_in(request.headers()) {
+        return problem(
+            StatusCode::UNAUTHORIZED,
+            "Sign in to validate routing drafts.",
+        );
+    }
+    let Json(draft) = match Json::<RoutingDraft>::from_request(request, &console).await {
+        Ok(draft) => draft,
+        Err(error) if error.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return problem(StatusCode::PAYLOAD_TOO_LARGE, "Draft exceeds 256 KiB.");
+        }
+        Err(_) => {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Draft has an invalid field, value, or user-text regex.",
+            );
+        }
+    };
+    let runtime = console.app.current();
+    match config::validate_routing_draft(&runtime.policy.config, &draft.alias, &draft.policy) {
+        Ok(()) => {
+            Json(json!({"valid": true, "policy_sha256": runtime.policy_digest})).into_response()
+        }
+        Err(message) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": message})),
+        )
+            .into_response(),
+    }
 }
 
 pub(super) struct Enabled {
@@ -350,6 +404,10 @@ pub(super) async fn from_env(
         .route("/assets/dashboard.js", get(dashboard::javascript))
         .route("/assets/dashboard-login.js", get(dashboard::login_script))
         .layer(DefaultBodyLimit::max(4096))
+        .route(
+            "/dashboard/routing/validate",
+            post(validate_routing_draft).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
         .layer(middleware::from_fn_with_state(
             console.clone(),
             browser_boundary,

@@ -110,6 +110,36 @@ def check_onboarding(binary, directory, inference_port, dashboard_port, operator
         assert call("/v1/models", headers={"Cookie": cookie})[0] == 404
         assert call("/status", port=inference_port, headers={"Cookie": cookie})[0] == 401
         assert call("/status", port=inference_port, headers={"Authorization": f"Bearer {operator_key}"})[0] == 200
+        draft_path = "/dashboard/routing/validate"
+        original_policy = (directory / "policy.yaml").read_bytes()
+        original_status = json.loads(body)
+        draft = {"alias": "draft-policy", "policy": {"default_target": "local-chat"}}
+        result, _, _ = post(draft_path, draft)
+        assert result == 401, f"draft validation requires a browser session, got {result}"
+        assert call(draft_path, method="POST", data=draft, headers={"Cookie": cookie})[0] == 403
+        assert call(draft_path, method="POST", data=draft, port=inference_port)[0] == 404
+        result, headers, validated = post(draft_path, draft, cookie)
+        assert result == 200 and headers["Cache-Control"] == "no-store", (result, validated)
+        assert json.loads(validated) == {"valid": True, "policy_sha256": original_status["audit"]["policy_sha256"]}
+        assert original_status["routing_authoring"]["targets"] == {
+            "fixture-cloud": "codex", "local-chat": "local", "smart-large": "local",
+            "smart-small": "local", "unassigned-chat": "local",
+        }
+        assert post(draft_path, draft | {"alias": "local-chat"}, cookie)[0] == 422
+        assert post(draft_path, draft | {"policy": {"default_target": "smart-chat"}}, cookie)[0] == 422
+        decision = {"decision_model": "local-chat", "decision_targets": ["smart-small", "fixture-cloud"],
+                    "decision_prompt": "private draft guidance"}
+        assert post(draft_path, draft | {"policy": decision}, cookie)[0] == 200
+        assert post(draft_path, draft | {"policy": decision | {"decision_model": "fixture-cloud"}}, cookie)[0] == 422
+        assert post(draft_path, draft | {"policy": decision | {"decision_prompt": "x" * (256 * 1024)}}, cookie)[0] == 413
+        malformed = {"rules": [{"id": "invalid", "target": "local-chat", "when": {"user_text": {"regex": "["}}}]}
+        result, _, rejected = post(draft_path, draft | {"policy": malformed}, cookie)
+        assert result == 422 and b"regex" in rejected, (result, rejected)
+        assert post(draft_path, draft | {"cloud_allowed": True}, cookie)[0] == 422
+        updated_status = json.loads(call(status_path, headers={"Cookie": cookie})[2])
+        assert updated_status["routing_policies"] == original_status["routing_policies"]
+        assert "private draft guidance" not in json.dumps(updated_status)
+        assert (directory / "policy.yaml").read_bytes() == original_policy
         assert post("/dashboard/setup", setup)[0] == 409
         assert post("/dashboard/login", creds | {"password": "wrong fixture password"})[0] == 401
         assert call("/dashboard/logout", method="POST", headers={"Cookie": cookie})[0] == 403
@@ -156,3 +186,13 @@ def check_onboarding(binary, directory, inference_port, dashboard_port, operator
             code = (browser_state / "setup-code").read_text().strip()
             subprocess.run(["node", str(script), origin], cwd=directory, env=browser_env,
                            input=json.dumps(creds | {"code": code}), text=True, check=True, timeout=60)
+            fragment = (directory / "verified-draft.yaml").read_text()
+            assert fragment.startswith("routing_policies:\n")
+            original = (directory / "policy.yaml").read_text()
+            candidate = directory / "draft-candidate.yaml"
+            before, key, rest = original.partition("\nrouting_policies:\n")
+            assert key
+            candidate.write_text(before + key + fragment.removeprefix("routing_policies:\n") + rest)
+            subprocess.run([str(binary), "--check-config", "./draft-candidate.yaml"],
+                           cwd=directory, check=True, capture_output=True, timeout=10)
+            assert (directory / "policy.yaml").read_text() == original

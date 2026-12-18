@@ -12,29 +12,6 @@ Set `SOULSTEADS_ROUTER_DASHBOARD_AUTH` to `key`, `password`, or `both` (default)
 
 Open `/dashboard` at the console's configured origin, enter the one-time setup code, and complete setup. If you choose key onboarding, the browser generates the key locally. Save it in your password manager, then select **I saved my key**. Only then does the browser send a verifier to the router. If you leave before confirming, you can start again with the same setup code. If the response is lost after confirmation, reload the page: if setup completed, sign in with your saved key. The router never receives the plaintext key during setup. The setup code cannot sign in, and the operator key cannot authorize inference. Sign in with the key or configured username/password to receive a browser session. The key can also authenticate a read-only request to the console listener's `/dashboard/status` using an `Authorization: Bearer` header.
 
-## Design a route without changing live traffic
-
-Open **Routing policies → Build a routing policy**. Give the new virtual alias a
-unique name and add optional rules in priority order. For example, route tool
-requests to a capable local alias, then choose **Ask a local decision model**
-for unmatched requests. Select a managed local chat alias as the decision model,
-check the local and cloud candidates, and describe when the extra cost of cloud
-is justified. Alternatively, select a fixed default or reject unmatched requests.
-Shadow mode serves the default for every request and never calls a decision model.
-
-The map highlights the simulated path for a new request. It does not send a
-prompt, predict the model's choice, check grants, or reserve capacity. A private
-text match can be indeterminate. The editor creates **new** policies over existing
-aliases; it does not edit physical servers or reconstruct redacted text rules.
-The draft survives a status refresh in this tab, not sign-out or page reload.
-
-**Download YAML** includes your guidance. Keep it private. Merge the alias into
-`routing_policies` in a candidate configuration (do not duplicate the top-level
-key). Check [routing permissions and limits](ROUTING.md): a workload needs the
-virtual alias, judge, targets and routes, and cloud requires separate opt-in.
-Run `soulsteads-router --check-config candidate.yaml` and review the result
-before a controlled restart. The dashboard cannot grant access or apply a draft.
-
 ## CLI onboarding without a browser
 
 On the router host, run the command as the user that owns the console state, while the console is running:
@@ -45,11 +22,29 @@ soulsteads-router dashboard onboard PORT STATE_DIR/setup-code NEW_KEY_FILE
 
 Replace `PORT`, `STATE_DIR`, and `NEW_KEY_FILE` with your values. The command requires `key` or `both` mode and uses the same one-time setup state as the browser. It creates a new mode-0600 key file in a directory you own that is not group- or world-writable. It does not overwrite a file or print the key. It makes the output durable before submitting the verifier, so retain the private file if the HTTP outcome is uncertain. Verify it against the operator console before retrying. Transfer the key to your approved password manager; never put it in Git or chat.
 
+## Find the backend behind a model alias
+
+Open **Model aliases & endpoints** to see the configured local mappings: client-facing alias → router route → upstream model ID and physical API base URL. Search by alias, route, model ID, or address. Each route shows its priority and whether it is primary, fallback-only, or disabled for that alias. All routes for a matching alias remain visible so you can compare them. For a proxied route, the proxy endpoint is distinct from its configured physical route and endpoint. **Inspect route** shows the same mapping alongside the route's current health and probe results.
+
+These addresses are operator-only configuration, not client grants or proof that a request used an endpoint. Redacted diagnostics still omit them. Native cloud provider targets are shown by provider in routing policies; they do not resolve through this local route catalog.
+
+## Visualize and draft routing policies
+
+Open **Routing policies** to compare rules in order, with separate columns for each rule, its match conditions, and its target. Active policies show ordered rules, local judging (if enabled), and the default. Shadow policies serve the default and show rule matches only as advice. Local and cloud decision candidates appear in separate groups. These are configuration paths, not evidence that an individual credential can use a target or that a particular request ran there.
+
+Expand **Preview a request** to change the sample request's credential class, endpoint, size, and features. The preview highlights the configured path for that shape, or the serving baseline in shadow mode. It does not run a model or evaluate private text matches. When a private text condition makes an active path indeterminate, no path is highlighted. Expand **Access & policy details** to see the policy identity and which credentials have the virtual-alias grant. These are not target grants.
+
+In a signed-in operator console session, choose **New routing policy draft**, or **Start replacement draft** beside an existing policy. A replacement starts with only the alias; it does not copy existing rules, private text matchers, or judge guidance. Add and reorder rules, select targets from configured concrete aliases, and optionally select a managed local decision model, its candidate aliases, timeout, and guidance. A draft does not create backend connections or credentials.
+
+A configuration change invalidates earlier validation. If a selected alias changes provider, review the new provider and confirm it before validating again.
+
+Use **Preview draft** to inspect the draft's rule order and test a request shape without sending it to the router. **Validate draft** checks the definition against the current router configuration. It does not run a judge or a provider, prove reachability or model quality, or change the router. After validation, copy the JSON fragment or select **Download YAML**. Merge the single entry into `routing_policies` in your YAML policy rather than adding a second key or replacing the whole mapping. Review the [routing and cloud grant rules](ROUTING.md), run `soulsteads-router --check-config CONFIG.yaml`, and use your normal controlled restart to apply it. Drafts are kept only in the current page; save the fragment before closing or reloading it. Treat it as private if you entered private matchers or guidance.
+
 ## Private HTTPS or SSH access
 
 For a private TLS reverse proxy, set `SOULSTEADS_ROUTER_DASHBOARD_ORIGIN` to its exact canonical HTTPS origin (for example `https://router.example.internal`, without a trailing slash). Use the same setting for the host-local onboarding CLI. The console stays on loopback, validates the actual `Host` and, for writes, `Origin` headers, and issues `Secure`, `HttpOnly`, `SameSite=Strict` cookies. Do not expose this listener directly or enable access from public networks.
 
-Restrict access at the proxy to the intended private network. Preserve the configured `Host` and forward the **client's** `Origin` unchanged; do not synthesize it from the proxy configuration. Forward only the console routes (`/`, `/dashboard`, `/dashboard/auth-options`, `/dashboard/setup`, `/dashboard/setup/key`, `/dashboard/login`, `/dashboard/login/key`, `/dashboard/logout`, `/dashboard/status`) and its dashboard CSS, JavaScript, and favicon. Do not proxy inference routes to the console or leave alternate static versions of its login assets in front of it. Disable caching and do not log credential headers, bodies, or setup responses. The inference listener and the legacy inference registry are not changed by these settings.
+Restrict access at the proxy to the intended private network. Preserve the configured `Host` and forward the **client's** `Origin` unchanged; do not synthesize it from the proxy configuration. Forward only the console routes (`/`, `/dashboard`, `/dashboard/auth-options`, `/dashboard/setup`, `/dashboard/setup/key`, `/dashboard/login`, `/dashboard/login/key`, `/dashboard/logout`, `/dashboard/status`, `/dashboard/routing/validate`) and its dashboard CSS, JavaScript, and favicon. Do not proxy inference routes to the console or leave alternate static versions of its login assets in front of it. Disable caching and do not log credential headers, bodies, or setup responses. The inference listener and the legacy inference registry are not changed by these settings.
 
 Without a private HTTPS proxy, leave the origin unset and use SSH local port forwarding instead:
 
