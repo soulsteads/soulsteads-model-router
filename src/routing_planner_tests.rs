@@ -598,7 +598,11 @@ fn routing_additions_policy_hash_scope_mode_version_text_and_reload_identity() {
                 rule.id = "another".into();
                 policy.rules.insert(0, rule);
             }
-            _ => policy.decision_prompt = "synthetic guidance".into(),
+            _ => {
+                policy.decision_model = Some("judge".into());
+                policy.decision_targets = vec!["small".into()];
+                policy.decision_prompt = "synthetic guidance".into();
+            }
         }
         assert_ne!(
             original,
@@ -618,8 +622,9 @@ fn routing_additions_policy_hash_scope_mode_version_text_and_reload_identity() {
             tokenizers: HashMap::new(),
             key_snapshot: None,
         };
-        assert!(
-            validate_reload(&as_policy(config.clone()), &as_policy(changed)).is_err(),
+        assert_eq!(
+            validate_reload(&as_policy(config.clone()), &as_policy(changed)).is_ok(),
+            edit != "mode",
             "{edit}"
         );
     }

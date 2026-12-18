@@ -304,11 +304,46 @@ def main(browser: bool) -> None:
             assert reloaded["alias_catalog"]["unassigned-chat"]["context_limit"] == 768
             assert reloaded["audit"]["policy_generation"] == generation + 1
             assert reloaded["audit"]["policy_sha256"] != payload["audit"]["policy_sha256"]
+            # Exercise the private reload socket, not just the configuration parser.
+            # Reload only the routing policy, then roll back without a restart.
+            catalog = policy.read_text()
+
+            def reload_snapshot(text, accepted=True):
+                policy.write_text(text)
+                result = subprocess.run([str(BINARY), "reload", "./policy.yaml"], cwd=directory,
+                                        capture_output=True, timeout=10)
+                assert (result.returncode == 0) == accepted, result.stderr
+                if not accepted:
+                    assert b"running generation unchanged" in result.stderr
+                assert process.poll() is None
+                # Inspect the same running generation over the private socket. Extra
+                # HTTP polls would consume the operator's shared rate budget.
+                status = subprocess.run([str(BINARY), "status", "./policy.yaml", "--json"],
+                                        cwd=directory, check=True, capture_output=True, timeout=10)
+                return json.loads(status.stdout)
+
+            revised = catalog.replace("classify the request", "new private guidance").replace(
+                "decision_targets: [smart-large, smart-small, fixture-cloud]", "decision_targets: [smart-large, fixture-cloud]")
+            activated = reload_snapshot(revised)
+            assert activated["audit"]["policy_generation"] == generation + 2
+            assert activated["audit"]["policy_sha256"] != reloaded["audit"]["policy_sha256"]
+            active = activated["routing_policies"]["smart-chat"]
+            assert active["projection"]["decision_targets"] == ["smart-large", "fixture-cloud"]
+            assert active["policy_sha256"] != smart["policy_sha256"]
+            assert "new private guidance" not in json.dumps(activated)
+            assert active["credential_grants"] == smart["credential_grants"]
+            rejected = reload_snapshot(source, accepted=False)  # mixing catalog and routing changes
+            assert rejected["audit"]["policy_generation"] == generation + 2
+            assert rejected["routing_policies"] == activated["routing_policies"]
+            restored = reload_snapshot(catalog)
+            assert restored["audit"]["policy_generation"] == generation + 3
+            assert restored["audit"]["policy_sha256"] == reloaded["audit"]["policy_sha256"]
+            assert restored["routing_policies"] == policies
             policy.write_text(source.replace("safe_concurrency: 1", "safe_concurrency: 2"))
             refused = subprocess.run([str(BINARY), "reload", "./policy.yaml"], cwd=directory, capture_output=True, timeout=10)
             assert refused.returncode != 0 and b"running generation unchanged" in refused.stderr, refused.stderr
             unchanged = json.loads(request(f"{base}/status", KEY)[2])
-            assert unchanged["audit"]["policy_generation"] == generation + 1
+            assert unchanged["audit"]["policy_generation"] == generation + 3
             assert unchanged["alias_catalog"] == reloaded["alias_catalog"]
 
             if browser:
@@ -325,6 +360,7 @@ def main(browser: bool) -> None:
                     check=True,
                     timeout=60,
                 )
+            policy.write_text(source)
         finally:
             process.terminate()
             try:

@@ -38,13 +38,40 @@ In a signed-in operator console session, choose **New routing policy draft**, or
 
 A new draft cannot replace an existing virtual alias. Use **Start replacement draft** for that alias instead. A configuration change invalidates earlier validation. If a selected alias changes provider, review the new provider and confirm it before validating again.
 
-Use **Preview draft** to inspect the draft's rule order and test a request shape without sending it to the router. **Validate draft** checks the definition against the current router configuration. It does not run a judge or a provider, prove reachability or model quality, or change the router. After validation, copy the JSON fragment or select **Download YAML**. Merge the single entry into `routing_policies` in your YAML policy rather than adding a second key or replacing the whole mapping. Review the [routing and cloud grant rules](ROUTING.md), run `soulsteads-router --check-config CONFIG.yaml`, and use your normal controlled restart to apply it. Drafts are kept only in the current page; save the fragment before closing or reloading it. Treat it as private if you entered private matchers or guidance.
+Use **Preview draft** to inspect the draft's rule order and test a request shape without sending it to the router. **Validate draft** checks the definition against the current router configuration. It does not run a judge or a provider, prove reachability or model quality, or change the router. After validation, copy the JSON fragment or select **Download YAML**. Merge the single entry into `routing_policies` in your YAML policy rather than adding a second key or replacing the whole mapping. Review the [routing and cloud grant rules](ROUTING.md), run `soulsteads-router --check-config CONFIG.yaml`, and use [local reload](OPERATIONS.md#reload-policy-or-restart-safely) for routing-only changes, or a controlled restart for changes outside reload limits. Drafts are kept only in the current page; save the fragment before closing or reloading it. Treat it as private if you entered private matchers or guidance.
+
+## Review and activate staged routing changes
+
+The service owner can enable `SOULSTEADS_ROUTER_DASHBOARD_ROUTING_RELOAD=1`
+when starting the account console. Leave it unset or `0` for read-only operation.
+This grants **every signed-in account session** the ability to activate already
+staged routing changes. Use only on a trusted operator origin. Status bearer
+requests and the legacy inference dashboard cannot do this.
+
+1. Keep a private copy of the current file. Stage the validated change at the
+   service's existing config path (regular file, not a symlink, up to 4 MiB).
+   The disk file is also the next startup configuration, even if you never
+   activate it. Avoid concurrent file edits. Do not stage unreviewed changes.
+2. In **Routing policies**, select **Review staged changes**. Compare the active
+   and staged maps. Review private text rules and decision guidance in the file;
+   these stay redacted. This validates configuration, not backend readiness,
+   per-request authorization or model quality. No inference request is sent.
+3. Choose **Activate reviewed changes** within two minutes. Only the latest
+   review is valid, in the same session, for the reviewed file bytes, live
+   generation and authentication state. The page checks the new generation and
+   policy hash against fresh status. On an uncertain result, refresh and check
+   before retrying. No automatic retry or service restart occurs.
+4. For rollback, stage the backup and repeat review and activation, subject to
+   the [same reload limits](OPERATIONS.md#reload-policy-or-restart-safely).
+   Dismissing a review or a failed reload does **not** restore the file.
 
 ## Private HTTPS or SSH access
 
 For a private TLS reverse proxy, set `SOULSTEADS_ROUTER_DASHBOARD_ORIGIN` to its exact canonical HTTPS origin (for example `https://router.example.internal`, without a trailing slash). Use the same setting for the host-local onboarding CLI. The console stays on loopback, validates the actual `Host` and, for writes, `Origin` headers, and issues `Secure`, `HttpOnly`, `SameSite=Strict` cookies. Do not expose this listener directly or enable access from public networks.
 
 Restrict access at the proxy to the intended private network. Preserve the configured `Host` and forward the **client's** `Origin` unchanged; do not synthesize it from the proxy configuration. Forward only the console routes (`/`, `/dashboard`, `/dashboard/auth-options`, `/dashboard/setup`, `/dashboard/setup/key`, `/dashboard/login`, `/dashboard/login/key`, `/dashboard/logout`, `/dashboard/status`, `/dashboard/routing/validate`) and its dashboard CSS, JavaScript, and favicon. Do not proxy inference routes to the console or leave alternate static versions of its login assets in front of it. Disable caching and do not log credential headers, bodies, or setup responses. The inference listener and the legacy inference registry are not changed by these settings.
+
+**Optional routing reload:** Only if `SOULSTEADS_ROUTER_DASHBOARD_ROUTING_RELOAD=1` is enabled and remote activation is intended, also forward exactly `POST /dashboard/routing/reload` for both review and activation. Preserve the session cookie, `Host` and original `Origin` as above. Do not log request or response bodies, retry activation automatically, or allow a wildcard under `/dashboard/routing/`. Otherwise keep this endpoint blocked.
 
 Without a private HTTPS proxy, leave the origin unset and use SSH local port forwarding instead:
 
