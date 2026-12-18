@@ -2459,6 +2459,117 @@ fn response_tool_identity_is_continuable() {
 }
 
 #[tokio::test]
+async fn managed_responses_stream_requires_consistent_final_text() {
+    let actual = "The notebook inventory is ready.";
+    let wrong = "The notebook inventory is unavailable.";
+    let item = |text| {
+        json!({"id":"msg_inventory","type":"message","role":"assistant",
+        "status":"completed","content":[{"type":"output_text","text":text}]})
+    };
+    for (scenario, valid) in [
+        ("matching", true),
+        ("final-only", true),
+        ("text-done", false),
+        ("part-done", false),
+        ("item-done", false),
+        ("completed", false),
+        ("missing-completed-text", false),
+        ("matching-incomplete", true),
+        ("missing-incomplete-text", true),
+        ("contradictory-incomplete", false),
+    ] {
+        let text = |stage| if scenario == stage { wrong } else { actual };
+        let incomplete = matches!(
+            scenario,
+            "matching-incomplete" | "missing-incomplete-text" | "contradictory-incomplete"
+        );
+        let (terminal, status) = if incomplete {
+            ("response.incomplete", "incomplete")
+        } else {
+            ("response.completed", "completed")
+        };
+        let output = match scenario {
+            "missing-completed-text" | "missing-incomplete-text" => json!([]),
+            "contradictory-incomplete" => json!([item(wrong)]),
+            _ => json!([item(text("completed"))]),
+        };
+        let mut response = json!({"id":"resp_fixture","object":"response","model":"fixture",
+            "status":status,"output":output});
+        if incomplete {
+            response["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        }
+        let mut frames = vec![
+            json!({"type":"response.created","response":{"id":"resp_fixture","object":"response","model":"fixture"}}),
+        ];
+        if scenario != "final-only" {
+            for delta in ["The notebook inventory is ", "ready."] {
+                frames.push(
+                    json!({"type":"response.output_text.delta","item_id":"msg_inventory",
+                    "output_index":0,"content_index":0,"delta":delta}),
+                );
+            }
+        }
+        frames.extend([
+            json!({"type":"response.output_text.done","item_id":"msg_inventory",
+                "output_index":0,"content_index":0,"text":text("text-done")}),
+            json!({"type":"response.content_part.done","item_id":"msg_inventory",
+                "output_index":0,"content_index":0,"part":{"type":"output_text","text":text("part-done")}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":item(text("item-done"))}),
+            json!({"type":terminal,"response":response}),
+        ]);
+        let wire: String = frames
+            .iter()
+            .map(|frame| format!("data: {frame}\n\n"))
+            .collect();
+        let routes =
+            [mock_http(StatusCode::OK, "text/event-stream", Bytes::from(wire), true).await];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let reply = invoke(
+            runtime.clone(),
+            headers,
+            "responses",
+            json!({"input":"Check a notebook inventory.","stream":true,"store":false}),
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let mut body = reply.into_body().into_data_stream();
+        let mut visible = Vec::new();
+        let mut failures = 0;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+        {
+            match chunk {
+                Ok(bytes) => visible.extend_from_slice(&bytes),
+                Err(_) => failures += 1,
+            }
+        }
+        let visible = String::from_utf8(visible).unwrap();
+        assert!(!visible.contains(wrong), "{scenario}: {visible}");
+        assert_eq!(visible.contains(terminal), valid, "{scenario}: {visible}");
+        if scenario != "final-only" {
+            assert!(visible.contains("The notebook inventory is "));
+        }
+        assert_eq!(failures, usize::from(!valid), "{scenario}");
+        assert_eq!(
+            runtime.route_completions[0].load(Ordering::Relaxed),
+            u64::from(valid),
+            "{scenario}"
+        );
+        assert_eq!(
+            runtime.upstream_errors.load(Ordering::Relaxed),
+            u64::from(!valid),
+            "{scenario}"
+        );
+        assert_eq!(
+            routes[0].calls.load(Ordering::Relaxed),
+            1,
+            "The stream must not retry"
+        );
+    }
+}
+
+#[tokio::test]
 async fn managed_responses_stream_keeps_one_response_id() {
     let original = "resp_fixture_original";
     let changed = "resp_fixture_changed";

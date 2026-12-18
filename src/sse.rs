@@ -417,6 +417,133 @@ fn valid_chat_chunk(payload: &Value, model: &str) -> bool {
 struct ResponseStreamState {
     id: Option<String>,
     saw_completed: bool,
+    text: ResponsesText,
+}
+
+const MAX_RESPONSE_TEXT_PARTS: usize = 512;
+
+#[derive(Default)]
+struct TextPart {
+    appended: Option<Sha256>,
+    final_text: Option<[u8; 32]>,
+}
+
+impl TextPart {
+    fn append(&mut self, text: &str) -> Result<(), &'static str> {
+        if self.final_text.is_some() {
+            return Err("Responses text delta after finalization");
+        }
+        self.appended.get_or_insert_with(Sha256::new).update(text);
+        Ok(())
+    }
+
+    fn matches(&self, digest: [u8; 32]) -> Result<(), &'static str> {
+        if self.final_text.is_some_and(|previous| previous != digest)
+            || self.appended.as_ref().is_some_and(|state| {
+                let appended: [u8; 32] = state.clone().finalize().into();
+                appended != digest
+            })
+        {
+            return Err("Conflicting Responses final text");
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, text: &str) -> Result<(), &'static str> {
+        let digest = Sha256::digest(text).into();
+        self.matches(digest)?;
+        self.final_text = Some(digest);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct ResponsesText {
+    // The coordinates of output text are stable across an item's deltas and
+    // snapshots. Hash the accumulated text instead of retaining a second copy.
+    parts: std::collections::BTreeMap<(usize, usize), TextPart>,
+}
+
+impl ResponsesText {
+    fn index(event: &Value, name: &str) -> Option<usize> {
+        usize::try_from(event.get(name)?.as_u64()?).ok()
+    }
+
+    fn output_text(part: &Value) -> Option<&str> {
+        (part["type"] == "output_text")
+            .then(|| part["text"].as_str())
+            .flatten()
+    }
+
+    fn part(&mut self, key: (usize, usize)) -> Result<&mut TextPart, &'static str> {
+        if self.parts.len() >= MAX_RESPONSE_TEXT_PARTS && !self.parts.contains_key(&key) {
+            return Err("Too many indexed Responses text parts");
+        }
+        Ok(self.parts.entry(key).or_default())
+    }
+
+    fn observe(&mut self, kind: &str, event: &Value) -> Result<(), &'static str> {
+        let output = Self::index(event, "output_index");
+        let part = output.zip(Self::index(event, "content_index"));
+        match kind {
+            "response.output_text.delta" | "response.content_part.added" => {
+                let text = if kind == "response.output_text.delta" {
+                    event["delta"].as_str()
+                } else {
+                    Self::output_text(&event["part"])
+                };
+                if let (Some(key), Some(text)) = (part, text.filter(|text| !text.is_empty())) {
+                    self.part(key)?.append(text)?;
+                }
+            }
+            "response.output_text.done" | "response.content_part.done" => {
+                let text = if kind == "response.output_text.done" {
+                    event["text"].as_str()
+                } else {
+                    Self::output_text(&event["part"])
+                };
+                if let (Some(key), Some(text)) = (part, text) {
+                    self.part(key)?.finish(text)?;
+                }
+            }
+            "response.output_item.done" => {
+                if event["item"]["type"] == "message"
+                    && let (Some(output), Some(content)) =
+                        (output, event["item"]["content"].as_array())
+                {
+                    for (index, part) in content.iter().enumerate() {
+                        if let Some(text) = Self::output_text(part) {
+                            self.part((output, index))?.finish(text)?;
+                        }
+                    }
+                }
+            }
+            "response.completed" | "response.incomplete" | "response.done" => {
+                let output = &event["response"]["output"];
+                // Configured tails may contain usage but no output snapshot.
+                if kind == "response.done" && output.is_null() {
+                    return Ok(());
+                }
+                for (&(item, part), observed) in &self.parts {
+                    let text = output
+                        .get(item)
+                        .filter(|item| item["type"] == "message")
+                        .and_then(|item| item.get("content"))
+                        .and_then(|content| content.get(part))
+                        .and_then(Self::output_text);
+                    if let Some(text) = text {
+                        observed.matches(Sha256::digest(text).into())?;
+                    } else if kind == "response.completed" && observed.final_text.is_some() {
+                        return Err("Missing finalized Responses text");
+                    }
+                    // Preserve compact streams that emit indexed deltas but
+                    // never explicitly finalize the part outside the terminal.
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 fn normalize_event(
@@ -531,6 +658,7 @@ fn normalize_event(
         if value.get("delta").is_some_and(|delta| !delta.is_string()) {
             return Err("Invalid Responses delta");
         }
+        response_state.text.observe(&kind, &value)?;
     } else {
         if !valid_chat_chunk(&value, model) {
             return Err("Invalid chat chunk");
