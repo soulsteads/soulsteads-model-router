@@ -1,5 +1,279 @@
 use super::*;
 
+async fn wait_for_upstream_release(runtime: &Runtime) {
+    let permit = tokio::time::timeout(Duration::from_secs(5), runtime.semaphores[0].acquire())
+        .await
+        .expect("upstream drain must be bounded")
+        .expect("route semaphore must stay open");
+    drop(permit);
+}
+
+async fn assert_local_capacity_quarantined(runtime: &Runtime) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while runtime.local_capacity_quarantine.count(0) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the local transport must settle in quarantine");
+    assert_eq!(runtime.local_capacity_quarantine.count(0), 1);
+    assert_eq!(runtime.semaphores[0].available_permits(), 0);
+}
+
+// A local backend can continue to generate after the downstream client vanishes.
+// Keep the upstream response open until the fixture explicitly finishes it.
+async fn local_disconnect_keeps_capacity(streaming: bool, first_output_timeout: bool) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicU64::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let reply = |content| json!({"model":"fixture","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":content}}]});
+    let primary_reply = reply("primary");
+    let backend = {
+        let (calls, started, finish, primary_reply) = (
+            calls.clone(),
+            started.clone(),
+            finish.clone(),
+            primary_reply.clone(),
+        );
+        axum::Router::new().fallback(axum::routing::post(move || {
+            let (calls, started, finish, primary_reply) =
+                (calls.clone(), started.clone(), finish.clone(), primary_reply.clone());
+            async move {
+                if calls.fetch_add(1, Ordering::Relaxed) != 0 {
+                    return axum::response::IntoResponse::into_response(axum::Json(primary_reply));
+                }
+                started.notify_one();
+                if !streaming || first_output_timeout {
+                    finish.notified().await;
+                    return axum::response::IntoResponse::into_response(axum::Json(primary_reply));
+                }
+                let body = Body::from_stream(async_stream::stream! {
+                    yield Ok::<_, std::io::Error>(Bytes::from_static(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"start\"},\"finish_reason\":null}]}\n\n"));
+                    finish.notified().await;
+                    yield Ok(Bytes::from_static(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+                });
+                axum::response::IntoResponse::into_response(([(header::CONTENT_TYPE,"text/event-stream")],body))
+            }
+        }))
+    };
+    let routes = [
+        MockRoute {
+            address,
+            task: tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() }),
+            calls,
+        },
+        mock_route(reply("fallback")).await,
+    ];
+    let policy = if first_output_timeout {
+        json!({"class_timeout_budgets":{"test":{"attempt_seconds":2,"total_seconds":2,"min_retry_seconds":2,"first_output_seconds":1}}})
+    } else {
+        json!({})
+    };
+    let (_dir, runtime, headers) = fixture_with_policy(&routes, "chat", policy);
+    let class = runtime.auth.read().unwrap().credentials["fixture"]
+        .class_semaphore
+        .clone();
+    let idle_class_capacity = class.available_permits();
+    let first = tokio::spawn(invoke(
+        runtime.clone(),
+        headers.clone(),
+        "chat",
+        json!({"stream":streaming}),
+    ));
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    if first_output_timeout {
+        let response = first.await.unwrap();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    } else if streaming {
+        use futures_util::StreamExt;
+        let mut body = first.await.unwrap().into_body().into_data_stream();
+        let chunk = tokio::time::timeout(Duration::from_secs(2), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&chunk).contains("start"));
+        drop(body);
+    } else {
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+    }
+    assert_eq!(
+        runtime.semaphores[0].available_permits(),
+        0,
+        "client disconnect must not free a busy backend slot"
+    );
+    assert_eq!(class.available_permits(), idle_class_capacity - 1);
+    let next = invoke(runtime.clone(), headers.clone(), "chat", json!({})).await;
+    assert_eq!(next.status(), StatusCode::OK);
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+    assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+    finish.notify_one();
+    let permit = tokio::time::timeout(Duration::from_secs(2), runtime.semaphores[0].acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(permit);
+    assert_eq!(class.available_permits(), idle_class_capacity);
+    let next = invoke(runtime, headers, "chat", json!({})).await;
+    assert_eq!(next.status(), StatusCode::OK);
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn local_stream_disconnect_keeps_capacity_until_upstream_finishes() {
+    local_disconnect_keeps_capacity(true, false).await;
+}
+
+#[tokio::test]
+async fn local_nonstream_disconnect_keeps_capacity_until_upstream_finishes() {
+    local_disconnect_keeps_capacity(false, false).await;
+}
+
+#[tokio::test]
+async fn local_first_output_timeout_keeps_capacity_until_upstream_finishes() {
+    local_disconnect_keeps_capacity(true, true).await;
+}
+
+async fn local_hard_transport_timeout_does_not_free_unconfirmed_slot(streaming: bool) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicU64::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let backend = {
+        let (calls, started, finish) = (calls.clone(), started.clone(), finish.clone());
+        axum::Router::new().fallback(axum::routing::post(move || {
+            let (calls, started, finish) = (calls.clone(), started.clone(), finish.clone());
+            async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                started.notify_one();
+                if !streaming {
+                    finish.notified().await;
+                    return axum::response::IntoResponse::into_response(axum::Json(json!({
+                        "model":"fixture","choices":[managed_contract_choice(0,"late")]
+                    })));
+                }
+                let body = Body::from_stream(async_stream::stream! {
+                    yield Ok::<_, std::io::Error>(Bytes::from_static(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"start\"},\"finish_reason\":null}]}\n\n"));
+                    finish.notified().await;
+                });
+                axum::response::IntoResponse::into_response(([(header::CONTENT_TYPE,"text/event-stream")],body))
+            }
+        }))
+    };
+    let routes = [
+        MockRoute {
+            address,
+            task: tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() }),
+            calls,
+        },
+        mock_route(json!({"model":"fixture","choices":[managed_contract_choice(0,"fallback")]}))
+            .await,
+    ];
+    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let class = runtime.auth.read().unwrap().credentials["fixture"]
+        .class_semaphore
+        .clone();
+    let full_class = class.available_permits();
+    let request = tokio::spawn(invoke(
+        runtime.clone(),
+        headers.clone(),
+        "chat",
+        json!({"stream":streaming}),
+    ));
+    tokio::time::timeout(Duration::from_secs(1), started.notified())
+        .await
+        .unwrap();
+    if streaming {
+        use futures_util::StreamExt;
+        let mut body = tokio::time::timeout(Duration::from_secs(1), request)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_body()
+            .into_data_stream();
+        assert!(body.next().await.unwrap().is_ok());
+        drop(body);
+    } else {
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+    }
+    // Cross the real two-second reqwest deadline, not just a caller/output timeout.
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while class.available_permits() != full_class {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the detached HTTP exchange should have ended at the hard timeout");
+    assert_eq!(
+        runtime.semaphores[0].available_permits(),
+        0,
+        "transport timeout is not evidence that the backend stopped"
+    );
+    let report = status_payload(&runtime);
+    assert_eq!(report["routes"]["route-0"]["quarantined"], 1);
+    assert_eq!(report["routes"]["route-0"]["active"], 1);
+    let reloaded = make_runtime(
+        config::load(&_dir.path().join("config.json")).unwrap(),
+        Some(&runtime),
+    )
+    .unwrap();
+    assert_eq!(
+        status_payload(&reloaded)["routes"]["route-0"]["quarantined"],
+        1
+    );
+    assert_eq!(reloaded.semaphores[0].available_permits(), 0);
+    let response = invoke(reloaded, headers, "chat", json!({})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+    assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+    finish.notify_one();
+}
+
+#[tokio::test]
+async fn local_nonstream_transport_timeout_does_not_free_unconfirmed_slot() {
+    local_hard_transport_timeout_does_not_free_unconfirmed_slot(false).await;
+}
+
+#[tokio::test]
+async fn local_stream_transport_timeout_does_not_free_unconfirmed_slot() {
+    local_hard_transport_timeout_does_not_free_unconfirmed_slot(true).await;
+}
+
+#[tokio::test]
+async fn local_connection_refusal_does_not_quarantine_a_slot() {
+    // Reserve an address without listening, so the connect is refused before
+    // any generation can start and another fixture cannot claim the address.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let routes = [
+        MockRoute {
+            address: socket.local_addr().unwrap(),
+            task: tokio::spawn(std::future::pending()),
+            calls: Arc::new(AtomicU64::new(0)),
+        },
+        mock_route(json!({
+            "model": "fixture", "choices": [managed_contract_choice(0, "fallback")]
+        }))
+        .await,
+    ];
+    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let response = invoke(runtime.clone(), headers, "chat", json!({})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
+    assert_eq!(runtime.semaphores[0].available_permits(), 1);
+    assert_eq!(
+        status_payload(&runtime)["routes"]["route-0"]["quarantined"],
+        0
+    );
+}
+
 #[tokio::test]
 async fn reported_finish_reason_requires_a_recognized_json_value() {
     let reply = |text, reason: Option<Value>| {
@@ -217,7 +491,7 @@ async fn remediation_stream_errors_and_premature_done_fail_without_replay() {
         assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
         assert_eq!(runtime.upstream_errors.load(Ordering::Relaxed), 1);
         assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
-        assert_eq!(runtime.semaphores[0].available_permits(), 1);
+        assert_local_capacity_quarantined(&runtime).await;
         assert_eq!(
             runtime.auth.read().unwrap().credentials["fixture"]
                 .class_semaphore
@@ -1427,7 +1701,12 @@ async fn sse_framing_and_errors_are_validated_without_replay() {
             runtime.upstream_errors.load(Ordering::Relaxed),
             u64::from(!valid)
         );
-        assert_eq!(runtime.semaphores[0].available_permits(), 1);
+        if valid {
+            wait_for_upstream_release(&runtime).await;
+            assert_eq!(runtime.local_capacity_quarantine.count(0), 0);
+        } else {
+            assert_local_capacity_quarantined(&runtime).await;
+        }
         assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
     }
 }
@@ -1836,12 +2115,13 @@ async fn total_deadline_covers_body_reads_for_every_endpoint() {
         assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
         assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
         assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
-        assert!(
-            runtime
-                .semaphores
-                .iter()
-                .all(|semaphore| semaphore.available_permits() == 1)
-        );
+        if endpoint == "embedding" {
+            assert_eq!(runtime.local_capacity_quarantine.count(0), 0);
+            assert_eq!(runtime.semaphores[0].available_permits(), 1);
+        } else {
+            assert_local_capacity_quarantined(&runtime).await;
+        }
+        assert_eq!(runtime.semaphores[1].available_permits(), 1);
     }
 }
 
@@ -2223,7 +2503,7 @@ async fn nested_errors_and_event_only_responses_failures_cannot_complete() {
 }
 
 #[tokio::test]
-async fn stream_cancellation_releases_class_and_physical_permits() {
+async fn stream_cancellation_releases_class_but_quarantines_unconfirmed_capacity() {
     let routes = vec![
         mock_http(
             StatusCode::OK,
@@ -2239,7 +2519,7 @@ async fn stream_cancellation_releases_class_and_physical_permits() {
     assert!(stream.next().await.unwrap().is_ok());
     assert_eq!(runtime.semaphores[0].available_permits(), 0);
     drop(stream);
-    assert_eq!(runtime.semaphores[0].available_permits(), 1);
+    assert_local_capacity_quarantined(&runtime).await;
     assert_eq!(
         runtime.auth.read().unwrap().credentials["fixture"]
             .class_semaphore
@@ -2396,7 +2676,7 @@ async fn streaming_tools_cannot_invent_missing_metadata() {
                 .is_err()
         );
         assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
-        assert_eq!(runtime.semaphores[0].available_permits(), 1);
+        assert_local_capacity_quarantined(&runtime).await;
     }
 }
 
@@ -2421,7 +2701,7 @@ async fn stream_tool_assembly_has_a_global_call_limit() {
             .is_err()
     );
     assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
-    assert_eq!(runtime.semaphores[0].available_permits(), 1);
+    assert_local_capacity_quarantined(&runtime).await;
 }
 
 #[test]
@@ -2819,7 +3099,7 @@ async fn responses_event_content_errors_are_rejected_before_exposure() {
         assert!(stream.next().await.unwrap().is_err());
         drop(stream);
         assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
-        assert_eq!(runtime.semaphores[0].available_permits(), 1);
+        assert_local_capacity_quarantined(&runtime).await;
     }
 }
 
@@ -2839,7 +3119,7 @@ fn response_tool_calls_require_complete_continuable_fields() {
 }
 
 #[tokio::test]
-async fn timeout_fix_retry_floor_prevents_late_replay_and_releases_permits() {
+async fn timeout_fix_retry_floor_prevents_late_replay_and_quarantines_capacity() {
     let routes = vec![
         mock_http(
             StatusCode::OK,
@@ -2866,12 +3146,8 @@ async fn timeout_fix_retry_floor_prevents_late_replay_and_releases_permits() {
     );
     assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
     assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
-    assert!(
-        runtime
-            .semaphores
-            .iter()
-            .all(|s| s.available_permits() == 1)
-    );
+    assert_local_capacity_quarantined(&runtime).await;
+    assert_eq!(runtime.semaphores[1].available_permits(), 1);
     assert_eq!(
         runtime.auth.read().unwrap().credentials["fixture"]
             .class_semaphore
@@ -2906,7 +3182,7 @@ async fn timeout_fix_nonstream_deadline_preserves_existing_qualification() {
     assert_eq!(observations[0].failures, 0);
     assert!(observations[0].cooldown_until.is_none());
     assert_eq!(runtime.route_failure_events[0].load(Ordering::Relaxed), 0);
-    assert_eq!(runtime.semaphores[0].available_permits(), 1);
+    assert_local_capacity_quarantined(&runtime).await;
     assert_eq!(
         runtime.auth.read().unwrap().credentials["fixture"]
             .class_semaphore
