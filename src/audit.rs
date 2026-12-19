@@ -6,7 +6,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub(crate) const BUCKETS: [u64; 17] = [
@@ -190,6 +190,7 @@ impl Usage {
 
 pub(crate) struct RequestAudit {
     pub(crate) started: Instant,
+    request_id: Option<String>,
     runtime: Option<Arc<Runtime>>,
     endpoint: &'static str,
     route: String,
@@ -201,9 +202,83 @@ pub(crate) struct RequestAudit {
     passthrough_target: Option<(Arc<Runtime>, usize)>,
     first_output: Option<u64>,
     usage: Usage,
+    reported_model: bool,
     backend: &'static str,
     passthrough: bool,
+    requested_alias: Option<String>,
+    policy_reason: Option<&'static str>,
+    selected: Option<RouteSelection>,
 }
+
+struct RouteSelection {
+    idx: usize,
+    alias: String,
+    reason: &'static str,
+    fallback_reason: Option<&'static str>,
+    status_at_attempt: Option<&'static str>,
+    prior_attempt: Option<&'static str>,
+}
+
+#[derive(Clone)]
+pub(crate) struct RouteReceipt {
+    observed: Instant,
+    request_id: Option<String>,
+    endpoint: &'static str,
+    requested_alias: Option<String>,
+    selected_alias: String,
+    selection_reason: &'static str,
+    policy_reason: Option<&'static str>,
+    fallback_reason: Option<&'static str>,
+    prior_attempt: Option<&'static str>,
+    route_status: &'static str,
+    outcome: &'static str,
+    backend_outcome: &'static str,
+    model_confirmed: bool,
+    elapsed_ms: u64,
+    first_output_ms: Option<u64>,
+    attempts: u64,
+    usage: Usage,
+}
+
+impl RouteReceipt {
+    pub(crate) fn snapshot(&self, route: &crate::config::Route) -> Option<Value> {
+        let age = self.observed.elapsed();
+        if age > Duration::from_secs(300) {
+            return None;
+        }
+        let address_scope = reqwest::Url::parse(&route.base_url)
+            .ok()
+            .and_then(|url| url.host_str()?.parse::<std::net::IpAddr>().ok())
+            .map(|ip| {
+                if ip.is_loopback() {
+                    "loopback"
+                } else {
+                    "tailnet"
+                }
+            });
+        Some(json!({
+            "request_id": self.request_id,
+            "age_seconds": age.as_secs(),
+            "endpoint": self.endpoint,
+            "requested_alias": self.requested_alias,
+            "selected_alias": self.selected_alias,
+            "selection_reason": self.selection_reason,
+            "policy_reason": self.policy_reason,
+            "fallback_reason": self.fallback_reason,
+            "prior_attempt_outcome": self.prior_attempt,
+            "route_status_at_attempt": self.route_status,
+            "endpoint_address_scope": address_scope,
+            "validated_upstream_model": self.model_confirmed.then_some(&route.model),
+            "outcome": self.outcome,
+            "backend_outcome": self.backend_outcome,
+            "elapsed_ms": self.elapsed_ms,
+            "first_output_ms": self.first_output_ms,
+            "attempts": self.attempts,
+            "usage": {"input_tokens": self.usage.input, "output_tokens": self.usage.output, "total_tokens": self.usage.total},
+        }))
+    }
+}
+
 pub(crate) type Context = Arc<Mutex<RequestAudit>>;
 tokio::task_local! { pub(crate) static CURRENT: Context; }
 tokio::task_local! { static INTERNAL_INFERENCE: (); }
@@ -221,9 +296,14 @@ fn request_context() -> Option<Context> {
     CURRENT.try_with(Clone::clone).ok()
 }
 
-pub(crate) fn context(started: Instant, endpoint: &'static str) -> Context {
+pub(crate) fn context(
+    started: Instant,
+    endpoint: &'static str,
+    request_id: Option<String>,
+) -> Context {
     Arc::new(Mutex::new(RequestAudit {
         started,
+        request_id,
         runtime: None,
         endpoint,
         route: "unselected".into(),
@@ -235,8 +315,12 @@ pub(crate) fn context(started: Instant, endpoint: &'static str) -> Context {
         passthrough_target: None,
         first_output: None,
         usage: Usage::default(),
+        reported_model: false,
         backend: "unavailable",
         passthrough: false,
+        requested_alias: None,
+        policy_reason: None,
+        selected: None,
     }))
 }
 fn current(update: impl FnOnce(&mut RequestAudit)) {
@@ -266,6 +350,29 @@ pub(crate) fn category(class: &str) {
         }
     });
 }
+
+pub(crate) fn requested_alias(alias: &str) {
+    current(|request| request.requested_alias = Some(label(alias).to_owned()));
+}
+
+pub(crate) fn policy_selection(reason: &'static str) {
+    current(|request| request.policy_reason = Some(reason));
+}
+
+pub(crate) fn route_selection(alias: &str, selected: &crate::routing::SelectedRoute) {
+    current(|request| {
+        request.reported_model = false;
+        request.selected = Some(RouteSelection {
+            idx: selected.idx,
+            alias: label(alias).to_owned(),
+            reason: selected.reason,
+            fallback_reason: selected.fallback_reason,
+            status_at_attempt: None,
+            prior_attempt: (request.attempts > 0).then_some(request.last_attempt_outcome),
+        });
+    });
+}
+
 pub(crate) fn label(value: &str) -> &str {
     if !value.is_empty()
         && value.len() <= 64
@@ -309,10 +416,16 @@ impl<'runtime> Attempt<'runtime> {
             let mut request = context.lock().unwrap_or_else(|error| error.into_inner());
             request.attempts = request.attempts.saturating_add(1);
             request.route = label(&runtime.policy.routes[idx].config.name).to_owned();
+            let route_status = runtime.observations.lock().unwrap()[idx].status.name();
+            if let Some(selected) = &mut request.selected
+                && selected.idx == idx
+            {
+                selected.status_at_attempt = Some(route_status);
+            }
             tracing::info!(
                 attempt = request.attempts,
                 route = label(&runtime.policy.routes[idx].config.name),
-                route_status = runtime.observations.lock().unwrap()[idx].status.name(),
+                route_status,
                 "upstream attempt started"
             );
             request.attempts
@@ -371,6 +484,11 @@ impl Drop for Attempt<'_> {
 pub(crate) fn observe(value: &Value, output_kind: Option<&'static str>) {
     current(|request| {
         request.usage.merge(Usage::read(value));
+        request.reported_model |= value.get("model").is_some()
+            || (request.endpoint == "responses"
+                && value
+                    .get("response")
+                    .is_some_and(|response| response.get("model").is_some()));
         if request.first_output.is_none()
             && let Some(kind) = output_kind
         {
@@ -516,6 +634,30 @@ pub(crate) fn terminal(context: &Context, status: u16, message: &'static str) {
     if request.endpoint != "other"
         && let Some(runtime) = &request.runtime
     {
+        if let Some(selected) = &request.selected
+            && let Some(route_status) = selected.status_at_attempt
+        {
+            let mut receipts = runtime.route_receipts.lock().unwrap();
+            receipts[selected.idx] = Some(RouteReceipt {
+                observed: Instant::now(),
+                request_id: request.request_id.clone(),
+                endpoint: request.endpoint,
+                requested_alias: request.requested_alias.clone(),
+                selected_alias: selected.alias.clone(),
+                selection_reason: selected.reason,
+                policy_reason: request.policy_reason,
+                fallback_reason: selected.fallback_reason,
+                prior_attempt: selected.prior_attempt,
+                route_status,
+                outcome,
+                backend_outcome: request.backend,
+                model_confirmed: request.reported_model && request.backend == "complete",
+                elapsed_ms: elapsed,
+                first_output_ms: request.first_output,
+                attempts: request.attempts,
+                usage: request.usage,
+            });
+        }
         runtime
             .audit_metrics
             .update(&request.route, &request.class, request.endpoint, |group| {

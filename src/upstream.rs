@@ -169,7 +169,7 @@ pub(super) async fn forward_validated(
                 "Insufficient request deadline remaining for another attempt",
             ));
         }
-        let (idx, permit) = match select_route(
+        let selected = match select_route(
             runtime,
             alias_name,
             alias,
@@ -195,6 +195,7 @@ pub(super) async fn forward_validated(
                 ));
             }
         };
+        let idx = selected.idx;
         let candidate = &runtime.policy.routes[idx];
         let Some(timeout) =
             policy.attempt_timeout(candidate.config.timeout_seconds, budget, started)
@@ -228,6 +229,8 @@ pub(super) async fn forward_validated(
             selection.admit(runtime)?;
         }
         let mut http_status = None;
+        crate::audit::route_selection(alias_name, &selected);
+        let permit = selected.permit;
         let mut attempt = crate::audit::Attempt::new(runtime, idx);
         let attempt_started = tokio::time::Instant::now();
         // Recompute remaining total time after preparing the request: preparation
@@ -439,8 +442,14 @@ fn valid_choice_indexes(choices: &[Value]) -> bool {
 fn managed_choice_indexes_allow_a_legacy_single_choice() {
     use serde_json::json;
     assert!(valid_choice_indexes(&[json!({})]));
-    assert!(valid_choice_indexes(&[json!({"index": 1}), json!({"index": 0})]));
-    assert!(!valid_choice_indexes(&[json!({"index": 0}), json!({"index": 0})]));
+    assert!(valid_choice_indexes(&[
+        json!({"index": 1}),
+        json!({"index": 0})
+    ]));
+    assert!(!valid_choice_indexes(&[
+        json!({"index": 0}),
+        json!({"index": 0})
+    ]));
     assert!(!valid_choice_indexes(&[json!({"index": 1})]));
     assert!(!valid_choice_indexes(&[json!({}), json!({"index": 1})]));
 }

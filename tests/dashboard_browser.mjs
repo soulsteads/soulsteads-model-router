@@ -127,6 +127,7 @@ try {
         last_probe: { stage: "serving", outcome: "success", http_status: 200, latency_ms: 14, age_seconds: 1 },
         last_failed_probe: { stage: "discovery", outcome: "http_error", http_status: 503, latency_ms: 40, age_seconds: 42 },
         server_metrics: { status: "partial", source: "llamacpp_slots", age_seconds: 5, slots_total: 4, requests_running: 1, private_metric_label: "private-backend-metric" },
+        recent_request: { request_id: "0123456789abcdef0123456789abcdef", selected_alias: "private-receipt-alias" },
       },
       "beta-full": {
         base_url: "http://private-backend.invalid/v1", model: "full-model", enabled: true,
@@ -394,7 +395,7 @@ try {
   assert.equal(unknown.probes.latest.stage, null, "export must omit unrecognized diagnostic labels");
   assert.equal(unknown.probes.latest.outcome, null);
   assert.match(JSON.stringify(diagnostics), /eligible/);
-  for (const privateValue of ["alpha-healthy", "healthy-model", "private-backend", "private-route-id", "43901", "43902", "fixture-hidden-value", "private-backend-metric", "private-operator-name", "private-alias", "private-policy-digest", "fixture-catalog-alias", operatorKey]) {
+  for (const privateValue of ["alpha-healthy", "healthy-model", "private-backend", "private-route-id", "43901", "43902", "fixture-hidden-value", "private-backend-metric", "private-operator-name", "private-alias", "private-policy-digest", "fixture-catalog-alias", "recent_request", "0123456789abcdef0123456789abcdef", "private-receipt-alias", operatorKey]) {
     assert.equal(diagnosticsText.includes(privateValue), false, `safe diagnostics leaked ${privateValue}`);
   }
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "mobile page overflows");

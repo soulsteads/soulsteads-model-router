@@ -91,6 +91,7 @@ pub(crate) struct Runtime {
     pub(crate) policy_digest: String,
     pub(crate) policy_generation: u64,
     pub(crate) audit_metrics: Arc<crate::audit::Metrics>,
+    pub(crate) route_receipts: Mutex<Vec<Option<crate::audit::RouteReceipt>>>,
     pub(crate) policy: Policy,
     pub(crate) auth: Arc<RwLock<Arc<AuthState>>>,
     pub(crate) auth_limiter: Arc<Semaphore>,

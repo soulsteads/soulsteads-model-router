@@ -20,7 +20,7 @@ async fn audit_sse_first_meaningful_not_role_heartbeat_and_usage_reused() {
         .json()
         .with_writer(move || writer.clone())
         .finish();
-    let context = crate::audit::context(Instant::now(), "chat");
+    let context = crate::audit::context(Instant::now(), "chat", None);
     crate::audit::CURRENT.scope(context.clone(),async {
         let mut tools=ChatToolFragments::default();let mut completed=ResponseStreamState::default();
         let mut normalize=|value:Value| normalize_event(SseEvent{fields:Vec::new(),event:None,data:Some(value.to_string().into_bytes())},"alias","backend",false,false,&mut completed,&mut tools).unwrap();

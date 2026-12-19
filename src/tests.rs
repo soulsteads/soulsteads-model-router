@@ -626,6 +626,7 @@ fn select_test_route(
         key,
         &[],
     )
+    .map(|selected| (selected.idx, selected.permit))
 }
 
 #[tokio::test]
@@ -1137,6 +1138,83 @@ async fn reload_publishes_catalog_with_shared_admission() {
     assert!(new.semaphores[0].clone().try_acquire_owned().is_err());
     drop(held);
     assert!(new.semaphores[0].clone().try_acquire_owned().is_ok());
+}
+
+#[tokio::test]
+async fn policy_control_status_stays_within_cli_read_limit_after_receipt() {
+    const CLI_READ_LIMIT: usize = 2 * 1024 * 1024;
+    let (dir, fixture) = capacity_test_app();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = fixture.path.clone();
+    let mut policy = config::load(&path).unwrap();
+    // The configured model fits once; repeating it in a receipt would exceed
+    // the CLI's response limit. Seed through the audit hooks, without a backend.
+    let model = "m".repeat(CLI_READ_LIMIT / 2);
+    policy.routes[0].config.model.clone_from(&model);
+    policy.config.routes[0].model.clone_from(&model);
+    let app = Arc::new(AppState::new(path.clone(), policy).unwrap());
+    let runtime = app.current();
+    let (listener, socket) = bind_policy_control(&path, None).unwrap();
+    let _guard = ControlSocketGuard::new(socket.clone()).unwrap();
+    let server = tokio::spawn(policy_control_loop(app, listener));
+    let read_status = || async {
+        let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        stream.write_all(b"status\n").await.unwrap();
+        let mut bytes = Vec::new();
+        stream
+            .take((CLI_READ_LIMIT + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .unwrap();
+        bytes
+    };
+    let before = read_status().await;
+    assert!(before.len() <= CLI_READ_LIMIT);
+    let before: Value = serde_json::from_slice(&before).unwrap();
+
+    let context = audit::context(Instant::now(), "chat", None);
+    audit::CURRENT
+        .scope(context.clone(), async {
+            audit::bind(&runtime);
+            audit::route_selection(
+                "qwen38",
+                &routing::SelectedRoute {
+                    idx: 0,
+                    permit: runtime.semaphores[0].clone().try_acquire_owned().unwrap(),
+                    reason: "only_eligible",
+                    fallback_reason: None,
+                },
+            );
+            audit::Attempt::new(&runtime, 0).finish("validated", Some(200));
+            audit::observe(&json!({"model": model}), None);
+            audit::backend("complete");
+            audit::terminal(&context, 200, "request body completed");
+        })
+        .await;
+    let receipt = runtime.route_receipts.lock().unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .snapshot(&runtime.policy.routes[0].config)
+        .unwrap();
+    assert_eq!(
+        receipt["validated_upstream_model"].as_str().map(str::len),
+        Some(model.len())
+    );
+
+    let after = read_status().await;
+    server.abort();
+    assert!(
+        after.len() <= CLI_READ_LIMIT,
+        "routing receipt made policy-control status exceed the CLI read limit"
+    );
+    let after: Value = serde_json::from_slice(&after).unwrap();
+    assert!(
+        before["routes"] == after["routes"],
+        "recording a receipt must not change the socket route rows"
+    );
+    for route in after["routes"].as_object().unwrap().values() {
+        assert!(route.get("recent_request").is_none());
+    }
 }
 
 #[tokio::test]

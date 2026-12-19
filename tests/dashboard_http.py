@@ -64,7 +64,7 @@ def fixture_backend():
             if data.get("model") != MODEL or data.get("max_tokens") != 1:
                 self.reply({}, 400)
                 return
-            self.reply({"model": MODEL, "choices": [{"message": {"role": "assistant", "content": "ok"}}]})
+            self.reply({"model": MODEL, "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]})
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         worker = Thread(target=server.serve_forever, daemon=True)

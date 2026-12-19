@@ -210,18 +210,20 @@ fn physical_route_index(policy: &Policy, idx: usize) -> Option<usize> {
         .position(|route| route.config.name == name)
 }
 
+fn route_observation_is_fresh(runtime: &Runtime, observation: &RouteObservation) -> bool {
+    observation.checked.is_some_and(|time| {
+        time.elapsed() <= Duration::from_secs(runtime.policy.config.refresh_seconds * 3)
+    }) && observation
+        .qualified
+        .is_some_and(|time| time.elapsed() <= status::QUALIFICATION_MAX_AGE)
+}
+
 fn physical_route_ready(runtime: &Runtime, idx: usize, observations: &[RouteObservation]) -> bool {
     let Some(physical_idx) = physical_route_index(&runtime.policy, idx) else {
         return true;
     };
     let physical = &observations[physical_idx];
-    physical.status == RouteStatus::Serving
-        && physical.checked.is_some_and(|time| {
-            time.elapsed() <= Duration::from_secs(runtime.policy.config.refresh_seconds * 3)
-        })
-        && physical
-            .qualified
-            .is_some_and(|time| time.elapsed() <= Duration::from_secs(900))
+    physical.status == RouteStatus::Serving && route_observation_is_fresh(runtime, physical)
 }
 
 fn effective_route_status(
@@ -229,12 +231,14 @@ fn effective_route_status(
     idx: usize,
     observations: &[RouteObservation],
 ) -> RouteStatus {
-    if !physical_route_ready(runtime, idx, observations)
-        && observations[idx].status == RouteStatus::Serving
+    let observation = &observations[idx];
+    if observation.status == RouteStatus::Serving
+        && (!route_observation_is_fresh(runtime, observation)
+            || !physical_route_ready(runtime, idx, observations))
     {
         RouteStatus::Stale
     } else {
-        observations[idx].status
+        observation.status
     }
 }
 
