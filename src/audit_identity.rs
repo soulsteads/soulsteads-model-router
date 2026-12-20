@@ -10,7 +10,11 @@ pub(crate) fn routing_projection(policy: &crate::config::RoutingPolicy) -> Value
 pub(crate) fn projection(config: &Config) -> Value {
     let routes: Vec<_> = config.routes.iter().map(|route| {
         let destination = reqwest::Url::parse(&route.base_url).ok().map(|url| json!([url.scheme(), url.host_str(), url.port_or_known_default(), url.path()]));
-        json!({"name":route.name,"kind":match route.kind {RouteKind::Local=>"local",RouteKind::Headroom=>"headroom",RouteKind::Embedding=>"embedding"},"destination":destination,"health_path":route.health_path,"model":route.model,"physical_route":route.physical_route,"safe_concurrency":route.safe_concurrency,"context_limit":route.context_limit,"adapter_version":route.adapter_version,"capabilities":route.capabilities,"streaming":route.streaming,"responses_done_tail":route.responses_done_tail,"disable_thinking":route.disable_thinking,"timeout_seconds":route.timeout_seconds,"enabled":route.enabled})
+        let mut projection = json!({"name":route.name,"kind":match route.kind {RouteKind::Local=>"local",RouteKind::Headroom=>"headroom",RouteKind::Embedding=>"embedding",RouteKind::Systemone=>"systemone"},"destination":destination,"health_path":route.health_path,"model":route.model,"physical_route":route.physical_route,"safe_concurrency":route.safe_concurrency,"context_limit":route.context_limit,"adapter_version":route.adapter_version,"capabilities":route.capabilities,"streaming":route.streaming,"responses_done_tail":route.responses_done_tail,"disable_thinking":route.disable_thinking,"timeout_seconds":route.timeout_seconds,"enabled":route.enabled});
+        if let Some(ip) = route.private_http_ip {
+            projection["private_http_ip"] = json!(ip);
+        }
+        projection
     }).collect();
     let aliases: serde_json::Map<String, Value> = config.aliases.iter().map(|(name, alias)| {
         let routes: Vec<_> = alias.routes.iter().map(|route| json!({"route":route.route,"priority":route.priority,"fallback_only":route.fallback_only,"enabled":route.enabled})).collect();

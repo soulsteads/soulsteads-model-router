@@ -28,6 +28,10 @@ Open **Model aliases & endpoints** to see the configured local mappings: client-
 
 These addresses are operator-only configuration, not client grants or proof that a request used an endpoint. Redacted diagnostics still omit them. Native cloud provider targets are shown by provider in routing policies; they do not resolve through this local route catalog.
 
+A previously serving route appears as **stale** when its latest health check or serving qualification expires. For a proxied route, its physical route must also have current serving evidence. The route table and preview use the same health snapshot. The route table shows available capacity separately from health, and **Inspect route** shows the age of the last check and the latest successful qualification.
+
+In **Inspect route**, expand **Why this model?** to see the latest routed managed request that ended on that route in the past five minutes. The receipt shows the actual route decision, health at dispatch, terminal result, timings and reported tokens when available. The configured first hop describes the router's immediate connection. A relay can place the physical backend elsewhere. Use the request ID to correlate the receipt with the request audit. Refresh to read the current snapshot. Receipts are operator-only, held in memory for the active policy generation and omitted from redacted diagnostics.
+
 ## Visualize and draft routing policies
 
 Open **Routing policies** to compare rules in order, with separate columns for each rule, its match conditions, and its target. Active policies show ordered rules, local judging (if enabled), and the default. Shadow policies serve the default and show rule matches only as advice. Local and cloud decision candidates appear in separate groups. These are configuration paths, not evidence that an individual credential can use a target or that a particular request ran there.

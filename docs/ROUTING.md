@@ -482,3 +482,186 @@ names a different concrete alias is choosing that route itself, subject to grant
 Physical local-route affinity is separate from policy session pinning. Durable pins
 and broad measured quality/latency profiles remain unqualified; current pins are
 lost on restart or expiry.
+## External decision models
+
+Use a concrete decision alias as the model in the OpenAI Chat Completions
+or Responses API. Clients authenticate with the same Router bearer and
+base URL they use for other models. The credential needs the alias, the
+named route in `allowed_routes`, and explicit `cloud_allowed: true`. The
+model catalog applies the same grants.
+
+### Call the Router from Rust
+
+The [Rust client example](../examples/decision_openai.rs) makes ordinary
+OpenAI HTTP requests using the repository's existing `reqwest` and
+`serde_json` dependencies. It asks a yes-or-no question through Chat
+Completions and requests a typed result through Responses.
+
+```bash
+cargo run --example decision_openai -- http://127.0.0.1:44000/v1 decide /absolute/private/client.key
+```
+
+Set the URL, model alias and client key file to the values for your Router.
+The same requests work with a standard OpenAI client pointed at that
+`/v1` base URL.
+
+### OpenAI request formats
+
+For a plain binary decision, send `POST /v1/chat/completions` with
+`messages`. The assistant's `message.content` is `yes` at probability
+0.5 or higher and `no` below 0.5. Text system and developer messages can
+supply context. End the messages with the user question.
+
+```json
+{
+  "model": "decide",
+  "messages": [
+    {"role": "system", "content": "Decide using only the supplied color."},
+    {"role": "user", "content": "The label is green. Is the label green?"}
+  ]
+}
+```
+
+For `POST /v1/responses`, use `instructions` and text `input` or an array
+of text messages. Read the result from the assistant's output text. For
+named decisions, use OpenAI strict `json_schema` in `text.format` on
+Responses or `response_format.json_schema` on Chat Completions. SDK
+structured-output helpers can parse the resulting JSON text.
+
+```json
+{
+  "model": "decide",
+  "instructions": "Decide using only the supplied color.",
+  "input": "The label is blue. Select the label color and determine whether it is green.",
+  "text": {
+    "format": {
+      "type": "json_schema",
+      "name": "label_decision",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["is_green", "color"],
+        "properties": {
+          "is_green": {"type": "boolean", "description": "Whether the label is green."},
+          "color": {"type": "string", "enum": ["green", "blue"], "description": "The given label color."}
+        }
+      }
+    }
+  }
+}
+```
+
+A strict schema has one to four required fields and disables additional
+properties. Supported fields are booleans, string enums or string
+constants, and numbers with `minimum: 0` and `maximum: 1`. Define what
+the field means in its `description`. A numeric field returns the
+provider's probability that the described proposition holds. The
+output follows the order of properties in the supplied schema. Native
+System One has a separate `score` question for ordered rubrics.
+
+Both endpoints accept `stream: true`. The Router validates one complete
+decision before it sends any SSE events. With a configured first-output
+budget, missing that deadline returns a JSON HTTP 504 after one
+provider attempt. Chat Completions can request a usage chunk with
+`stream_options.include_usage: true`. Chat Completions includes usage
+when the provider reports both token counts and derives a total from
+those counts if needed. Responses returns `usage: null` because System
+One does not report the breakdowns required by that API. Audit retains
+the observed counts and model confirmation when the provider reports them.
+Tool calls, images, files, audio, persistence, sampling options and
+generation token limits return HTTP 400 for decision aliases.
+
+For stateless Responses history, append a completed assistant message
+from the prior response's `output` to the next request's `input` and
+end with a new user message. The Router uses the assistant's text from
+its `output_text` parts.
+
+### Configure the System One provider
+
+Add a route and alias like these to the Router configuration. Add the
+grants to an existing credential or use a separate scoped credential.
+
+```yaml
+routes:
+  - name: decision-provider
+    kind: systemone
+    base_url: https://decisions.example.com/v1
+    model: provider-decision-model
+    adapter_version: systemone-v1
+    safe_concurrency: 2
+    context_limit: 16384
+    timeout_seconds: 15
+    streaming: false
+    enabled: true
+    # Optional for an authenticated HTTPS provider. Use a private file.
+    # credential_file: /absolute/private/provider.key
+aliases:
+  decide:
+    endpoint: systemone
+    context_limit: 16384
+    streaming: false
+    routes:
+      - {route: decision-provider, priority: 10}
+credentials:
+  - name: decision-client
+    key_file: /absolute/private/client.key
+    class: decision
+    aliases: [decide]
+    allowed_routes: [decision-provider]
+    cloud_allowed: true
+```
+
+Use the provider's exact model ID and a base URL whose `/systemone`
+suffix serves System One. For an approved private HTTP provider, set
+`private_http_ip` to its fixed loopback, RFC 1918, or Tailnet IPv4
+address. The Router uses this address directly while preserving the
+configured hostname. Keep `credential_file` unset for HTTP. HTTPS uses
+standard certificate verification and can use a private provider key
+file. Restart the Router when adding or changing a System One route.
+
+Each alias has a single destination and a request byte limit up to
+65,536 bytes. Decision uploads must complete within the class timeout
+and a maximum of 10 seconds. For a credential authorized to use a
+decision route and a legacy passthrough alias on the same endpoint,
+put the top-level `model` within the first 65,536 request bytes so the
+Router can classify the upload. A mix of decisions and managed LLM
+aliases can also recognize an LLM model later within
+the existing 8 MiB request ceiling. Until the Router recognizes an LLM
+alias, the classification window uses the decision upload deadline.
+After recognizing a legacy model, the Router applies its existing
+upload limits. A decision larger than its configured cap is rejected.
+It makes one upstream decision attempt within the class and route budgets. The provider receives only its configured bearer when
+applicable. There are no background discovery calls. Inspect the latest
+request receipt for provider model confirmation when the backend
+reports it. The internal policy judge uses a local chat alias.
+
+### Native System One access
+
+Use authenticated `POST /v1/systemone` when you need raw probabilities,
+ordered scores, or the provider's usage fields. Send `model` as the
+Router alias, a text `state` string, object or array, and one to four
+named `questions`. The response contains an `answers` object keyed by
+question name. The Router provides the alias in the
+`X-Soulsteads-Router-Model` response header. Upstream error responses
+are sanitized.
+
+```json
+{
+  "model": "decide",
+  "state": {"label": "green"},
+  "questions": {
+    "is_green": {"type": "noul", "instructions": "Is the label green?"},
+    "group": {"type": "choice", "criteria": {"warm": "Red", "cool": "Green"}},
+    "intensity": {"type": "score", "instructions": "How vivid is the label?", "criteria": ["muted", "vivid"]}
+  }
+}
+```
+
+For `noul`, provide `instructions`, a `criteria.true` or
+`criteria.false` definition, or both. A `choice` question accepts 1 to
+255 options and a `score` question accepts 1 to 10 rubric levels.
+Choice labels must match a maximum probability, with ties accepted.
+Scores must match the probability-weighted rubric index within
+`1e-6 * max(1, last_index)`. Requests and replies with duplicate JSON
+members are rejected.

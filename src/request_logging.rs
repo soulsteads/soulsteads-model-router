@@ -88,6 +88,7 @@ pub(crate) async fn correlate(mut request: Request, next: Next) -> Response {
         "/v1/chat/completions" => "chat",
         "/v1/responses" => "responses",
         "/v1/embeddings" => "embeddings",
+        "/v1/systemone" => "systemone",
         _ => "other",
     };
     let mut bytes = [0u8; 16];
@@ -103,7 +104,7 @@ pub(crate) async fn correlate(mut request: Request, next: Next) -> Response {
     let id = axum::http::HeaderValue::from_str(&request_id).expect("hex ID");
     request.headers_mut().insert("x-request-id", id.clone());
     let span = tracing::info_span!("request", request_id = %request_id, endpoint);
-    let context = crate::audit::context(started, endpoint);
+    let context = crate::audit::context(started, endpoint, Some(request_id));
     let mut lifecycle = BodyLifecycle {
         status: 0,
         span: span.clone(),

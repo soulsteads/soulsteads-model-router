@@ -1,6 +1,17 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const QUALIFICATION_REUSE_TARGET: Duration = Duration::from_secs(600);
+pub(super) const QUALIFICATION_MAX_AGE: Duration = Duration::from_secs(900);
+
+pub(super) fn can_reuse_qualification(age: Duration, refresh_every: Duration) -> bool {
+    // If we skip renewal now, the next refresh needs time for discovery, readiness
+    // and serving before the current qualification expires.
+    age < QUALIFICATION_REUSE_TARGET
+        && age + refresh_every + HEALTH_PROBE_TIMEOUT * 3 < QUALIFICATION_MAX_AGE
+}
+
 pub(super) fn record_probe(
     runtime: &Runtime,
     idx: usize,
@@ -66,8 +77,8 @@ pub(super) fn mark_success(runtime: &Runtime, idx: usize) {
     obs.served = Some(Instant::now());
     let qualified = obs
         .qualified
-        .is_some_and(|at| at.elapsed() <= Duration::from_secs(900));
-    obs.status = if qualified {
+        .is_some_and(|at| at.elapsed() <= QUALIFICATION_MAX_AGE);
+    obs.status = if qualified || runtime.policy.routes[idx].config.kind == RouteKind::Systemone {
         RouteStatus::Serving
     } else {
         RouteStatus::Ready
@@ -79,17 +90,26 @@ pub(super) fn mark_success(runtime: &Runtime, idx: usize) {
     }
 }
 
-pub(super) async fn refresh_one(runtime: Arc<Runtime>, idx: usize) {
-    if refresh_once(runtime.clone(), idx).await {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        refresh_once(runtime, idx).await;
-    }
+#[derive(PartialEq, Eq)]
+enum RefreshOutcome {
+    Finished,
+    Busy,
+    TimedOut,
 }
 
-async fn refresh_once(runtime: Arc<Runtime>, idx: usize) -> bool {
+pub(super) async fn refresh_one(runtime: Arc<Runtime>, idx: usize) -> bool {
+    let mut outcome = refresh_once(runtime.clone(), idx).await;
+    if outcome == RefreshOutcome::TimedOut {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        outcome = refresh_once(runtime, idx).await;
+    }
+    outcome == RefreshOutcome::Busy
+}
+
+async fn refresh_once(runtime: Arc<Runtime>, idx: usize) -> RefreshOutcome {
     let route = &runtime.policy.routes[idx].config;
-    if !route.enabled {
-        return false;
+    if !route.enabled || route.kind == RouteKind::Systemone {
+        return RefreshOutcome::Finished;
     }
     {
         let observations = runtime.observations.lock().unwrap();
@@ -97,7 +117,7 @@ async fn refresh_once(runtime: Arc<Runtime>, idx: usize) -> bool {
             .cooldown_until
             .is_some_and(|until| Instant::now() < until)
         {
-            return false;
+            return RefreshOutcome::Finished;
         }
     }
     let base = &route.base_url;
@@ -184,7 +204,7 @@ async fn refresh_once(runtime: Arc<Runtime>, idx: usize) -> bool {
                 "expected_model_missing"
             },
         );
-        return false;
+        return RefreshOutcome::Finished;
     }
     record_probe(&runtime, idx, "discovery", "success", http_status, started);
     if prior_status != RouteStatus::Serving {
@@ -225,16 +245,17 @@ async fn refresh_once(runtime: Arc<Runtime>, idx: usize) -> bool {
         observations[idx].invalidation_epoch = observations[idx].invalidation_epoch.wrapping_add(1);
         drop(observations);
         set_status(&runtime, idx, RouteStatus::Reachable, "readiness_failed");
-        return false;
+        return RefreshOutcome::Finished;
     }
     let recent = {
         let observations = runtime.observations.lock().unwrap();
+        let refresh_every = Duration::from_secs(runtime.policy.config.refresh_seconds);
         observations[idx]
             .qualified
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(600))
+            .is_some_and(|t| can_reuse_qualification(t.elapsed(), refresh_every))
             && observations[idx]
                 .served
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(600))
+                .is_some_and(|t| t.elapsed() < QUALIFICATION_REUSE_TARGET)
     };
     if recent {
         set_status(
@@ -243,7 +264,7 @@ async fn refresh_once(runtime: Arc<Runtime>, idx: usize) -> bool {
             RouteStatus::Serving,
             "recent_serving_evidence",
         );
-        return false;
+        return RefreshOutcome::Finished;
     }
     if prior_status != RouteStatus::Serving {
         set_status(&runtime, idx, RouteStatus::Ready, "readiness_passed")
@@ -257,7 +278,7 @@ async fn refresh_once(runtime: Arc<Runtime>, idx: usize) -> bool {
             None,
             Instant::now(),
         );
-        return false;
+        return RefreshOutcome::Busy;
     };
     let epoch = runtime.observations.lock().unwrap()[idx].invalidation_epoch;
     // A bounded fixed text fixture qualifies serving. It is never counted as client traffic.
@@ -303,7 +324,7 @@ async fn refresh_once(runtime: Arc<Runtime>, idx: usize) -> bool {
             None,
             Instant::now(),
         );
-        return false;
+        return RefreshOutcome::Busy;
     };
     let mut probe = runtime.probes.post(format!("{base}/{path}")).json(&fixture);
     if let Some(key) = &runtime.policy.routes[idx].key {
@@ -366,7 +387,7 @@ async fn refresh_once(runtime: Arc<Runtime>, idx: usize) -> bool {
         // Check the epoch and publish qualification in the same critical section.
         let mut observations = runtime.observations.lock().unwrap();
         if observations[idx].invalidation_epoch != epoch {
-            return false;
+            return RefreshOutcome::Finished;
         }
         let now = Instant::now();
         observations[idx].last_probe = Some(ProbeDiagnostic {
@@ -402,25 +423,56 @@ async fn refresh_once(runtime: Arc<Runtime>, idx: usize) -> bool {
         drop(observations);
         set_status(&runtime, idx, RouteStatus::Stale, "serving_probe_failed");
         warn!(route=%route.name,"serving qualification failed");
-        return outcome == "timeout";
+        if outcome == "timeout" {
+            return RefreshOutcome::TimedOut;
+        }
     }
-    false
+    RefreshOutcome::Finished
 }
+
 pub(super) async fn refresh_loop(app: Arc<AppState>) {
+    // Reloads retain the route count, order and physical capacity mapping.
+    let jobs = (0..app.current().policy.routes.len()).map(|idx| refresh_route(&app, idx));
+    futures_util::future::join_all(jobs).await;
+}
+
+async fn refresh_route(app: &AppState, idx: usize) {
+    // The remote decision protocol supports on-demand requests. A configured
+    // destination does not authorize periodic traffic or synthetic inference.
+    if app.current().policy.routes[idx].config.kind == RouteKind::Systemone {
+        return;
+    }
     loop {
         let runtime = app.current();
-        let jobs = (0..runtime.policy.routes.len()).map(|idx| {
-            let runtime = runtime.clone();
-            async move {
-                tokio::join!(
-                    refresh_one(runtime.clone(), idx),
-                    crate::backend_telemetry::refresh(runtime, idx)
-                );
-            }
-        });
-        futures_util::future::join_all(jobs).await;
-        tokio::time::sleep(Duration::from_secs(runtime.policy.config.refresh_seconds)).await;
+        tokio::join!(
+            refresh_route_health(app, runtime.clone(), idx),
+            crate::backend_telemetry::refresh(runtime, idx)
+        );
     }
+}
+
+async fn refresh_route_health(app: &AppState, runtime: Arc<Runtime>, idx: usize) {
+    let busy = refresh_one(runtime.clone(), idx).await;
+    let next_refresh =
+        tokio::time::Instant::now() + Duration::from_secs(runtime.policy.config.refresh_seconds);
+    if busy {
+        // Wait without reserving a client slot. Keep the check pending if a
+        // client or a shared probe takes the slot during discovery or readiness.
+        while tokio::time::Instant::now() < next_refresh {
+            let cooled_down = runtime.observations.lock().unwrap()[idx]
+                .cooldown_until
+                .is_none_or(|until| Instant::now() >= until);
+            let can_retry = cooled_down
+                && runtime.semaphores[idx].available_permits() > 0
+                && runtime.qualification_locks[idx].try_lock().is_ok();
+            if can_retry && refresh_once(app.current(), idx).await != RefreshOutcome::Busy {
+                break;
+            }
+            let check_again = tokio::time::Instant::now() + Duration::from_secs(1);
+            tokio::time::sleep_until(check_again.min(next_refresh)).await;
+        }
+    }
+    tokio::time::sleep_until(next_refresh).await;
 }
 
 pub(super) async fn health(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Response {
@@ -440,7 +492,8 @@ pub(super) async fn health(State(runtime): State<Arc<Runtime>>, headers: HeaderM
     let total: u64 = attempts.iter().sum();
     let recent_total: u64 = recent.iter().sum();
     let routes: HashMap<_,_>=runtime.policy.routes.iter().enumerate().map(|(idx,r)|(&r.config.name,json!({
-        "state":effective_route_status(&runtime,idx,&observations).name(),"model_present":observations[idx].model_present,
+        "state":effective_route_status(&runtime,idx,&observations).name(),
+        "model_present": (r.config.kind != RouteKind::Systemone).then_some(observations[idx].model_present),
         "active":r.config.safe_concurrency-runtime.semaphores[idx].available_permits(),"limit":r.config.safe_concurrency,
         "last_checked_age_seconds":observations[idx].checked.map(|t|t.elapsed().as_secs()),
         "last_served_age_seconds":observations[idx].served.map(|t|t.elapsed().as_secs()),
@@ -482,6 +535,7 @@ pub(super) async fn status(State(runtime): State<Arc<Runtime>>, headers: HeaderM
 pub(super) fn status_payload(runtime: &Runtime) -> Value {
     let observations = runtime.observations.lock().unwrap();
     let telemetry = runtime.backend_telemetry.lock().unwrap();
+    let receipts = runtime.route_receipts.lock().unwrap();
     let (attempts, recent) = traffic_counts(runtime);
     let total: u64 = attempts.iter().sum();
     let recent_total: u64 = recent.iter().sum();
@@ -491,8 +545,9 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
             "base_url": cfg.base_url, "model": cfg.model, "enabled": cfg.enabled,
             "physical_route": cfg.physical_route,
             "server_metrics": telemetry[physical_route_index(&runtime.policy, idx).unwrap_or(idx)].view_at(Instant::now(), Duration::from_secs(runtime.policy.config.refresh_seconds.saturating_mul(3))),
+            "recent_request": receipts[idx].as_ref().and_then(|receipt| receipt.snapshot(cfg)),
             "state": effective_route_status(runtime, idx, &observations).name(),
-            "model_present": observations[idx].model_present,
+            "model_present": (cfg.kind != RouteKind::Systemone).then_some(observations[idx].model_present),
             "last_checked_age_seconds": observations[idx].checked.map(|at| at.elapsed().as_secs()),
             "last_qualified_age_seconds": observations[idx].qualified.map(|at| at.elapsed().as_secs()),
             "last_successful_qualification_age_seconds": observations[idx].last_successful_qualification.map(|at| at.elapsed().as_secs()),
@@ -515,6 +570,7 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
             "traffic_percent_5m": percent(recent[idx], recent_total),
         }))
     }).collect();
+    drop(receipts);
     drop(observations);
     let auth = runtime.auth.read().unwrap().clone();
     let active_credentials: Vec<&config::Credential> = auth
@@ -535,6 +591,11 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
                 .iter()
                 .filter_map(|name| {
                     let alias = runtime.policy.config.aliases.get(name)?;
+                    if alias.endpoint == Endpoint::Systemone
+                        && !crate::systemone::route_allowed(c, alias)
+                    {
+                        return None;
+                    }
                     let entries: Vec<_> = alias
                         .routes
                         .iter()
@@ -773,7 +834,13 @@ pub(super) async fn metrics(State(runtime): State<Arc<Runtime>>, headers: Header
         let obs = &observations[idx];
         let cap = route.config.safe_concurrency;
         let free = runtime.semaphores[idx].available_permits();
-        lines.push_str(&format!("soulsteads_router_route_active{{route=\"{name}\"}} {}\nsoulsteads_router_route_capacity{{route=\"{name}\"}} {cap}\nsoulsteads_router_route_free{{route=\"{name}\"}} {free}\nsoulsteads_router_route_state{{route=\"{name}\",state=\"{}\"}} 1\nsoulsteads_router_route_model_present{{route=\"{name}\"}} {}\n",cap-free,effective_route_status(&runtime,idx,&observations).name(),u8::from(obs.model_present)));
+        lines.push_str(&format!("soulsteads_router_route_active{{route=\"{name}\"}} {}\nsoulsteads_router_route_capacity{{route=\"{name}\"}} {cap}\nsoulsteads_router_route_free{{route=\"{name}\"}} {free}\nsoulsteads_router_route_state{{route=\"{name}\",state=\"{}\"}} 1\n",cap-free,effective_route_status(&runtime,idx,&observations).name()));
+        if route.config.kind != RouteKind::Systemone {
+            lines.push_str(&format!(
+                "soulsteads_router_route_model_present{{route=\"{name}\"}} {}\n",
+                u8::from(obs.model_present)
+            ));
+        }
         lines.push_str(&format!("soulsteads_router_route_attempts_total{{route=\"{name}\"}} {}\nsoulsteads_router_route_completions_total{{route=\"{name}\"}} {}\nsoulsteads_router_route_failure_events_total{{route=\"{name}\"}} {}\nsoulsteads_router_route_traffic_percent{{route=\"{name}\",window=\"total\"}} {:.4}\nsoulsteads_router_route_traffic_percent{{route=\"{name}\",window=\"5m\"}} {:.4}\n",attempts[idx],runtime.route_completions[idx].load(Ordering::Relaxed),runtime.route_failure_events[idx].load(Ordering::Relaxed),percent(attempts[idx],total),percent(recent[idx],recent_total)));
         if let Some(at) = obs.checked {
             lines.push_str(&format!(
@@ -869,11 +936,13 @@ pub(super) fn make_runtime(
             policy_digest,
             policy_generation: old.policy_generation + 1,
             audit_metrics: old.audit_metrics.clone(),
+            route_receipts: Mutex::new(vec![None; route_count]),
             policy,
             auth,
             auth_limiter: old.auth_limiter.clone(),
             client: old.client.clone(),
             probes: old.probes.clone(),
+            systemone_clients: old.systemone_clients.clone(),
             codex_semaphore: old.codex_semaphore.clone(),
             codex_client: old.codex_client.clone(),
             hindsight_client: old.hindsight_client.clone(),
@@ -904,7 +973,7 @@ pub(super) fn make_runtime(
         .map_err(|e| e.to_string())?;
     let probes = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(15))
+        .timeout(HEALTH_PROBE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
@@ -915,6 +984,15 @@ pub(super) fn make_runtime(
         .pool_idle_timeout(Duration::from_secs(90))
         .build()
         .map_err(|_| "Codex transport initialization failed".to_string())?;
+    let systemone_clients = policy
+        .routes
+        .iter()
+        .map(|route| {
+            (route.config.kind == RouteKind::Systemone && route.config.enabled)
+                .then(|| crate::systemone::client(&route.config))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let now = Instant::now();
     let auth = initial_auth(&policy);
     let physical_semaphores: Vec<_> = policy
@@ -943,6 +1021,7 @@ pub(super) fn make_runtime(
         policy_digest,
         policy_generation: 1,
         audit_metrics: Arc::new(crate::audit::Metrics::default()),
+        route_receipts: Mutex::new(vec![None; route_count]),
         codex_semaphore: Arc::new(Semaphore::new(8)),
         codex_client,
         hindsight_client: if policy.config.hindsight.enabled {
@@ -987,6 +1066,7 @@ pub(super) fn make_runtime(
         policy,
         client,
         probes,
+        systemone_clients,
         requests: Arc::new(AtomicU64::new(0)),
         rejects: Arc::new(AtomicU64::new(0)),
         upstream_errors: Arc::new(AtomicU64::new(0)),

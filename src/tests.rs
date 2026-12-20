@@ -626,6 +626,7 @@ fn select_test_route(
         key,
         &[],
     )
+    .map(|selected| (selected.idx, selected.permit))
 }
 
 #[tokio::test]

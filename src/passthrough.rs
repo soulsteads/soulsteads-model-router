@@ -97,7 +97,66 @@ pub(crate) async fn forward(
     response
 }
 
+fn alias_accepts_endpoint(
+    config: &config::Config,
+    credential: &config::Credential,
+    name: &str,
+    endpoint: &str,
+) -> bool {
+    if let Some(model) = config.copilot.model_for_alias(name) {
+        return copilot_endpoint_allowed(endpoint, model.endpoint);
+    }
+    if config.codex.alias.as_deref() == Some(name) {
+        return decision_openai::Surface::from_path(endpoint).is_some();
+    }
+    if let Some(policy) = config.routing_policies.get(name) {
+        let Some(endpoint) = decision_openai::Surface::from_path(endpoint) else {
+            return false;
+        };
+        let endpoint = match endpoint {
+            decision_openai::Surface::Chat => config::RoutingEndpoint::Chat,
+            decision_openai::Surface::Responses => config::RoutingEndpoint::Responses,
+        };
+        if policy.mode == config::RoutingMode::Shadow {
+            return policy.default_target.as_deref().is_some_and(|target| {
+                crate::routing_plan::target_usable(config, credential, target, endpoint)
+            });
+        }
+        return !crate::routing_plan::eligible_candidates(config, credential, name, endpoint)
+            .is_empty();
+    }
+    config.aliases.get(name).is_some_and(|alias| {
+        if alias.passthrough_route.is_some() {
+            return passthrough_endpoint_allowed(endpoint, alias.endpoint);
+        }
+        match alias.endpoint {
+            Endpoint::Chat => {
+                endpoint == "/chat/completions"
+                    || (endpoint == "/responses"
+                        && alias
+                            .capabilities
+                            .iter()
+                            .any(|capability| capability == "responses"))
+            }
+            Endpoint::Embedding => endpoint == "/embeddings",
+            Endpoint::Systemone => {
+                decision_openai::Surface::from_path(endpoint).is_some()
+                    && systemone::route_allowed(credential, alias)
+            }
+            Endpoint::Speech | Endpoint::Transcriptions => false,
+        }
+    })
+}
+
+fn passthrough_endpoint_allowed(endpoint: &str, configured: Endpoint) -> bool {
+    matches!(
+        (endpoint, configured),
+        ("/embeddings", Endpoint::Embedding) | ("/chat/completions" | "/responses", Endpoint::Chat)
+    )
+}
+
 pub(crate) async fn dispatch(runtime: Arc<Runtime>, req: Request, endpoint: &str) -> Response {
+    let started = Instant::now();
     crate::audit::bind(&runtime);
     // Authenticate before collecting a potentially unbounded body. Do not call
     // authorize(): that includes the managed-path token-bucket admission policy.
@@ -115,31 +174,74 @@ pub(crate) async fn dispatch(runtime: Arc<Runtime>, req: Request, endpoint: &str
         return unauthorized();
     }
     crate::audit::category(&credential.class);
-    let may_passthrough = credential.aliases.iter().any(|name| {
-        runtime
-            .policy
-            .config
+    let config = &runtime.policy.config;
+    let mut endpoint_aliases = credential
+        .aliases
+        .iter()
+        .filter(|name| alias_accepts_endpoint(config, &credential, name, endpoint));
+    let may_passthrough = endpoint_aliases.clone().any(|name| {
+        config
             .aliases
             .get(name)
-            .is_some_and(|a| a.passthrough_route.is_some())
+            .and_then(|alias| alias.passthrough_route.as_ref())
+            .is_some_and(|route| {
+                credential.allowed_routes.is_empty() || credential.allowed_routes.contains(route)
+            })
     });
-    let max = if may_passthrough {
+    let is_decision = |name: &String| {
+        config
+            .aliases
+            .get(name)
+            .is_some_and(|alias| alias.endpoint == Endpoint::Systemone)
+    };
+    let decision_surface = decision_openai::Surface::from_path(endpoint);
+    let may_decide = endpoint_aliases.clone().any(is_decision);
+    let decision_only = may_decide && endpoint_aliases.all(is_decision);
+    let legacy_limit = if decision_only {
+        systemone::MAX_REQUEST_BYTES
+    } else if may_passthrough {
         usize::MAX
     } else {
         8 * 1024 * 1024
     };
-    let body = match axum::body::to_bytes(req.into_body(), max).await {
-        Ok(body) => body,
-        Err(_) => {
-            return json_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "request_too_large",
-                "Cannot read request body",
-            );
+    let (body, decision_intake) = if may_decide {
+        match decision_intake::collect(
+            &runtime,
+            &credential,
+            &headers,
+            req.into_body(),
+            legacy_limit,
+            started,
+        )
+        .await
+        {
+            Ok(body) => body,
+            Err(error) => return error.response(),
+        }
+    } else {
+        match axum::body::to_bytes(req.into_body(), legacy_limit).await {
+            Ok(body) => (body, false),
+            Err(_) => {
+                return json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request_too_large",
+                    "Cannot read request body",
+                );
+            }
         }
     };
-    let mut value: Value = match serde_json::from_slice(&body) {
+    let parsed = if decision_intake {
+        systemone::unique_json(&body)
+    } else {
+        serde_json::from_slice(&body)
+    };
+    let mut value: Value = match parsed {
         Ok(value) => value,
+        Err(_) if decision_intake => {
+            return systemone::invalid(
+                "Decision requests require valid JSON without duplicate fields",
+            );
+        }
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "invalid_json", "Invalid JSON"),
     };
     let Some(name) = value
@@ -230,8 +332,44 @@ pub(crate) async fn dispatch(runtime: Arc<Runtime>, req: Request, endpoint: &str
             "Model unavailable",
         );
     };
+    if alias.endpoint == Endpoint::Systemone {
+        let Some(surface) = decision_surface else {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "wrong_endpoint",
+                "Decision aliases support Chat Completions, Responses and System One",
+            );
+        };
+        if !decision_intake {
+            if let Err(error) = systemone::authorize_route(&credential, alias) {
+                crate::audit::requested_alias(&name);
+                runtime.requests.fetch_add(1, Ordering::Relaxed);
+                runtime.rejects.fetch_add(1, Ordering::Relaxed);
+                return error.response();
+            }
+            return if body.len() > alias.context_limit as usize {
+                json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request_too_large",
+                    "Decision request exceeds its alias byte limit",
+                )
+            } else {
+                systemone::invalid("Decision model must appear once in the request")
+            };
+        }
+        return decision_openai::dispatch(
+            &runtime,
+            &credential,
+            &headers,
+            (value, body),
+            &name,
+            surface,
+            started,
+        )
+        .await;
+    }
     if let Some(route_name) = &alias.passthrough_route {
-        if (endpoint == "/embeddings") != (alias.endpoint == Endpoint::Embedding) {
+        if !passthrough_endpoint_allowed(endpoint, alias.endpoint) {
             return json_error(
                 StatusCode::BAD_REQUEST,
                 "wrong_endpoint",

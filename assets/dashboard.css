@@ -83,6 +83,9 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .route-detail-content h3:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 .route-detail-back { margin-bottom: .75rem; }
 .route-detail-status { color: var(--muted); font-weight: 700; }
+.route-observation { margin-top: .9rem; padding: .6rem .75rem; background: var(--soft); border: 1px solid var(--line); border-radius: .45rem; }
+.route-observation summary { cursor: pointer; padding: .25rem 0; font-weight: 800; }
+.route-observation dl { margin-top: .6rem; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .route-detail-probes { display: grid; gap: .65rem; margin-top: .9rem; }
 dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .35rem .7rem; margin: 0; font-size: .9rem; }
 dt { color: var(--muted); } dd { margin: 0; font-weight: 700; text-align: right; overflow-wrap: anywhere; }
