@@ -152,6 +152,11 @@ request alone does not prove the backend is serving. Confirm a missing or
 incorrect bearer is rejected, and inspect authenticated `/healthz` or `/status`
 if the completion returns `503`.
 
+For a coding-agent deployment, use the [bounded Qwen4 tool qualification
+check](QUALIFICATION.md#qualify-a-qwen4-tool-route-without-executing-tools)
+before enabling tools on the intended alias. A greeting only qualifies
+ordinary text.
+
 ## 5. Optional background service
 
 Only do this after the foreground checks pass. The installer uses the current
