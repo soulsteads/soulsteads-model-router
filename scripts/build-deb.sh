@@ -9,5 +9,5 @@ output=${1:-dist/debian}
 source_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
-"$source_root/scripts/build-linux-bundle.sh" "$scratch"
-python3 -B "$source_root/scripts/package-deb.py" "$scratch/soulsteads-model-router-linux-x86_64" "$output"
+bundle=$("$source_root/scripts/build-linux-bundle.sh" "$scratch")
+python3 -B "$source_root/scripts/package-deb.py" "$scratch/$bundle" "$output"

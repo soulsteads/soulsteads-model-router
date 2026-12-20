@@ -19,6 +19,8 @@ EXTRA = ['LiteLLM-LICENSE.txt']
 class DebianPackageTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.architecture = subprocess.check_output(['dpkg', '--print-architecture'], text=True).strip()
+        self.assertIn(self.architecture, ('amd64', 'arm64'))
         self.bundle = self.root / 'bundle'
         self.bundle.mkdir()
         source = self.root / 'main.c'
@@ -35,16 +37,20 @@ class DebianPackageTests(unittest.TestCase):
         return ['python3', '-B', str(script), str(self.bundle), str(output)]
 
     def build_package(self, command):
-        result = subprocess.run(command, cwd=self.root, check=True, text=True, stdout=subprocess.PIPE)
-        return Path(result.stdout.strip().splitlines()[-1])
+        result = subprocess.run(command, cwd=self.root, check=True, text=True, capture_output=True)
+        package = Path(result.stdout.removesuffix("\n"))
+        self.assertTrue(package.is_absolute())
+        self.assertEqual(result.stdout, str(package) + "\n")
+        self.assertTrue(package.is_file(), result.stdout)
+        return package
 
     def test_packages_only_the_production_elf_and_release_notices(self):
         root, bundle, notices = self.root, self.bundle, self.notices
         script = ROOT / 'scripts/package-deb.py'
         package = self.build_package(self.pack_command(script, root / 'output'))
         version = subprocess.check_output(['dpkg-deb', '-f', package, 'Version'], text=True).strip()
-        self.assertEqual(package.name, f'{PACKAGE}_{version}_amd64.deb')
-        self.assertEqual(subprocess.check_output(['dpkg-deb', '-f', package, 'Architecture'], text=True).strip(), 'amd64')
+        self.assertEqual(package.name, f'{PACKAGE}_{version}_{self.architecture}.deb')
+        self.assertEqual(subprocess.check_output(['dpkg-deb', '-f', package, 'Architecture'], text=True).strip(), self.architecture)
         self.assertIn('libc6 (>= ', subprocess.check_output(['dpkg-deb', '-f', package, 'Depends'], text=True))
         extracted = root / 'extracted'
         subprocess.run(['dpkg-deb', '-x', package, extracted], check=True)
@@ -82,7 +88,7 @@ class DebianPackageTests(unittest.TestCase):
                 package = self.build_package(self.pack_command(script, output))
                 version = subprocess.check_output(['dpkg-deb', '-f', package, 'Version'], text=True).strip()
                 self.assertEqual(version, expected)
-                self.assertEqual(package.name, f'{PACKAGE}_{expected}_amd64.deb')
+                self.assertEqual(package.name, f'{PACKAGE}_{expected}_{self.architecture}.deb')
                 if expected != final:
                     subprocess.run(['dpkg', '--compare-versions', version, 'lt', final], check=True)
 

@@ -111,7 +111,7 @@ configure a backend, and make your first request. The
 [example policy](config/soulsteads-router.example.yaml) starts with one enabled text route;
 it needs your actual bind address, key path, model ID, and verified limits.
 Download a prebuilt archive from [GitHub Releases](https://github.com/soulsteads/soulsteads-model-router/releases).
-Look for Linux x86-64 or Apple Silicon Mac, and use the accompanying `SHA256SUMS`
+Look for native Intel or ARM archives for Linux and macOS, and use the accompanying `SHA256SUMS`
 to verify your download. Run the model server separately.
 
 If you run the [v0.3.0 binary](https://github.com/soulsteads/soulsteads-model-router/releases/tag/v0.3.0),

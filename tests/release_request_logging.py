@@ -125,7 +125,10 @@ def verify(binary):
             env = {"HOME": str(root), "PATH": os.environ.get("PATH", os.defpath)}
             log = root / "router.log"
             with log.open("wb") as output:
-                router = subprocess.Popen([binary, str(policy)], cwd=root, env=env,
+                # The policy control socket is derived from this argument. Use
+                # an explicit relative parent to fit Unix socket path limits
+                # even when the host's private temporary directory is long.
+                router = subprocess.Popen([binary, f"./{policy.name}"], cwd=root, env=env,
                                           stdout=output, stderr=output)
                 try:
                     accepted_id = wait_for_route(router, port, key, log)

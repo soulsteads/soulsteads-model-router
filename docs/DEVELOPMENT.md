@@ -166,18 +166,25 @@ to make a walkthrough appear easier.
 
 ## GitHub release builds
 
-Publishing a versioned GitHub release (for example, `gh release create v0.4.0`
-with the tag matching the Cargo package version) builds the tagged source for
-Linux x86-64 and Apple Silicon macOS. The workflow smoke-tests the native
-bundles and attaches both archives and one `SHA256SUMS`. Intel Mac builds are
-not part of the release. Use a mutable release for this post-publication
-workflow; GitHub does not let it add assets to an immutable published release.
+The release-preparation pull request and the matching main push build native
+archives on Intel and ARM Linux and macOS. The two Linux jobs also build Debian
+packages. An explicit manual run on main requires the exact main commit SHA.
+Each build tests the extracted tarball and the packaged CLI version and
+retains its payload with a platform checksum.
 
-Pull requests that change release inputs and manual runs build a Mac test
-artifact without publishing anything. Main-branch dependency/workflow changes
-also warm the separate Apple Silicon release dependency cache. The cache saves
-compiled dependencies, not the release executable; the job always builds and
-checks the tagged executable.
+After the exact main build, collect the four platform artifacts from that
+single first-attempt run. Verify each platform checksum before staging the
+six payloads in one clean directory, then run:
+
+```sh
+python3 scripts/release-manifest.py checksums v0.4.0 /absolute/staged-release
+```
+
+Use an exact tag on the reviewed main commit. Attach those six files and
+`SHA256SUMS` to a draft and verify the uploaded digests before publication.
+The published-event workflow checks the existing assets and the tag target.
+It never adds or replaces release files. macOS archives exercise native
+binaries and do not include Developer ID signatures or notarization.
 
 ## Before publishing
 

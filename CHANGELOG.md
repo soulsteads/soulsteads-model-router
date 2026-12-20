@@ -1,11 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
+
+Changes since [`v0.3.0`](https://github.com/soulsteads/soulsteads-model-router/releases/tag/v0.3.0).
+
+### Highlights
 
 - Finish the rename to `soulsteads-router` across the package, configuration
   paths, environment variables, affinity and routing headers, and metrics.
   See [the upgrade checklist](docs/MIGRATION.md#upgrade-the-router-name) before
   switching an existing installation.
+
+- Preserve upstream request capacity until disconnected clients' forwarded work
+  has finished. Use recent readiness checks and route capacity when admitting
+  new requests.
+- Reload routing policy without restarting the listener. Inspect the current
+  state and reload outcome from the operator dashboard.
+- Publish native Linux and macOS archives for x86-64 and ARM64, with Debian
+  packages for both Linux architectures. Each asset is covered by one
+  `SHA256SUMS` manifest.
 
 ## 0.3.0
 
