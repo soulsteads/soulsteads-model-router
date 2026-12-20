@@ -282,6 +282,8 @@
   }
 
   function renderRouteDetail(data) {
+    const previous = routeDetail.querySelector(".route-observation");
+    const expanded = previous?.dataset.route === selectedRoute && previous.open;
     clear(routeDetail);
     const route = selectedRoute && data.routes && data.routes[selectedRoute];
     if (!route || typeof route !== "object") {
@@ -317,6 +319,7 @@
         ["Last successful qualification", age(route.last_successful_qualification_age_seconds)],
       ]),
     );
+    routeDetail.append(renderRouteObservation(name, route.recent_request, expanded));
     const probes = element("div", undefined, "route-detail-probes");
     if (route.last_probe) probes.append(probeItem(selectedRoute, "Latest probe", route.last_probe));
     if (route.last_failed_probe) probes.append(probeItem(selectedRoute, "Last failed probe", route.last_failed_probe));
@@ -324,6 +327,81 @@
     routeDetail.append(probes);
     routeDetail.append(renderBackendTelemetry(route.server_metrics));
     return heading;
+  }
+
+  function renderRouteObservation(route, request, expanded) {
+    const details = element("details", undefined, "route-observation");
+    details.dataset.route = route;
+    details.open = expanded;
+    details.append(element("summary", "Why this model?"));
+    if (!request) {
+      details.append(element("p", "No recent managed request ended on this route.", "section-note"));
+      return details;
+    }
+
+    const label = (table, value) => namedEntry(table, value) || "Unavailable";
+    const reasons = {
+      only_eligible: "Only eligible route",
+      occupancy_rank: "Capacity ranking",
+      affinity_tie: "Existing affinity broke the tie",
+      priority_tie: "Configured priority broke the tie",
+      rotation_tie: "Rotation broke the tie",
+    };
+    const policy = {
+      rule: "Matched a policy rule",
+      default: "Used the policy default",
+      decision: "Selected by the policy decision model",
+      pin: "Reused the pinned policy target",
+      shadow: "Served the shadow policy baseline",
+    };
+    const outcome = {
+      success_first_attempt: "Completed",
+      recovered_after_retry: "Completed after retry",
+      failed: "Failed",
+      failed_after_retry: "Failed after retry",
+      overload: "Capacity unavailable",
+      rejected: "Rejected",
+      cancelled: "Cancelled",
+    };
+    const fallback = {
+      existing_affinity: "Existing affinity kept the fallback route eligible",
+      no_eligible_primary: "No eligible primary route",
+    };
+    const previousOutcome = {
+      status: "Upstream HTTP error",
+      transport: "Upstream transport error",
+      timeout: "Upstream timeout",
+      first_output_timeout: "Upstream first-output timeout",
+      invalid_body: "Invalid upstream response",
+    };
+    const backend = { complete: "Complete", failed: "Failed", incomplete: "Incomplete" };
+    const ms = (value) => safeNumber(value) === null ? "Unavailable" : `${number(value)} ms`;
+    const snapshotAge = safeNumber(request.age_seconds);
+    const entries = [
+      ["Request ID", configuredText(request.request_id) || "Unavailable"],
+      ["Age at snapshot", snapshotAge === null ? "Unavailable" : `${number(snapshotAge)} s`],
+      ["Requested alias", configuredText(request.requested_alias) || "Unavailable"],
+      ["Selected alias", configuredText(request.selected_alias) || "Unavailable"],
+      ["Route selection", label(reasons, request.selection_reason)],
+      ["Result", label(outcome, request.outcome)],
+      ["Backend result", label(backend, request.backend_outcome)],
+      ["Route health at dispatch", configuredText(request.route_status_at_attempt)?.replaceAll("_", " ") || "Unavailable"],
+      ["Configured first hop", label({ loopback: "Loopback", tailnet: "Tailnet" }, request.endpoint_address_scope)],
+      ["Validated upstream model", configuredText(request.validated_upstream_model) || "Unavailable"],
+      ["Attempts", number(request.attempts)],
+      ["Request duration", ms(request.elapsed_ms)],
+      ["First streamed output", ms(request.first_output_ms)],
+      ["Reported input tokens", number(request.usage?.input_tokens)],
+      ["Reported output tokens", number(request.usage?.output_tokens)],
+    ];
+    if (request.policy_reason) entries.splice(3, 0, ["Policy decision", label(policy, request.policy_reason)]);
+    if (request.fallback_reason) entries.push(["Fallback route", label(fallback, request.fallback_reason)]);
+    if (request.prior_attempt_outcome) entries.push(["Prior attempt", label(previousOutcome, request.prior_attempt_outcome)]);
+    details.append(
+      element("p", "Most recent observed request in this snapshot. Refresh to check for a newer receipt.", "section-note"),
+      definitionList(entries),
+    );
+    return details;
   }
 
   function renderBackendTelemetry(metrics) {

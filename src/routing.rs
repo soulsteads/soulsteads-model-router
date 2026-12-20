@@ -53,6 +53,14 @@ enum SelectionReason {
     RotationTie,
     NoEligible,
 }
+
+pub(super) struct SelectedRoute {
+    pub idx: usize,
+    pub permit: OwnedSemaphorePermit,
+    pub reason: &'static str,
+    pub fallback_reason: Option<&'static str>,
+}
+
 impl SelectionReason {
     fn name(self) -> &'static str {
         match self {
@@ -247,7 +255,7 @@ pub(super) fn route_ineligibility(
     }
     if !obs
         .qualified
-        .is_some_and(|t| t.elapsed() <= Duration::from_secs(900))
+        .is_some_and(|t| t.elapsed() <= status::QUALIFICATION_MAX_AGE)
     {
         return Some("stale_qualification");
     }
@@ -269,7 +277,7 @@ pub(super) fn select_route(
     excluded: &[usize],
     affinity_key: Option<&[u8; 32]>,
     allowed_routes: &[String],
-) -> Option<(usize, OwnedSemaphorePermit)> {
+) -> Option<SelectedRoute> {
     // Serialize the utilization snapshot, tie rotation, and physical admission.
     let mut selection = runtime.selection.lock().unwrap();
     let now = Instant::now();
@@ -375,7 +383,7 @@ pub(super) fn select_route(
                 .then_with(|| selection.last_selected[a.0].cmp(&selection.last_selected[b.0]))
         });
         let candidate = candidates.remove(0);
-        let (idx, priority, _) = candidate;
+        let (idx, priority, fallback_only) = candidate;
         let reason = candidates
             .first()
             .map_or(SelectionReason::OnlyEligible, |other| {
@@ -435,7 +443,17 @@ pub(super) fn select_route(
                 affinity_hit = preferred == Some(idx),
                 "route selected"
             );
-            return Some((idx, permit));
+            let fallback_reason = fallback_only.then_some(if pinned_eligible {
+                "existing_affinity"
+            } else {
+                "no_eligible_primary"
+            });
+            return Some(SelectedRoute {
+                idx,
+                permit,
+                reason: reason.name(),
+                fallback_reason,
+            });
         }
         record_skip(runtime, alias_name, idx, "race_full");
         audit.update(runtime, idx, Eligibility::RaceFull);

@@ -1,5 +1,66 @@
 use super::*;
 
+#[test]
+fn qualification_reuse_leaves_time_for_the_next_scheduled_probe() {
+    for (refresh, age, reuse) in [
+        (30, 599, true),
+        (30, 600, false),
+        (300, 554, true),
+        (300, 555, false),
+        (300, 597, false),
+        (450, 450, false),
+        (3600, 0, false),
+    ] {
+        assert_eq!(
+            status::can_reuse_qualification(Duration::from_secs(age), Duration::from_secs(refresh)),
+            reuse,
+            "refresh {refresh}s, qualification age {age}s"
+        );
+    }
+}
+
+#[tokio::test]
+async fn operator_status_distinguishes_expired_evidence_from_full_capacity() {
+    let routes = vec![mock_route(json!({})).await];
+    let (_dir, runtime, _) = fixture_with_policy(&routes, "chat", json!({"refresh_seconds":30}));
+    let held = runtime.semaphores[0].try_acquire().unwrap();
+    let full = status::status_payload(&runtime);
+    assert_eq!(full["routes"]["route-0"]["state"], "serving");
+    assert_eq!(full["routes"]["route-0"]["active"], 1);
+    assert_eq!(full["routes"]["route-0"]["limit"], 1);
+    drop(held);
+
+    for (check_age, qualification_age, reason) in [
+        (Some(89), Some(899), None),
+        (Some(91), Some(899), Some("stale_health")),
+        (Some(89), Some(901), Some("stale_qualification")),
+        (None, Some(899), Some("stale_health")),
+        (Some(89), None, Some("stale_qualification")),
+        (Some(0), Some(0), None),
+    ] {
+        let now = Instant::now();
+        {
+            let mut observations = runtime.observations.lock().unwrap();
+            observations[0].checked = check_age.map(|age| now - Duration::from_secs(age));
+            observations[0].qualified = qualification_age.map(|age| now - Duration::from_secs(age));
+        }
+        let payload = status::status_payload(&runtime);
+        assert_eq!(
+            payload["routes"]["route-0"]["state"],
+            if reason.is_some() { "stale" } else { "serving" },
+            "health age {check_age:?}, qualification age {qualification_age:?}",
+        );
+        assert_eq!(
+            routing::route_ineligibility(&runtime, 0, false, 1, RequestCapabilities::default()),
+            reason,
+        );
+        assert_eq!(
+            runtime.observations.lock().unwrap()[0].status,
+            RouteStatus::Serving
+        );
+    }
+}
+
 // Isolated HTTP fixture: discovery/readiness and ordinary requests remain healthy,
 // but a shared-engine delay makes the one-token qualification response slow.
 async fn loaded_probe_route(
@@ -300,6 +361,214 @@ async fn qualification_admission_busy_is_observable_without_failure_accounting()
     assert_eq!(routes[0].calls.load(Ordering::Relaxed), 0);
     assert_eq!(runtime.route_failure_events[0].load(Ordering::Relaxed), 0);
     assert_eq!(traffic_counts(&runtime).0, vec![0]);
+}
+
+#[tokio::test]
+async fn qualification_refresh_loop_recovers_when_busy_route_becomes_idle() {
+    let routes = vec![
+        loaded_probe_route(
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(tokio::sync::Notify::new()),
+        )
+        .await,
+        loaded_probe_route(
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(tokio::sync::Notify::new()),
+        )
+        .await,
+    ];
+    let (dir, runtime, headers) = fixture(&routes, "chat");
+    let old_qualification = Instant::now() - Duration::from_secs(901);
+    {
+        let mut observations = runtime.observations.lock().unwrap();
+        observations[0].status = RouteStatus::Ready;
+        observations[0].qualified = Some(old_qualification);
+        observations[1].status = RouteStatus::Ready;
+        observations[1].qualified = None;
+    }
+    let held = runtime.semaphores[0].clone().try_acquire_owned().unwrap();
+    let app = Arc::new(AppState {
+        current: RwLock::new(runtime.clone()),
+        reload_lock: tokio::sync::Mutex::new(()),
+        path: dir.path().join("config.json"),
+        hindsight_admission: hindsight::Admission::default(),
+    });
+    let refresh = tokio::spawn(refresh_loop(app));
+    let skipped_at = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            {
+                let observations = runtime.observations.lock().unwrap();
+                if let Some(probe) = observations[0].last_probe
+                    && probe.outcome == "skipped_busy"
+                    && observations[1].status == RouteStatus::Serving
+                {
+                    break probe.at;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        invoke(runtime.clone(), headers.clone(), "chat", json!({}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(routes[1].calls.load(Ordering::Relaxed), 2);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        runtime.observations.lock().unwrap()[0]
+            .last_probe
+            .unwrap()
+            .at,
+        skipped_at
+    );
+    runtime.observations.lock().unwrap()[0].cooldown_until =
+        Some(Instant::now() + Duration::from_secs(30));
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 0);
+    runtime.observations.lock().unwrap()[0].cooldown_until = None;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if runtime.observations.lock().unwrap()[0].status == RouteStatus::Serving {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    refresh.abort();
+    assert_eq!(runtime.route_attempts[0].load(Ordering::Relaxed), 0);
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+    {
+        let observations = runtime.observations.lock().unwrap();
+        let observation = &observations[0];
+        assert!(observation.qualified.unwrap() > old_qualification);
+        assert_eq!(observation.last_probe.unwrap().outcome, "success");
+        assert!(observation.last_failed_probe.is_none());
+    }
+    assert_eq!(
+        invoke(runtime.clone(), headers, "chat", json!({}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(runtime.route_attempts[0].load(Ordering::Relaxed), 1);
+    assert_eq!(routes[0].calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn qualification_refresh_loop_keeps_a_second_busy_check_pending() {
+    let readiness_calls = Arc::new(AtomicU64::new(0));
+    let deferred_started = Arc::new(tokio::sync::Notify::new());
+    let resume_deferred = Arc::new(tokio::sync::Notify::new());
+    let serving_calls = Arc::new(AtomicU64::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async { axum::Json(json!({"data":[{"id":"fixture"}]})) }),
+        )
+        .route(
+            "/health",
+            get({
+                let readiness_calls = readiness_calls.clone();
+                let deferred_started = deferred_started.clone();
+                let resume_deferred = resume_deferred.clone();
+                move || {
+                    let ordinal = readiness_calls.fetch_add(1, Ordering::Relaxed);
+                    let deferred_started = deferred_started.clone();
+                    let resume_deferred = resume_deferred.clone();
+                    async move {
+                        if ordinal == 1 {
+                            deferred_started.notify_one();
+                            resume_deferred.notified().await;
+                        }
+                        StatusCode::OK
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post({
+                let serving_calls = serving_calls.clone();
+                move || {
+                    serving_calls.fetch_add(1, Ordering::Relaxed);
+                    async { axum::Json(json!({"model":"fixture","choices":[{}]})) }
+                }
+            }),
+        );
+    let route = MockRoute {
+        address,
+        task: tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
+        calls: serving_calls.clone(),
+    };
+    let routes = [route];
+    let (dir, runtime, _) = fixture(&routes, "chat");
+    let old_qualification = Instant::now() - Duration::from_secs(901);
+    runtime.observations.lock().unwrap()[0].qualified = Some(old_qualification);
+    let app = Arc::new(AppState {
+        current: RwLock::new(runtime.clone()),
+        reload_lock: tokio::sync::Mutex::new(()),
+        path: dir.path().join("config.json"),
+        hindsight_admission: hindsight::Admission::default(),
+    });
+    let held = runtime.semaphores[0].clone().try_acquire_owned().unwrap();
+    let refresh = tokio::spawn(refresh_loop(app));
+    let skipped = |after| {
+        let runtime = runtime.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let probe = runtime.observations.lock().unwrap()[0].last_probe;
+                    if let Some(probe) =
+                        probe.filter(|probe| probe.outcome == "skipped_busy" && probe.at > after)
+                    {
+                        break probe.at;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let first_skip = skipped(old_qualification).await;
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(3), deferred_started.notified())
+        .await
+        .unwrap();
+    let held_again = runtime.semaphores[0].clone().try_acquire_owned().unwrap();
+    resume_deferred.notify_one();
+    skipped(first_skip).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(readiness_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(serving_calls.load(Ordering::Relaxed), 0);
+    drop(held_again);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if runtime.observations.lock().unwrap()[0]
+                .qualified
+                .is_some_and(|at| at > old_qualification)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    refresh.abort();
+    assert_eq!(readiness_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(serving_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(runtime.route_attempts[0].load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

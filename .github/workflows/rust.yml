@@ -52,6 +52,11 @@ jobs:
         save-if: ${{ ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
     - name: Build
       run: cargo build --locked --verbose
+    - name: Verify standalone Bash quickstart
+      run: |
+        python3 -B tests/test_quickstart_startup.py -v
+        python3 -B tests/quickstart.py
+        python3 -B tests/quickstart.py --release
     - uses: actions/setup-node@v4
       with:
         node-version: '22'
