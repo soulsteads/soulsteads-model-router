@@ -8,24 +8,25 @@ fi
 RUNNER_TEMP=$(cd -- "$1" && pwd -P)
 target=$2
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$ ]]
 case "$target" in
   x86_64-unknown-linux-gnu)
-    bundle=soulsteads-model-router-linux-x86_64
-    ;;
+    system=Linux machine=x86_64 bundle=soulsteads-model-router-linux-x86_64 ;;
+  aarch64-unknown-linux-gnu)
+    system=Linux machine=aarch64 bundle=soulsteads-model-router-linux-aarch64 ;;
   aarch64-apple-darwin)
-    [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || {
-      echo 'The macOS bundle must be built and tested on Apple Silicon.' >&2
-      exit 1
-    }
-    version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
-    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$ ]]
-    bundle="soulsteads-model-router-v${version}-macos-arm64"
-    ;;
+    system=Darwin machine=arm64 bundle="soulsteads-model-router-v${version}-macos-arm64" ;;
+  x86_64-apple-darwin)
+    system=Darwin machine=x86_64 bundle="soulsteads-model-router-v${version}-macos-x86_64" ;;
   *)
     printf 'Unsupported release target: %s\n' "$target" >&2
-    exit 2
-    ;;
+    exit 2 ;;
 esac
+if [[ $(uname -s) != "$system" || $(uname -m) != "$machine" ]]; then
+  printf 'Release target %s needs a native %s %s runner.\n' "$target" "$system" "$machine" >&2
+  exit 1
+fi
 mkdir "$RUNNER_TEMP/$bundle"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$RUNNER_TEMP/release-target}"
 export CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo
@@ -37,10 +38,12 @@ install -m 0755 "$binary" "$RUNNER_TEMP/$bundle/soulsteads-router"
 PYTHONDONTWRITEBYTECODE=1 python3 tests/service_install_validation.py --binary "$RUNNER_TEMP/$bundle/soulsteads-router" >&2
 install -m 0644 LICENSE NOTICE "$RUNNER_TEMP/$bundle/"
 install -m 0644 third_party/LiteLLM-LICENSE.txt "$RUNNER_TEMP/$bundle/"
-# The router takes a config path, not --help. Validate a disposable fixture without starting it.
+[[ $("$RUNNER_TEMP/$bundle/soulsteads-router" --version) == "soulsteads-router $version" ]]
+# Validate a disposable configuration without starting the service.
 (
   umask 077
   smoke=$(mktemp -d "$RUNNER_TEMP/soulsteads-router-smoke.XXXXXXXX")
+  trap 'find "$smoke" -xdev -depth -delete' EXIT
   openssl rand -hex 32 > "$smoke/smoke.key"
   key_path=$(jq -Rn --arg path "$smoke/smoke.key" '$path')
   cat > "$smoke/smoke.yaml" <<YAML

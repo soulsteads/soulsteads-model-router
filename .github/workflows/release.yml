@@ -2,14 +2,22 @@ name: GitHub Release assets
 
 on:
   workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: 'Exact current public main commit to package'
+        type: string
+        required: true
   release:
     types: [published]
   push:
     branches: [main]
-    # Warm the Apple Silicon release cache on main after dependency/workflow changes.
     paths:
       - .github/workflows/release.yml
       - scripts/build-release-bundle.sh
+      - scripts/build-linux-bundle.sh
+      - scripts/build-deb.sh
+      - scripts/package-deb.py
+      - scripts/release-manifest.py
       - Cargo.toml
       - Cargo.lock
   pull_request:
@@ -19,6 +27,7 @@ on:
       - scripts/build-release-bundle.sh
       - scripts/build-deb.sh
       - scripts/package-deb.py
+      - scripts/release-manifest.py
       - tests/test_debian_package.py
       - 'tests/test_release_*.py'
       - tests/release_request_logging.py
@@ -37,217 +46,126 @@ permissions:
 
 jobs:
   build:
-    name: Build and verify Linux release assets
-    if: github.event_name != 'push'
-    runs-on: ubuntu-24.04
+    if: github.event_name != 'release'
+    name: Build, package and verify ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, platform: linux-x86_64, target: x86_64-unknown-linux-gnu, machine: x86_64, deb: amd64}
+          - {runner: ubuntu-24.04-arm, platform: linux-aarch64, target: aarch64-unknown-linux-gnu, machine: aarch64, deb: arm64}
+          - {runner: macos-15-intel, platform: macos-x86_64, target: x86_64-apple-darwin, machine: x86_64}
+          - {runner: macos-15, platform: macos-arm64, target: aarch64-apple-darwin, machine: arm64}
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      PLATFORM: ${{ matrix.platform }}
+      TARGET: ${{ matrix.target }}
+      EXPECTED_MACHINE: ${{ matrix.machine }}
+      DEBIAN_ARCH: ${{ matrix.deb }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Test release assets and dependency notices offline
+      - name: Verify exact checkout and native runner
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          actual=$(git log -1 --format=%H)
+          printf 'Checked out %s (tree %s) on %s %s\n' "$actual" "$(git rev-parse HEAD^{tree})" "$(uname -s)" "$(uname -m)"
+          [[ "$actual" == "$GITHUB_SHA" && "$(uname -m)" == "$EXPECTED_MACHINE" ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main && "$EXPECTED_SHA" == "$actual" ]]
+          fi
+      - name: Test release and notice handling
         run: python3 -B -m unittest discover -s tests -p 'test_release_*.py' -v
-      - name: Prepare Rust build environment
+      - name: Prepare native compiler and Debian tools
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake libssl-dev
-          rustup toolchain install 1.100.0 --profile minimal --target x86_64-unknown-linux-gnu
-      - name: Locate the existing Cargo target directory
-        id: cargo-target
-        run: |
-          target=$(realpath -m --relative-to "$GITHUB_WORKSPACE" "$RUNNER_TEMP/release-target")
-          printf 'directory=%s\n' "$target" >> "$GITHUB_OUTPUT"
-      - name: Cache compiled Rust dependencies
+          python3 -B tests/test_debian_package.py
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
+      - name: Cache compiled native dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         continue-on-error: true
-        env:
-          RUSTUP_TOOLCHAIN: '1.100.0'
         with:
-          prefix-key: router-release-v1
+          prefix-key: router-release-native-v1
+          key: ${{ matrix.target }}
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST ImageOS
           cache-bin: 'false'
-          key: x86_64-unknown-linux-gnu
-          workspaces: . -> ${{ steps.cargo-target.outputs.directory }}
-          save-if: ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
-      - name: Build and package the production executable
-        shell: bash
+          cache-workspace-crates: 'false'
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+      - name: Build, package and verify installed tarball and Debian binary
         run: |
-          scripts/build-linux-bundle.sh "$RUNNER_TEMP"
-          mkdir -p dist
-          tar -czf "dist/soulsteads-model-router-linux-x86_64.tar.gz" -C "$RUNNER_TEMP" "soulsteads-model-router-linux-x86_64"
-      - name: Verify packaged default request logging on loopback
-        run: |
-          python3 -B tests/release_request_logging.py \
-            --binary "$RUNNER_TEMP/soulsteads-model-router-linux-x86_64/soulsteads-router"
-      - name: Generate and verify asset checksums
-        working-directory: dist
-        run: |
-          sha256sum -- soulsteads-model-router-linux-x86_64.tar.gz > SHA256SUMS
-          sha256sum --strict --check SHA256SUMS
-      - name: Build and verify Debian package
-        if: github.event_name != 'release'
-        run: |
-          python3 -B tests/test_debian_package.py
-          python3 -B scripts/package-deb.py "$RUNNER_TEMP/soulsteads-model-router-linux-x86_64" "$RUNNER_TEMP/debian"
-      - name: Save Debian package for testing
-        if: github.event_name != 'release'
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          scratch=$(mktemp -d "$RUNNER_TEMP/router-packages.XXXXXXXX")
+          if [[ "$PLATFORM" == linux-* ]]; then
+            bundle=$(scripts/build-linux-bundle.sh "$scratch")
+            [[ "$(dpkg --print-architecture)" == "$DEBIAN_ARCH" ]]
+          else
+            bundle=$(scripts/build-release-bundle.sh "$scratch" "$TARGET")
+            lipo "$scratch/$bundle/soulsteads-router" -verify_arch "$EXPECTED_MACHINE"
+          fi
+          mkdir dist
+          python3 -B scripts/release-manifest.py archive "$scratch/$bundle" "dist/$bundle.tar.gz" "$SOURCE_DATE_EPOCH"
+          mkdir "$scratch/installed"
+          tar -xzf "dist/$bundle.tar.gz" -C "$scratch/installed"
+          binary="$scratch/installed/$bundle/soulsteads-router"
+          [[ "$("$binary" --version)" == "soulsteads-router $version" ]]
+          test -s "$scratch/installed/$bundle/dependency-notices/INDEX.tsv"
+          python3 -B tests/service_install_validation.py --binary "$binary"
+          python3 -B tests/release_request_logging.py --binary "$binary"
+          if [[ "$PLATFORM" == linux-* ]]; then
+            deb=$(python3 -B scripts/package-deb.py "$scratch/$bundle" dist)
+            [[ "$(dpkg-deb -f "$deb" Architecture)" == "$DEBIAN_ARCH" ]]
+            [[ "$(dpkg-deb -f "$deb" Version)" == "$version-1" ]]
+            mkdir "$scratch/deb"
+            dpkg-deb -x "$deb" "$scratch/deb"
+            installed="$scratch/deb/usr/bin/soulsteads-router"
+            cmp "$binary" "$installed"
+            [[ "$("$installed" --version)" == "soulsteads-router $version" ]]
+            test -s "$scratch/deb/usr/share/doc/soulsteads-model-router/dependency-notices/INDEX.tsv"
+          fi
+          python3 -B scripts/release-manifest.py checksums "v$version" dist --platform "$PLATFORM"
+          (
+            cd dist
+            shasum -a 256 -c SHA256SUMS
+          )
+      - name: Retain exact native release inputs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: soulsteads-model-router-deb-amd64
-          path: ${{ runner.temp }}/debian/*.deb
-          if-no-files-found: error
-          retention-days: 7
-      - name: Pass assets to the publishing job
-        if: github.event_name == 'release'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: release-assets
+          name: router-release-${{ matrix.platform }}-${{ github.sha }}
           path: dist/
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
 
-  build-macos:
-    name: Build and verify macOS Apple Silicon release assets
-    runs-on: macos-15
-    timeout-minutes: 40
-    env:
-      RUSTUP_TOOLCHAIN: '1.100.0'
-      CARGO_PROFILE_RELEASE_DEBUG: '0'
-      CARGO_PROFILE_RELEASE_STRIP: debuginfo
+  verify-published:
+    if: github.event_name == 'release' && github.event.action == 'published'
+    name: Verify prepopulated release and manifests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Prepare native Rust toolchain
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-apple-darwin
-      - name: Cache compiled Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        continue-on-error: true
-        with:
-          prefix-key: router-release-macos-v1
-          key: aarch64-apple-darwin-release
-          env-vars: CARGO CC CFLAGS CXX CMAKE RUST ImageOS
-          cache-bin: 'false'
-          cache-workspace-crates: 'false'
-          save-if: ${{ ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
-      - name: Build and smoke-test the macOS bundle
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
-          bundle=$(scripts/build-release-bundle.sh "$RUNNER_TEMP" aarch64-apple-darwin)
-          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
-            [[ "$bundle" == "soulsteads-model-router-${RELEASE_TAG}-macos-arm64" ]]
-          fi
-          lipo "$RUNNER_TEMP/$bundle/soulsteads-router" -verify_arch arm64
-          mkdir -p dist
-          COPYFILE_DISABLE=1 tar -czf "dist/$bundle.tar.gz" -C "$RUNNER_TEMP" "$bundle"
-          (
-            cd dist
-            shasum -a 256 "$bundle.tar.gz" > SHA256SUMS
-            shasum -a 256 -c SHA256SUMS
-          )
-      - name: Save verified macOS archive
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: macos-arm64-release-assets
-          path: dist/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
-
-  publish:
-    name: Attach assets to the published release
-    if: github.event_name == 'release' && github.event.action == 'published'
-    needs: [build, build-macos]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    concurrency:
-      group: release-assets-${{ github.event.release.id }}
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: release-assets
-          path: dist/linux
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: macos-arm64-release-assets
-          path: dist/macos
-      - name: Verify and upload assets without replacing existing files
-        working-directory: dist
-        shell: bash
+      - name: Check existing asset manifest against GitHub
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ github.event.release.id }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$ ]]
-          linux_archive=soulsteads-model-router-linux-x86_64.tar.gz
-          mac_archive="soulsteads-model-router-${RELEASE_TAG}-macos-arm64.tar.gz"
-          files=("$linux_archive" "$mac_archive" SHA256SUMS)
-
-          verify_platform() (
-            cd -- "$1"
-            archive=$2
-            shopt -s dotglob nullglob
-            entries=(*)
-            if [[ ${#entries[@]} -ne 2 || ! -f "$archive" || -L "$archive" || ! -f SHA256SUMS || -L SHA256SUMS ]]; then
-              echo 'Expected exactly one regular release archive and its checksum.' >&2
-              exit 1
-            fi
-            # Compare exactly; never follow paths named inside an artifact manifest.
-            sha256sum -- "$archive" | cmp -s -- SHA256SUMS -
-          )
-          verify_platform linux "$linux_archive"
-          verify_platform macos "$mac_archive"
-          mv -- "linux/$linux_archive" "macos/$mac_archive" .
-          sha256sum -- "$linux_archive" "$mac_archive" > SHA256SUMS
-
-          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
-          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")
-          jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .draft == false' <<< "$release" > /dev/null
-          if jq -e '.immutable == true' <<< "$release" > /dev/null; then
-            echo 'This release is immutable; GitHub requires assets to be attached before publication.' >&2
-            exit 1
-          fi
-
-          # Confirm the tag has not moved since the event. Annotated tags have a peeled ref.
-          ref="refs/tags/$RELEASE_TAG"
-          refs=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}")
-          object=$(awk -v ref="$ref" '$2 == ref { print $1 }' <<< "$refs")
-          peeled=$(awk -v ref="$ref^{}" '$2 == ref { print $1 }' <<< "$refs")
-          [[ "${peeled:-$object}" == "$GITHUB_SHA" ]]
-
-          # Read from the immutable artifact handoff, and upload to the exact event release ID.
-          # Resume interrupted uploads only when already-present bytes are identical.
-          existing=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100")
-          for file in "${files[@]}"; do
-            expected="sha256:$(sha256sum -- "$file" | cut -d ' ' -f 1)"
-            prior=$(jq -c --arg name "$file" 'flatten | map(select(.name == $name))' <<< "$existing")
-            if [[ "$prior" == '[]' ]]; then
-              continue
-            fi
-            if ! jq -e --arg digest "$expected" 'length == 1 and .[0].digest == $digest and .[0].state == "uploaded"' <<< "$prior" > /dev/null; then
-              printf 'Asset already exists with different or unverified bytes: %s\n' "$file" >&2
-              exit 1
-            fi
-          done
-          for file in "${files[@]}"; do
-            if jq -e --arg name "$file" 'flatten | any(.name == $name)' <<< "$existing" > /dev/null; then
-              continue
-            fi
-            asset_name=$(jq -rn --arg name "$file" '$name | @uri')
-            expected="sha256:$(sha256sum -- "$file" | cut -d ' ' -f 1)"
-            curl --silent --show-error --fail-with-body --max-time 180 \
-              -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
-              --data-binary "@$file" \
-              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$asset_name" \
-              | jq -e --arg name "$file" --arg digest "$expected" \
-                  '.name == $name and .digest == $digest and .state == "uploaded"' > /dev/null
-          done
+          python3 -B scripts/release-manifest.py verify-published "$RELEASE_TAG" "$GITHUB_REPOSITORY" "$RELEASE_ID" "$GITHUB_SHA"

@@ -35,8 +35,12 @@ class DebianPackageTests(unittest.TestCase):
         return ['python3', '-B', str(script), str(self.bundle), str(output)]
 
     def build_package(self, command):
-        result = subprocess.run(command, cwd=self.root, check=True, text=True, stdout=subprocess.PIPE)
-        return Path(result.stdout.strip().splitlines()[-1])
+        result = subprocess.run(command, cwd=self.root, check=True, text=True, capture_output=True)
+        package = Path(result.stdout.removesuffix("\n"))
+        self.assertTrue(package.is_absolute())
+        self.assertEqual(result.stdout, str(package) + "\n")
+        self.assertTrue(package.is_file(), result.stdout)
+        return package
 
     def test_packages_only_the_production_elf_and_release_notices(self):
         root, bundle, notices = self.root, self.bundle, self.notices
