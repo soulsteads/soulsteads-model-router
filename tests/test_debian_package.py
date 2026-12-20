@@ -19,6 +19,8 @@ EXTRA = ['LiteLLM-LICENSE.txt']
 class DebianPackageTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.architecture = subprocess.check_output(['dpkg', '--print-architecture'], text=True).strip()
+        self.assertIn(self.architecture, ('amd64', 'arm64'))
         self.bundle = self.root / 'bundle'
         self.bundle.mkdir()
         source = self.root / 'main.c'
@@ -47,8 +49,8 @@ class DebianPackageTests(unittest.TestCase):
         script = ROOT / 'scripts/package-deb.py'
         package = self.build_package(self.pack_command(script, root / 'output'))
         version = subprocess.check_output(['dpkg-deb', '-f', package, 'Version'], text=True).strip()
-        self.assertEqual(package.name, f'{PACKAGE}_{version}_amd64.deb')
-        self.assertEqual(subprocess.check_output(['dpkg-deb', '-f', package, 'Architecture'], text=True).strip(), 'amd64')
+        self.assertEqual(package.name, f'{PACKAGE}_{version}_{self.architecture}.deb')
+        self.assertEqual(subprocess.check_output(['dpkg-deb', '-f', package, 'Architecture'], text=True).strip(), self.architecture)
         self.assertIn('libc6 (>= ', subprocess.check_output(['dpkg-deb', '-f', package, 'Depends'], text=True))
         extracted = root / 'extracted'
         subprocess.run(['dpkg-deb', '-x', package, extracted], check=True)
@@ -86,7 +88,7 @@ class DebianPackageTests(unittest.TestCase):
                 package = self.build_package(self.pack_command(script, output))
                 version = subprocess.check_output(['dpkg-deb', '-f', package, 'Version'], text=True).strip()
                 self.assertEqual(version, expected)
-                self.assertEqual(package.name, f'{PACKAGE}_{expected}_amd64.deb')
+                self.assertEqual(package.name, f'{PACKAGE}_{expected}_{self.architecture}.deb')
                 if expected != final:
                     subprocess.run(['dpkg', '--compare-versions', version, 'lt', final], check=True)
 
