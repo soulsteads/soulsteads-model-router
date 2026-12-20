@@ -46,7 +46,7 @@ pub(super) enum ValidatedBody {
 }
 
 #[derive(Clone, Copy)]
-enum UpstreamFailure {
+pub(super) enum UpstreamFailure {
     InvalidBody,
     Transport,
     Timeout,
@@ -72,7 +72,7 @@ impl UpstreamFailure {
         )
     }
 
-    fn category(self) -> &'static str {
+    pub(super) fn category(self) -> &'static str {
         match self {
             Self::InvalidBody => "invalid_body",
             Self::Transport => "transport",
@@ -83,10 +83,21 @@ impl UpstreamFailure {
     }
 }
 
-async fn bounded_json(mut response: reqwest::Response) -> Result<Value, UpstreamFailure> {
+pub(super) async fn bounded_json(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Value, UpstreamFailure> {
+    let bytes = bounded_body(response, max_bytes).await?;
+    serde_json::from_slice(&bytes).map_err(|_| UpstreamFailure::InvalidBody)
+}
+
+pub(super) async fn bounded_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, UpstreamFailure> {
     if response
         .content_length()
-        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+        .is_some_and(|length| length > max_bytes as u64)
     {
         return Err(UpstreamFailure::InvalidBody);
     }
@@ -94,7 +105,7 @@ async fn bounded_json(mut response: reqwest::Response) -> Result<Value, Upstream
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
-                if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
+                if chunk.len() > max_bytes - bytes.len() {
                     return Err(UpstreamFailure::InvalidBody);
                 }
                 bytes.extend_from_slice(&chunk);
@@ -109,7 +120,7 @@ async fn bounded_json(mut response: reqwest::Response) -> Result<Value, Upstream
             }
         }
     }
-    serde_json::from_slice(&bytes).map_err(|_| UpstreamFailure::InvalidBody)
+    Ok(bytes)
 }
 
 #[expect(
@@ -169,7 +180,7 @@ pub(super) async fn forward_validated(
                 "Insufficient request deadline remaining for another attempt",
             ));
         }
-        let (idx, permit) = match select_route(
+        let selected = match select_route(
             runtime,
             alias_name,
             alias,
@@ -195,6 +206,7 @@ pub(super) async fn forward_validated(
                 ));
             }
         };
+        let idx = selected.idx;
         let candidate = &runtime.policy.routes[idx];
         let Some(timeout) =
             policy.attempt_timeout(candidate.config.timeout_seconds, budget, started)
@@ -228,6 +240,8 @@ pub(super) async fn forward_validated(
             selection.admit(runtime)?;
         }
         let mut http_status = None;
+        crate::audit::route_selection(alias_name, &selected);
+        let permit = selected.permit;
         let mut attempt = crate::audit::Attempt::new(runtime, idx);
         let attempt_started = tokio::time::Instant::now();
         // Recompute remaining total time after preparing the request: preparation
@@ -310,7 +324,7 @@ pub(super) async fn forward_validated(
                     }
                     UpstreamFailure::InvalidBody
                 } else {
-                    match bounded_json(response).await {
+                    match bounded_json(response, MAX_RESPONSE_BYTES).await {
                         Ok(payload)
                             if contract.valid(
                                 &payload,
@@ -439,8 +453,14 @@ fn valid_choice_indexes(choices: &[Value]) -> bool {
 fn managed_choice_indexes_allow_a_legacy_single_choice() {
     use serde_json::json;
     assert!(valid_choice_indexes(&[json!({})]));
-    assert!(valid_choice_indexes(&[json!({"index": 1}), json!({"index": 0})]));
-    assert!(!valid_choice_indexes(&[json!({"index": 0}), json!({"index": 0})]));
+    assert!(valid_choice_indexes(&[
+        json!({"index": 1}),
+        json!({"index": 0})
+    ]));
+    assert!(!valid_choice_indexes(&[
+        json!({"index": 0}),
+        json!({"index": 0})
+    ]));
     assert!(!valid_choice_indexes(&[json!({"index": 1})]));
     assert!(!valid_choice_indexes(&[json!({}), json!({"index": 1})]));
 }

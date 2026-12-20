@@ -55,6 +55,7 @@ async fn chat_inner(
             "Model is not authorized",
         );
     }
+    crate::audit::requested_alias(&alias_name);
     if let Some(target) = match policy_target(
         &runtime,
         &credential,
@@ -297,6 +298,7 @@ async fn responses_inner(
             "Model is not authorized",
         );
     }
+    crate::audit::requested_alias(&alias_name);
     if let Some(target) = match policy_target(
         &runtime,
         &credential,
@@ -555,6 +557,7 @@ pub(super) async fn embeddings(
             "Model is not authorized",
         );
     }
+    crate::audit::requested_alias(alias_name);
     let Some(alias) = runtime.policy.config.aliases.get(alias_name) else {
         return json_error(
             StatusCode::NOT_FOUND,
@@ -706,7 +709,7 @@ fn responses_json_backend_outcome(payload: &Value) -> Option<&'static str> {
     }
 }
 
-fn normalized_json(payload: Value) -> Response {
+pub(super) fn normalized_json(payload: Value) -> Response {
     let mut result = Response::new(Body::from(payload.to_string()));
     result.headers_mut().insert(
         header::CONTENT_TYPE,

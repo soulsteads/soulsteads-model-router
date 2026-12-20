@@ -98,6 +98,7 @@ pub(crate) async fn forward(
 }
 
 pub(crate) async fn dispatch(runtime: Arc<Runtime>, req: Request, endpoint: &str) -> Response {
+    let started = Instant::now();
     crate::audit::bind(&runtime);
     // Authenticate before collecting a potentially unbounded body. Do not call
     // authorize(): that includes the managed-path token-bucket admission policy.
@@ -123,23 +124,62 @@ pub(crate) async fn dispatch(runtime: Arc<Runtime>, req: Request, endpoint: &str
             .get(name)
             .is_some_and(|a| a.passthrough_route.is_some())
     });
-    let max = if may_passthrough {
+    let is_decision = |name: &String| {
+        runtime
+            .policy
+            .config
+            .aliases
+            .get(name)
+            .is_some_and(|alias| alias.endpoint == Endpoint::Systemone)
+    };
+    let decision_surface = decision_openai::Surface::from_path(endpoint);
+    let may_decide = decision_surface.is_some() && credential.aliases.iter().any(is_decision);
+    let decision_only = may_decide && credential.aliases.iter().all(is_decision);
+    let legacy_limit = if decision_only {
+        systemone::MAX_REQUEST_BYTES
+    } else if may_passthrough {
         usize::MAX
     } else {
         8 * 1024 * 1024
     };
-    let body = match axum::body::to_bytes(req.into_body(), max).await {
-        Ok(body) => body,
-        Err(_) => {
-            return json_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "request_too_large",
-                "Cannot read request body",
-            );
+    let (body, decision_intake) = if may_decide {
+        match decision_intake::collect(
+            &runtime,
+            &credential,
+            &headers,
+            req.into_body(),
+            legacy_limit,
+            started,
+        )
+        .await
+        {
+            Ok(body) => body,
+            Err(error) => return error.response(),
+        }
+    } else {
+        match axum::body::to_bytes(req.into_body(), legacy_limit).await {
+            Ok(body) => (body, false),
+            Err(_) => {
+                return json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request_too_large",
+                    "Cannot read request body",
+                );
+            }
         }
     };
-    let mut value: Value = match serde_json::from_slice(&body) {
+    let parsed = if decision_intake {
+        systemone::unique_json(&body)
+    } else {
+        serde_json::from_slice(&body)
+    };
+    let mut value: Value = match parsed {
         Ok(value) => value,
+        Err(_) if decision_intake => {
+            return systemone::invalid(
+                "Decision requests require valid JSON without duplicate fields",
+            );
+        }
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "invalid_json", "Invalid JSON"),
     };
     let Some(name) = value
@@ -230,6 +270,36 @@ pub(crate) async fn dispatch(runtime: Arc<Runtime>, req: Request, endpoint: &str
             "Model unavailable",
         );
     };
+    if alias.endpoint == Endpoint::Systemone {
+        let Some(surface) = decision_surface else {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "wrong_endpoint",
+                "Decision aliases support Chat Completions, Responses and System One",
+            );
+        };
+        if !decision_intake {
+            return if body.len() > alias.context_limit as usize {
+                json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request_too_large",
+                    "Decision request exceeds its alias byte limit",
+                )
+            } else {
+                systemone::invalid("Decision model must appear once in the request")
+            };
+        }
+        return decision_openai::dispatch(
+            &runtime,
+            &credential,
+            &headers,
+            (value, body),
+            &name,
+            surface,
+            started,
+        )
+        .await;
+    }
     if let Some(route_name) = &alias.passthrough_route {
         if (endpoint == "/embeddings") != (alias.endpoint == Endpoint::Embedding) {
             return json_error(

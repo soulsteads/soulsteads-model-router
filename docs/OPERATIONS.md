@@ -120,6 +120,11 @@ policy or key-store control sockets through the dashboard.
   still require your own exact-backend testing.
 - Only eligible managed routes receive new work. Busy or unhealthy backends can
   cause `503`; the configured catalog alone does not prove available capacity.
+- A scheduled health check can renew serving qualification early if waiting for
+  the next check would leave too little time for discovery, readiness and serving
+  before qualification expires at 15 minutes. The configured refresh interval
+  still applies. An interval at or above 15 minutes can leave a healthy backend
+  ineligible between checks. Occupied backends can also miss renewal.
 - Physical admission is shared across adapters for one backend. Passthrough is
   an exception: its requests bypass admission and do not appear as active slots.
 - Traffic share means **upstream attempts**, not unique requests, token share,
