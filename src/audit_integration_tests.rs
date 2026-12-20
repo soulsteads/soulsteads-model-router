@@ -363,7 +363,7 @@ async fn audit_attempt_timeline_successful_recovery_and_metrics() {
     let terminal = &events.last().unwrap()["fields"];
     assert_eq!(terminal["outcome"], "recovered_after_retry");
     assert_eq!(terminal["total_tokens"], 10);
-    let status = crate::status::status_payload(&runtime);
+    let status = crate::status::http_status_payload(&runtime);
     let successful_route = &runtime.policy.routes[0].config;
     let failed_route = &runtime.policy.routes[1].config;
     let receipt = &status["routes"][&successful_route.name]["recent_request"];

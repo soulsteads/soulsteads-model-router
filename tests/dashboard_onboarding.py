@@ -117,7 +117,39 @@ def check_onboarding(binary, directory, inference_port, dashboard_port, operator
         assert call("/dashboard", port=inference_port)[0] == 404
         assert call("/v1/models", headers={"Cookie": cookie})[0] == 404
         assert call("/status", port=inference_port, headers={"Cookie": cookie})[0] == 401
-        assert call("/status", port=inference_port, headers={"Authorization": f"Bearer {operator_key}"})[0] == 200
+        bearer = {"Authorization": f"Bearer {operator_key}"}
+        for _ in range(40):
+            result, _, body = call(status_path, headers={"Cookie": cookie})
+            assert result == 200, result
+            if json.loads(body)["routes"]["local"]["state"] == "serving":
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("synthetic receipt route did not qualify")
+        result, headers, completed = call("/v1/chat/completions", port=inference_port, method="POST", headers=bearer, data={
+            "model": "local-chat", "max_tokens": 1,
+            "messages": [{"role": "user", "content": "fixture-receipt-prompt"}],
+        })
+        assert result == 200 and json.loads(completed)["choices"][0]["message"]["content"] == "ok", (result, completed)
+        request_id = headers["X-Request-Id"]
+        result, headers, body = call(status_path, headers={"Cookie": cookie})
+        assert result == 200 and headers["Cache-Control"] == "no-store", result
+        receipt = json.loads(body)["routes"]["local"]["recent_request"]
+        assert receipt["request_id"] == request_id and receipt["selected_alias"] == "local-chat", receipt
+        assert b"fixture-receipt-prompt" not in body
+        result, headers, bearer_body = call("/status", port=inference_port, headers=bearer)
+        assert result == 200 and headers["Cache-Control"] == "no-store", result
+        bearer_receipt = json.loads(bearer_body)["routes"]["local"]["recent_request"]
+        assert receipt.keys() == bearer_receipt.keys()
+        assert {k: v for k, v in receipt.items() if k != "age_seconds"} == {
+            k: v for k, v in bearer_receipt.items() if k != "age_seconds"
+        }
+        cli = subprocess.run([str(binary), "status", "./policy.yaml", "--json"], cwd=directory,
+                             check=True, capture_output=True, timeout=10)
+        assert all("recent_request" not in route for route in json.loads(cli.stdout)["routes"].values()), (
+            "policy-control status must not include HTTP routing receipts"
+        )
+        print("routing_receipts_are_http_only: bearer and browser session retained; CLI omitted")
         draft_path = "/dashboard/routing/validate"
         original_policy = (directory / "policy.yaml").read_bytes()
         original_status = json.loads(body)

@@ -278,7 +278,7 @@ async fn router_status(State(console): State<Shared>, headers: HeaderMap) -> Res
         return problem(StatusCode::UNAUTHORIZED, "Sign in to view router status.");
     }
     let runtime = console.app.current();
-    let mut payload = status::status_payload(&runtime);
+    let mut payload = status::http_status_payload(&runtime);
     if signed_in {
         if console.routing_review.is_some() {
             payload["routing_reload_enabled"] = json!(true);

@@ -520,7 +520,7 @@ pub(super) async fn status(State(runtime): State<Arc<Runtime>>, headers: HeaderM
             "Operator credential required",
         );
     }
-    let payload = status_payload(&runtime);
+    let payload = http_status_payload(&runtime);
     let mut response = Response::new(Body::from(payload.to_string()));
     response
         .headers_mut()
@@ -532,10 +532,22 @@ pub(super) async fn status(State(runtime): State<Arc<Runtime>>, headers: HeaderM
     response
 }
 
+pub(super) fn http_status_payload(runtime: &Runtime) -> Value {
+    // Keep receipts off the policy-control socket: its CLI reader is size-bounded.
+    let mut payload = status_payload(runtime);
+    let receipts = runtime.route_receipts.lock().unwrap();
+    for (route, receipt) in runtime.policy.routes.iter().zip(receipts.iter()) {
+        payload["routes"][&route.config.name]["recent_request"] = receipt
+            .as_ref()
+            .and_then(|receipt| receipt.snapshot(&route.config))
+            .unwrap_or(Value::Null);
+    }
+    payload
+}
+
 pub(super) fn status_payload(runtime: &Runtime) -> Value {
     let observations = runtime.observations.lock().unwrap();
     let telemetry = runtime.backend_telemetry.lock().unwrap();
-    let receipts = runtime.route_receipts.lock().unwrap();
     let (attempts, recent) = traffic_counts(runtime);
     let total: u64 = attempts.iter().sum();
     let recent_total: u64 = recent.iter().sum();
@@ -545,7 +557,6 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
             "base_url": cfg.base_url, "model": cfg.model, "enabled": cfg.enabled,
             "physical_route": cfg.physical_route,
             "server_metrics": telemetry[physical_route_index(&runtime.policy, idx).unwrap_or(idx)].view_at(Instant::now(), Duration::from_secs(runtime.policy.config.refresh_seconds.saturating_mul(3))),
-            "recent_request": receipts[idx].as_ref().and_then(|receipt| receipt.snapshot(cfg)),
             "state": effective_route_status(runtime, idx, &observations).name(),
             "model_present": (cfg.kind != RouteKind::Systemone).then_some(observations[idx].model_present),
             "last_checked_age_seconds": observations[idx].checked.map(|at| at.elapsed().as_secs()),
@@ -570,7 +581,6 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
             "traffic_percent_5m": percent(recent[idx], recent_total),
         }))
     }).collect();
-    drop(receipts);
     drop(observations);
     let auth = runtime.auth.read().unwrap().clone();
     let active_credentials: Vec<&config::Credential> = auth
