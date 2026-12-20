@@ -660,7 +660,7 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
 }
 
 // Display allowlist: the audit identity projection includes private matcher literals.
-fn routing_status_projection(policy: &config::RoutingPolicy) -> Value {
+pub(super) fn routing_status_projection(policy: &config::RoutingPolicy) -> Value {
     let rules: Vec<_> = policy
         .rules
         .iter()
@@ -922,7 +922,12 @@ pub(super) fn make_runtime(
     let route_count = policy.routes.len();
     let policy_digest = crate::audit_identity::digest(&policy.config);
     if let Some(old) = previous {
-        let auth = if let Some(snapshot) = policy.key_snapshot.as_ref() {
+        let auth = if old.policy.config.routing_policies != policy.config.routing_policies {
+            if old.auth.read().unwrap().snapshot != policy.key_snapshot {
+                return Err("routing reload cannot update verifier authority".into());
+            }
+            old.auth.clone()
+        } else if let Some(snapshot) = policy.key_snapshot.as_ref() {
             let previous_auth = old.auth.read().unwrap().clone();
             Arc::new(RwLock::new(replaced_auth(
                 &previous_auth,
