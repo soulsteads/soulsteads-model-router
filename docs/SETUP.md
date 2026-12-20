@@ -5,6 +5,31 @@
 This guide starts a text-only gateway in the foreground. It does not install a
 model server, migrate an existing client, or replace another gateway.
 
+## Quickstart with a release binary
+
+Run this from any directory with Bash, Python 3, and an already running
+same-host model server. The server must return success at `/health` and
+support the OpenAI-compatible `/v1/models` and `/v1/chat/completions`
+endpoints. Review the [quickstart script](../install.sh) first if you prefer
+to download it before running.
+
+```bash
+(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-model-router/main/install.sh | bash -s -- --upstream http://127.0.0.1:8000/v1 --model YOUR_MODEL_ID --context 8192 --state "$HOME/router-first-run")
+```
+
+Replace the model ID and context limit with those of your server. An installed `soulsteads-router` on PATH is used as-is unless you pass `--download`. Otherwise the script downloads the pinned v0.3.0 Linux x86-64 archive (glibc 2.34+), verifies its SHA-256, and extracts only the executable to the new private state directory. On other platforms install a supported binary separately and pass `--binary /path/to/soulsteads-router`. Nothing is installed to PATH.
+
+The script rejects an occupied port before creating state. It then validates
+the policy, starts on `127.0.0.1:4011`, and confirms the connection belongs to
+the launched Router before sending the key for a text completion. No model
+is downloaded, no login is changed, and no service is installed. The key
+grants only the `local-chat` alias, not operator access; the script shows its
+file location but not its value. Stop with Ctrl-C, or pass `--check` to stop
+after verification. Interrupting `--check` before verification is not a
+successful check. To reuse your private policy, run the printed executable
+with its policy path. Use the full setup below for operator access or
+Tailnet deployments.
+
 ## Prerequisites
 
 - Linux with Rust/Cargo supporting edition 2024 and a C toolchain for bundled
