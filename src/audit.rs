@@ -246,16 +246,29 @@ impl RouteReceipt {
         if age > Duration::from_secs(300) {
             return None;
         }
-        let address_scope = reqwest::Url::parse(&route.base_url)
-            .ok()
-            .and_then(|url| url.host_str()?.parse::<std::net::IpAddr>().ok())
-            .map(|ip| {
+        let address_scope = if route.kind == crate::RouteKind::Systemone {
+            route.private_http_ip.map(|ip| {
+                let [first, second, ..] = ip.octets();
                 if ip.is_loopback() {
                     "loopback"
-                } else {
+                } else if first == 100 && (64..=127).contains(&second) {
                     "tailnet"
+                } else {
+                    "private_lan"
                 }
-            });
+            })
+        } else {
+            reqwest::Url::parse(&route.base_url)
+                .ok()
+                .and_then(|url| url.host_str()?.parse::<std::net::IpAddr>().ok())
+                .map(|ip| {
+                    if ip.is_loopback() {
+                        "loopback"
+                    } else {
+                        "tailnet"
+                    }
+                })
+        };
         Some(json!({
             "request_id": self.request_id,
             "age_seconds": age.as_secs(),

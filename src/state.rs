@@ -97,6 +97,7 @@ pub(crate) struct Runtime {
     pub(crate) auth_limiter: Arc<Semaphore>,
     pub(crate) client: reqwest::Client,
     pub(crate) probes: reqwest::Client,
+    pub(crate) systemone_clients: Vec<Option<reqwest::Client>>,
     pub(crate) codex_semaphore: Arc<Semaphore>,
     pub(crate) codex_client: reqwest::Client,
     pub(crate) hindsight_client: Option<reqwest::Client>,

@@ -33,7 +33,11 @@ const SESSION_TTL: Duration = Duration::from_secs(8 * 60 * 60);
 const SESSION_LIMIT: usize = 32;
 const ATTEMPT_INTERVAL: Duration = Duration::from_millis(400);
 
+#[path = "dashboard_reload.rs"]
+mod reload;
+
 struct Console {
+    routing_review: Option<Mutex<Option<reload::Review>>>,
     mode: AuthMode,
     app: Arc<AppState>,
     authority: String,
@@ -276,6 +280,9 @@ async fn router_status(State(console): State<Shared>, headers: HeaderMap) -> Res
     let runtime = console.app.current();
     let mut payload = status::http_status_payload(&runtime);
     if signed_in {
+        if console.routing_review.is_some() {
+            payload["routing_reload_enabled"] = json!(true);
+        }
         let config = &runtime.policy.config;
         let targets: std::collections::BTreeMap<_, _> = config
             .aliases
@@ -401,11 +408,17 @@ pub(super) async fn from_env(
             );
         }
     };
+    let routing_review = match env::var("SOULSTEADS_ROUTER_DASHBOARD_ROUTING_RELOAD").as_deref() {
+        Ok("1") => Some(Mutex::new(None)),
+        Ok("0") | Err(env::VarError::NotPresent) => None,
+        _ => return Err(io::Error::other("set dashboard routing reload to 0 or 1").into()),
+    };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let listener = TcpListener::bind(address).await?;
     let accounts = Accounts::open(&dir)?;
     let needs_setup = AtomicBool::new(accounts.needs_setup()?);
     let console = Arc::new(Console {
+        routing_review,
         app,
         origin,
         mode,
@@ -426,6 +439,7 @@ pub(super) async fn from_env(
         .route("/dashboard/login", post(login))
         .route("/dashboard/logout", post(logout))
         .route("/dashboard/status", get(router_status))
+        .route("/dashboard/routing/reload", post(reload::handle))
         .route("/favicon.svg", get(dashboard::favicon))
         .route("/favicon.png", get(dashboard::product_tile))
         .route("/assets/dashboard.css", get(dashboard::css))

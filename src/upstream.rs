@@ -46,7 +46,7 @@ pub(super) enum ValidatedBody {
 }
 
 #[derive(Clone, Copy)]
-enum UpstreamFailure {
+pub(super) enum UpstreamFailure {
     InvalidBody,
     Transport,
     Timeout,
@@ -72,7 +72,7 @@ impl UpstreamFailure {
         )
     }
 
-    fn category(self) -> &'static str {
+    pub(super) fn category(self) -> &'static str {
         match self {
             Self::InvalidBody => "invalid_body",
             Self::Transport => "transport",
@@ -83,10 +83,21 @@ impl UpstreamFailure {
     }
 }
 
-async fn bounded_json(mut response: reqwest::Response) -> Result<Value, UpstreamFailure> {
+pub(super) async fn bounded_json(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Value, UpstreamFailure> {
+    let bytes = bounded_body(response, max_bytes).await?;
+    serde_json::from_slice(&bytes).map_err(|_| UpstreamFailure::InvalidBody)
+}
+
+pub(super) async fn bounded_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, UpstreamFailure> {
     if response
         .content_length()
-        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+        .is_some_and(|length| length > max_bytes as u64)
     {
         return Err(UpstreamFailure::InvalidBody);
     }
@@ -94,7 +105,7 @@ async fn bounded_json(mut response: reqwest::Response) -> Result<Value, Upstream
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
-                if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
+                if chunk.len() > max_bytes - bytes.len() {
                     return Err(UpstreamFailure::InvalidBody);
                 }
                 bytes.extend_from_slice(&chunk);
@@ -109,7 +120,7 @@ async fn bounded_json(mut response: reqwest::Response) -> Result<Value, Upstream
             }
         }
     }
-    serde_json::from_slice(&bytes).map_err(|_| UpstreamFailure::InvalidBody)
+    Ok(bytes)
 }
 
 #[expect(
@@ -313,7 +324,7 @@ pub(super) async fn forward_validated(
                     }
                     UpstreamFailure::InvalidBody
                 } else {
-                    match bounded_json(response).await {
+                    match bounded_json(response, MAX_RESPONSE_BYTES).await {
                         Ok(payload)
                             if contract.valid(
                                 &payload,

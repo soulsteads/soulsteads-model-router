@@ -33,10 +33,12 @@ Every supported endpoint listed below requires a bearer credential, with one exc
 filtered by that credential's policy. Operator access is additionally required
 for `/healthz`, `/status`, and `/metrics`.
 
-- `GET /v1/models`: authorized configured aliases. Local aliases carry context metadata; routing-policy aliases and native Copilot/Codex entries carry only `model_info` without context limits.
+- `GET /v1/models`: authorized configured aliases. Local aliases carry context metadata; routing-policy aliases and native Copilot/Codex entries carry only `model_info` without context limits. Decision aliases advertise OpenAI chat and Responses support and carry `model_info.max_request_bytes`.
 - `POST /v1/chat/completions`: managed chat and eligible inline-image requests.
 - `POST /v1/responses`: bounded text Responses requests.
 - `POST /v1/embeddings`: separate embedding-mode aliases.
+- Both OpenAI text endpoints accept [decision aliases](ROUTING.md#external-decision-models) with text input, a yes-or-no answer or strict structured output, and optional streaming of the validated decision.
+- `POST /v1/systemone`: [native decision access](ROUTING.md#native-system-one-access) for provider-formatted answers.
 - `GET /healthz`, `/status`, `/metrics`: operator health, state, and metrics.
 
 `GET /v1/responses` (the Responses WebSocket upgrade) returns `501
@@ -48,8 +50,11 @@ errors, so clients must branch on HTTP status and `code`. `429` and `503` carry
 `Retry-After: 2`. Check whether your client supports these transport and error
 contracts before switching endpoints.
 
-The alias is the client-facing model name. Managed responses normalize model
-identity to that alias. Upstream models must match their configured route.
+The alias is the client-facing model name. Managed chat, Responses, and
+embeddings normalize model identity to that alias. OpenAI decision responses
+use the alias in `model`. The native System One endpoint returns it in the
+`X-Soulsteads-Router-Model` header. When a provider reports a model, it
+must match the configured upstream ID.
 Caller authorization is never forwarded; upstream credentials are separate
 private route configuration.
 

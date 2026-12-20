@@ -709,7 +709,7 @@ fn responses_json_backend_outcome(payload: &Value) -> Option<&'static str> {
     }
 }
 
-fn normalized_json(payload: Value) -> Response {
+pub(super) fn normalized_json(payload: Value) -> Response {
     let mut result = Response::new(Body::from(payload.to_string()));
     result.headers_mut().insert(
         header::CONTENT_TYPE,

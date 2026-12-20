@@ -78,7 +78,7 @@ pub(super) fn mark_success(runtime: &Runtime, idx: usize) {
     let qualified = obs
         .qualified
         .is_some_and(|at| at.elapsed() <= QUALIFICATION_MAX_AGE);
-    obs.status = if qualified {
+    obs.status = if qualified || runtime.policy.routes[idx].config.kind == RouteKind::Systemone {
         RouteStatus::Serving
     } else {
         RouteStatus::Ready
@@ -108,7 +108,7 @@ pub(super) async fn refresh_one(runtime: Arc<Runtime>, idx: usize) -> bool {
 
 async fn refresh_once(runtime: Arc<Runtime>, idx: usize) -> RefreshOutcome {
     let route = &runtime.policy.routes[idx].config;
-    if !route.enabled {
+    if !route.enabled || route.kind == RouteKind::Systemone {
         return RefreshOutcome::Finished;
     }
     {
@@ -437,6 +437,11 @@ pub(super) async fn refresh_loop(app: Arc<AppState>) {
 }
 
 async fn refresh_route(app: &AppState, idx: usize) {
+    // The remote decision protocol supports on-demand requests. A configured
+    // destination does not authorize periodic traffic or synthetic inference.
+    if app.current().policy.routes[idx].config.kind == RouteKind::Systemone {
+        return;
+    }
     loop {
         let runtime = app.current();
         tokio::join!(
@@ -487,7 +492,8 @@ pub(super) async fn health(State(runtime): State<Arc<Runtime>>, headers: HeaderM
     let total: u64 = attempts.iter().sum();
     let recent_total: u64 = recent.iter().sum();
     let routes: HashMap<_,_>=runtime.policy.routes.iter().enumerate().map(|(idx,r)|(&r.config.name,json!({
-        "state":effective_route_status(&runtime,idx,&observations).name(),"model_present":observations[idx].model_present,
+        "state":effective_route_status(&runtime,idx,&observations).name(),
+        "model_present": (r.config.kind != RouteKind::Systemone).then_some(observations[idx].model_present),
         "active":r.config.safe_concurrency-runtime.semaphores[idx].available_permits(),"limit":r.config.safe_concurrency,
         "last_checked_age_seconds":observations[idx].checked.map(|t|t.elapsed().as_secs()),
         "last_served_age_seconds":observations[idx].served.map(|t|t.elapsed().as_secs()),
@@ -552,7 +558,7 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
             "physical_route": cfg.physical_route,
             "server_metrics": telemetry[physical_route_index(&runtime.policy, idx).unwrap_or(idx)].view_at(Instant::now(), Duration::from_secs(runtime.policy.config.refresh_seconds.saturating_mul(3))),
             "state": effective_route_status(runtime, idx, &observations).name(),
-            "model_present": observations[idx].model_present,
+            "model_present": (cfg.kind != RouteKind::Systemone).then_some(observations[idx].model_present),
             "last_checked_age_seconds": observations[idx].checked.map(|at| at.elapsed().as_secs()),
             "last_qualified_age_seconds": observations[idx].qualified.map(|at| at.elapsed().as_secs()),
             "last_successful_qualification_age_seconds": observations[idx].last_successful_qualification.map(|at| at.elapsed().as_secs()),
@@ -595,6 +601,11 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
                 .iter()
                 .filter_map(|name| {
                     let alias = runtime.policy.config.aliases.get(name)?;
+                    if alias.endpoint == Endpoint::Systemone
+                        && !crate::systemone::route_allowed(c, alias)
+                    {
+                        return None;
+                    }
                     let entries: Vec<_> = alias
                         .routes
                         .iter()
@@ -659,7 +670,7 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
 }
 
 // Display allowlist: the audit identity projection includes private matcher literals.
-fn routing_status_projection(policy: &config::RoutingPolicy) -> Value {
+pub(super) fn routing_status_projection(policy: &config::RoutingPolicy) -> Value {
     let rules: Vec<_> = policy
         .rules
         .iter()
@@ -833,7 +844,13 @@ pub(super) async fn metrics(State(runtime): State<Arc<Runtime>>, headers: Header
         let obs = &observations[idx];
         let cap = route.config.safe_concurrency;
         let free = runtime.semaphores[idx].available_permits();
-        lines.push_str(&format!("soulsteads_router_route_active{{route=\"{name}\"}} {}\nsoulsteads_router_route_capacity{{route=\"{name}\"}} {cap}\nsoulsteads_router_route_free{{route=\"{name}\"}} {free}\nsoulsteads_router_route_state{{route=\"{name}\",state=\"{}\"}} 1\nsoulsteads_router_route_model_present{{route=\"{name}\"}} {}\n",cap-free,effective_route_status(&runtime,idx,&observations).name(),u8::from(obs.model_present)));
+        lines.push_str(&format!("soulsteads_router_route_active{{route=\"{name}\"}} {}\nsoulsteads_router_route_capacity{{route=\"{name}\"}} {cap}\nsoulsteads_router_route_free{{route=\"{name}\"}} {free}\nsoulsteads_router_route_state{{route=\"{name}\",state=\"{}\"}} 1\n",cap-free,effective_route_status(&runtime,idx,&observations).name()));
+        if route.config.kind != RouteKind::Systemone {
+            lines.push_str(&format!(
+                "soulsteads_router_route_model_present{{route=\"{name}\"}} {}\n",
+                u8::from(obs.model_present)
+            ));
+        }
         lines.push_str(&format!("soulsteads_router_route_attempts_total{{route=\"{name}\"}} {}\nsoulsteads_router_route_completions_total{{route=\"{name}\"}} {}\nsoulsteads_router_route_failure_events_total{{route=\"{name}\"}} {}\nsoulsteads_router_route_traffic_percent{{route=\"{name}\",window=\"total\"}} {:.4}\nsoulsteads_router_route_traffic_percent{{route=\"{name}\",window=\"5m\"}} {:.4}\n",attempts[idx],runtime.route_completions[idx].load(Ordering::Relaxed),runtime.route_failure_events[idx].load(Ordering::Relaxed),percent(attempts[idx],total),percent(recent[idx],recent_total)));
         if let Some(at) = obs.checked {
             lines.push_str(&format!(
@@ -915,7 +932,12 @@ pub(super) fn make_runtime(
     let route_count = policy.routes.len();
     let policy_digest = crate::audit_identity::digest(&policy.config);
     if let Some(old) = previous {
-        let auth = if let Some(snapshot) = policy.key_snapshot.as_ref() {
+        let auth = if old.policy.config.routing_policies != policy.config.routing_policies {
+            if old.auth.read().unwrap().snapshot != policy.key_snapshot {
+                return Err("routing reload cannot update verifier authority".into());
+            }
+            old.auth.clone()
+        } else if let Some(snapshot) = policy.key_snapshot.as_ref() {
             let previous_auth = old.auth.read().unwrap().clone();
             Arc::new(RwLock::new(replaced_auth(
                 &previous_auth,
@@ -935,6 +957,7 @@ pub(super) fn make_runtime(
             auth_limiter: old.auth_limiter.clone(),
             client: old.client.clone(),
             probes: old.probes.clone(),
+            systemone_clients: old.systemone_clients.clone(),
             codex_semaphore: old.codex_semaphore.clone(),
             codex_client: old.codex_client.clone(),
             hindsight_client: old.hindsight_client.clone(),
@@ -976,6 +999,15 @@ pub(super) fn make_runtime(
         .pool_idle_timeout(Duration::from_secs(90))
         .build()
         .map_err(|_| "Codex transport initialization failed".to_string())?;
+    let systemone_clients = policy
+        .routes
+        .iter()
+        .map(|route| {
+            (route.config.kind == RouteKind::Systemone && route.config.enabled)
+                .then(|| crate::systemone::client(&route.config))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let now = Instant::now();
     let auth = initial_auth(&policy);
     let physical_semaphores: Vec<_> = policy
@@ -1049,6 +1081,7 @@ pub(super) fn make_runtime(
         policy,
         client,
         probes,
+        systemone_clients,
         requests: Arc::new(AtomicU64::new(0)),
         rejects: Arc::new(AtomicU64::new(0)),
         upstream_errors: Arc::new(AtomicU64::new(0)),

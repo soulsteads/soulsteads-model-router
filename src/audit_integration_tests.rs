@@ -376,10 +376,7 @@ async fn audit_attempt_timeline_successful_recovery_and_metrics() {
     assert_eq!(receipt["attempts"], 2);
     assert_eq!(receipt["validated_upstream_model"], successful_route.model);
     assert_eq!(receipt["usage"]["total_tokens"], 10);
-    assert_eq!(
-        status["routes"][&failed_route.name].get("recent_request"),
-        Some(&Value::Null)
-    );
+    assert!(status["routes"][&failed_route.name]["recent_request"].is_null());
     assert!(!receipt.to_string().contains("PRIVATE"));
     let metrics = runtime.audit_metrics.render();
     assert!(metrics.contains("outcome=\"recovered_after_retry\"} 1"));

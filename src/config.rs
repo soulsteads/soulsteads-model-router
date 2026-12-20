@@ -12,7 +12,7 @@ use std::{
 };
 use tokenizers::Tokenizer;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub bind: IpAddr,
@@ -276,7 +276,7 @@ fn default_affinity_lease() -> u64 {
     900
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetryPolicy {
     pub max_attempts: usize,
@@ -451,7 +451,7 @@ mod timeout_budget_tests {
     }
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ClassTimeoutBudget {
     pub attempt_seconds: u64,
@@ -759,6 +759,8 @@ pub struct Route {
     pub name: String,
     pub kind: RouteKind,
     pub base_url: String,
+    #[serde(default)]
+    pub private_http_ip: Option<std::net::Ipv4Addr>,
     pub model: String,
     #[serde(default)]
     pub physical_route: Option<String>,
@@ -798,9 +800,10 @@ pub enum RouteKind {
     Local,
     Headroom,
     Embedding,
+    Systemone,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Alias {
     #[serde(default)]
@@ -1018,7 +1021,7 @@ impl RoutingPolicy {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TokenizerSpec {
     pub file: String,
@@ -1033,6 +1036,7 @@ pub enum Endpoint {
     Embedding,
     Speech,
     Transcriptions,
+    Systemone,
 }
 
 impl Endpoint {
@@ -1046,11 +1050,12 @@ impl Endpoint {
             Self::Embedding => "embedding",
             Self::Speech => "speech",
             Self::Transcriptions => "transcriptions",
+            Self::Systemone => "systemone",
         }
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AliasRoute {
     pub route: String,
@@ -1061,7 +1066,7 @@ pub struct AliasRoute {
     pub enabled: bool,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Matcher {
     pub id: String,
@@ -1069,7 +1074,7 @@ pub struct Matcher {
     pub source: MatcherSource,
     pub regex: String,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MatcherSource {
     UserAgent,
@@ -1481,13 +1486,19 @@ pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
         }
         let url = reqwest::Url::parse(&route.base_url)
             .map_err(|_| format!("invalid URL on route {}", route.name))?;
-        if url.scheme() != "http"
-            || url.username() != ""
+        if url.username() != ""
             || url.password().is_some()
             || url.query().is_some()
             || url.fragment().is_some()
             || !url.path().ends_with("/v1")
         {
+            return Err(format!("unsafe URL on route {}", route.name));
+        }
+        if route.kind == RouteKind::Systemone {
+            validate_systemone_route(route, &url)?;
+            continue;
+        }
+        if url.scheme() != "http" || route.private_http_ip.is_some() {
             return Err(format!("unsafe URL on route {}", route.name));
         }
         let host = url.host_str().ok_or("missing route host")?;
@@ -1622,6 +1633,19 @@ pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
                 "audio alias {name} requires one managed non-streaming route"
             ));
         }
+        if alias.endpoint == Endpoint::Systemone
+            && (alias.streaming
+                || alias.passthrough_route.is_some()
+                || !alias.capabilities.is_empty()
+                || alias.context_limit > crate::systemone::MAX_REQUEST_BYTES as u32
+                || alias.routes.len() != 1
+                || !alias.routes[0].enabled
+                || alias.routes[0].fallback_only)
+        {
+            return Err(format!(
+                "System One alias {name} requires one managed non-streaming route without fallback"
+            ));
+        }
         if let Some(target) = &alias.passthrough_route {
             let matching: Vec<_> = alias.routes.iter().filter(|e| e.enabled).collect();
             let route = config
@@ -1681,6 +1705,7 @@ pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
             if alias.context_limit > route.context_limit
                 || alias.streaming && !route.streaming
                 || (alias.endpoint == Endpoint::Embedding) != (route.kind == RouteKind::Embedding)
+                || (alias.endpoint == Endpoint::Systemone) != (route.kind == RouteKind::Systemone)
             {
                 return Err(format!("alias/route incompatible: {name}/{}", route.name));
             }
@@ -1792,13 +1817,24 @@ pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
     }
     let mut routes = Vec::new();
     for route in &config.routes {
+        let key = route
+            .credential_file
+            .as_ref()
+            .map(|path| read_key(path))
+            .transpose()?;
+        if route.kind == RouteKind::Systemone
+            && key
+                .as_ref()
+                .is_some_and(|bytes| !bytes.iter().all(u8::is_ascii_graphic))
+        {
+            return Err(format!(
+                "invalid System One provider credential for {}",
+                route.name
+            ));
+        }
         routes.push(LoadedRoute {
             config: route.clone(),
-            key: route
-                .credential_file
-                .as_ref()
-                .map(|p| read_key(p))
-                .transpose()?,
+            key,
         });
     }
     let mut matchers = Vec::new();
@@ -1820,6 +1856,45 @@ pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
         tokenizers,
         key_snapshot,
     })
+}
+
+fn validate_systemone_route(route: &Route, url: &reqwest::Url) -> Result<(), String> {
+    let approved_dest = match (url.scheme(), route.private_http_ip, url.host_str()) {
+        ("https", None, Some(_)) => true,
+        ("http", Some(ip), Some(host)) => {
+            let [first, second, ..] = ip.octets();
+            let private = ip.is_private()
+                || ip.is_loopback()
+                || (first == 100 && (64..=127).contains(&second));
+            private
+                && route.credential_file.is_none()
+                && host
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .ok()
+                    .is_none_or(|host_ip| host_ip == IpAddr::V4(ip))
+        }
+        _ => false,
+    };
+    if !approved_dest {
+        return Err(format!(
+            "System One route {} requires HTTPS or an explicit private HTTP IPv4 pin without credentials",
+            route.name
+        ));
+    }
+    if route.streaming
+        || route.responses_done_tail
+        || route.disable_thinking
+        || route.physical_route.is_some()
+        || !route.capabilities.is_empty()
+        || route.context_limit > crate::systemone::MAX_REQUEST_BYTES as u32
+        || route.model.trim().is_empty()
+        || route.model.len() > 128
+        || route.model.chars().any(char::is_control)
+    {
+        return Err(format!("invalid System One route {}", route.name));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

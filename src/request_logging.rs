@@ -88,6 +88,7 @@ pub(crate) async fn correlate(mut request: Request, next: Next) -> Response {
         "/v1/chat/completions" => "chat",
         "/v1/responses" => "responses",
         "/v1/embeddings" => "embeddings",
+        "/v1/systemone" => "systemone",
         _ => "other",
     };
     let mut bytes = [0u8; 16];

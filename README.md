@@ -46,6 +46,8 @@ Agents and OpenAI-compatible clients
   Responses, and embeddings only to eligible backends.
 - **Rules and local decision models:** opt-in [routing policies](docs/ROUTING.md)
   choose among explicitly authorized local, Codex and Copilot aliases.
+- **External decision models:** use standard OpenAI Chat Completions or Responses
+  with a [scoped decision alias](docs/ROUTING.md#external-decision-models).
 - **Optional explicit memory:** [connect an existing Hindsight server](docs/HINDSIGHT.md)
   for authorized retain, recall and reflect calls, with no inference memory hooks.
 - **Offline outcome scorecards:** [evaluate reviewed results](docs/ADAPTIVE_ROUTING.md)
@@ -111,6 +113,12 @@ it needs your actual bind address, key path, model ID, and verified limits.
 Download a prebuilt archive from [GitHub Releases](https://github.com/soulsteads/soulsteads-model-router/releases).
 Look for Linux x86-64 or Apple Silicon Mac, and use the accompanying `SHA256SUMS`
 to verify your download. Run the model server separately.
+
+If you run the [v0.3.0 binary](https://github.com/soulsteads/soulsteads-model-router/releases/tag/v0.3.0),
+set `RUST_LOG=soulsteads_router=info` in its environment (the service environment
+for managed installs) to restore [request correlation logs](docs/request-correlation.md).
+The source default has been fixed, but the v0.3.0 archive is unchanged. See
+[release tracking issue #29](https://github.com/soulsteads/soulsteads-model-router/issues/29).
 
 ## Guides
 
