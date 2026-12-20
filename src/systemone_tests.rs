@@ -78,6 +78,10 @@ fn systemone_policy_rejects_unsafe_and_non_decision_routes() {
 }
 
 async fn invoke(router: &Router, path: &str, key: Option<&str>, body: Value) -> Response {
+    invoke_raw(router, path, key, body.to_string()).await
+}
+
+async fn invoke_raw(router: &Router, path: &str, key: Option<&str>, body: String) -> Response {
     let mut request = Request::builder()
         .method("POST")
         .uri(path)
@@ -89,9 +93,231 @@ async fn invoke(router: &Router, path: &str, key: Option<&str>, body: Value) -> 
     }
     router
         .clone()
-        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .oneshot(request.body(Body::from(body)).unwrap())
         .await
         .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires loopback socket permission; explicit HTTP verification"]
+async fn decision_stream_deadline_applies_to_the_complete_provider_reply() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = configuration(dir.path(), listener.local_addr().unwrap());
+    config["routes"][0]["timeout_seconds"] = json!(4);
+    config["class_timeout_budgets"] = json!({
+        "decisions": {"attempt_seconds": 4, "total_seconds": 5, "first_output_seconds": 1}
+    });
+    let app = Arc::new(AppState::new(dir.path().join("unused"), load(&config).unwrap()).unwrap());
+    let router = Router::new()
+        .route("/v1/chat/completions", post(crate::current_chat))
+        .route("/v1/responses", post(crate::current_responses))
+        .with_state(app.clone())
+        .layer(axum::middleware::from_fn(crate::request_logging::correlate));
+    let provider = tokio::spawn(async move {
+        let routes = Router::new().route(
+            "/v1/systemone",
+            post(|Json(request): Json<Value>| async move {
+                let answer = request["questions"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .next()
+                    .unwrap();
+                let reply = json!({"answers":{(answer):{"type":"noul","noul":0.9}}});
+                let chunks = futures_util::stream::once(async move {
+                    tokio::time::sleep(Duration::from_millis(1600)).await;
+                    Ok::<_, std::convert::Infallible>(reply.to_string())
+                });
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from_stream(chunks))
+                    .unwrap()
+            }),
+        );
+        axum::serve(listener, routes).await.unwrap();
+    });
+
+    for (path, input) in [
+        (
+            "/v1/chat/completions",
+            json!({"messages":[{"role":"user","content":"Decide"}]}),
+        ),
+        ("/v1/responses", json!({"input":"Decide"})),
+    ] {
+        let mut request = input;
+        request["model"] = json!("decide");
+        request["stream"] = json!(true);
+        let before = app.current().route_attempts[0].load(Ordering::Relaxed);
+        let response = invoke(&router, path, Some(CLIENT_KEY), request).await;
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["error"]["code"],
+            "first_output_timeout"
+        );
+        assert_eq!(
+            app.current().route_attempts[0].load(Ordering::Relaxed),
+            before + 1
+        );
+    }
+    provider.abort();
+    assert!(provider.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn unrelated_embedding_passthrough_keeps_managed_intake_on_both_text_endpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = configuration(dir.path(), "127.0.0.1:3210".parse().unwrap());
+    let routes = config["routes"].as_array_mut().unwrap();
+    routes.extend([
+        json!({"name":"managed-route","kind":"local","model":"managed-provider",
+            "base_url":"http://127.0.0.1:3210/v1","context_limit":4096,"adapter_version":"fixture",
+            "capabilities":["responses"],"safe_concurrency":1,"enabled":true,"timeout_seconds":2}),
+        json!({"name":"embedding-route","kind":"embedding","model":"embedding-provider",
+            "base_url":"http://127.0.0.1:3210/v1","context_limit":4096,"adapter_version":"fixture",
+            "safe_concurrency":1,"enabled":true,"timeout_seconds":2}),
+    ]);
+    config["aliases"]["managed"] = json!({
+        "endpoint":"chat","context_limit":4096,"capabilities":["responses"],
+        "routes":[{"route":"managed-route","priority":1}]
+    });
+    config["aliases"]["embedding-only"] = json!({
+        "endpoint":"embedding","context_limit":4096,"passthrough_route":"embedding-route",
+        "routes":[{"route":"embedding-route","priority":1}]
+    });
+    config["credentials"][0]["allowed_routes"] =
+        json!(["decision-provider", "managed-route", "embedding-route"]);
+    for aliases in [
+        json!(["decide", "managed"]),
+        json!(["decide", "managed", "embedding-only"]),
+    ] {
+        config["credentials"][0]["aliases"] = aliases;
+        let app =
+            Arc::new(AppState::new(dir.path().join("unused"), load(&config).unwrap()).unwrap());
+        let router = Router::new()
+            .route("/v1/chat/completions", post(crate::current_chat))
+            .route("/v1/responses", post(crate::current_responses))
+            .with_state(app);
+        for (path, input) in [
+            (
+                "/v1/chat/completions",
+                r#""messages":[{"role":"user","content":"Decide"}]"#,
+            ),
+            ("/v1/responses", r#""input":"Decide""#),
+        ] {
+            let body = format!(
+                r#"{{"padding":"{}",{input},"model":"managed"}}"#,
+                "x".repeat(MAX_REQUEST_BYTES + 1024)
+            );
+            let request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {CLIENT_KEY}"))
+                .body(Body::from(body))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            let error = serde_json::from_slice::<Value>(&bytes).unwrap();
+            assert_eq!(
+                error["error"]["message"],
+                "Unsupported model argument: padding"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn unusable_decision_grant_preserves_legacy_intake_and_its_own_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = configuration(dir.path(), "127.0.0.1:3210".parse().unwrap());
+    config["routes"].as_array_mut().unwrap().push(json!({
+        "name":"managed-route","kind":"local","model":"managed-provider",
+        "base_url":"http://127.0.0.1:3210/v1","context_limit":4096,"adapter_version":"fixture",
+        "capabilities":["responses"],"safe_concurrency":1,"enabled":true,"timeout_seconds":2
+    }));
+    config["aliases"]["managed"] = json!({
+        "endpoint":"chat","context_limit":4096,"capabilities":["responses"],
+        "routes":[{"route":"managed-route","priority":1}]
+    });
+    config["aliases"]["passthrough"] = json!({
+        "endpoint":"chat","context_limit":4096,"passthrough_route":"managed-route",
+        "routes":[{"route":"managed-route","priority":1}]
+    });
+    for (index, (aliases, routes)) in [
+        (
+            json!(["decide", "managed", "passthrough"]),
+            json!(["decision-provider", "managed-route"]),
+        ),
+        (
+            json!(["decide", "managed", "passthrough"]),
+            json!(["decision-provider", "managed-route"]),
+        ),
+        (json!(["decide", "managed", "passthrough"]), json!([])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        config["credentials"][index]["aliases"] = aliases;
+        config["credentials"][index]["allowed_routes"] = routes;
+    }
+    let app = Arc::new(AppState::new(dir.path().join("unused"), load(&config).unwrap()).unwrap());
+    let router = Router::new()
+        .route("/v1/chat/completions", post(crate::current_chat))
+        .route("/v1/responses", post(crate::current_responses))
+        .with_state(app.clone());
+
+    for (path, input) in [
+        (
+            "/v1/chat/completions",
+            r#""messages":[{"role":"user","content":"Decide"}]"#,
+        ),
+        ("/v1/responses", r#""input":"Decide""#),
+    ] {
+        let body = format!(
+            r#"{{"padding":"{}",{input},"model":"managed"}}"#,
+            "x".repeat(MAX_REQUEST_BYTES + 1024)
+        );
+        assert_eq!(
+            invoke_raw(&router, path, Some(CLIENT_KEY), body.clone())
+                .await
+                .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        for (key, refusal) in [
+            (PRIVATE_KEY, "cloud_not_allowed"),
+            (WILDCARD_KEY, "route_not_allowed"),
+        ] {
+            let managed = invoke_raw(&router, path, Some(key), body.clone()).await;
+            assert_eq!(
+                managed.status(),
+                StatusCode::BAD_REQUEST,
+                "{path}, {refusal}"
+            );
+            let bytes = to_bytes(managed.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["error"]["message"],
+                "Unsupported model argument: padding"
+            );
+            let direct = invoke_raw(
+                &router,
+                path,
+                Some(key),
+                format!(r#"{{"model":"decide",{input}}}"#),
+            )
+            .await;
+            assert_eq!(direct.status(), StatusCode::FORBIDDEN, "{path}, {refusal}");
+            let bytes = to_bytes(direct.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["error"]["code"],
+                refusal
+            );
+        }
+    }
+    assert_eq!(app.current().route_attempts[0].load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

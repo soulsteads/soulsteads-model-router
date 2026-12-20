@@ -54,8 +54,8 @@ fn optional_bool(value: Option<&Value>, default: bool) -> Validation<bool> {
         .unwrap_or(Ok(default))
 }
 
-fn message_text(content: &Value, surface: Surface) -> Validation<String> {
-    if let Some(text) = content.as_str() {
+fn message_text(content: &Value, surface: Surface, replay: bool) -> Validation<String> {
+    if let Some(text) = content.as_str().filter(|_| !replay) {
         return (!text.trim().is_empty())
             .then(|| text.to_owned())
             .ok_or("Decision messages must contain text");
@@ -64,7 +64,9 @@ fn message_text(content: &Value, surface: Surface) -> Validation<String> {
         .as_array()
         .filter(|parts| !parts.is_empty())
         .ok_or("Decision messages must contain text")?;
-    let kind = if surface == Surface::Chat {
+    let kind = if replay {
+        "output_text"
+    } else if surface == Surface::Chat {
         "text"
     } else {
         "input_text"
@@ -73,7 +75,15 @@ fn message_text(content: &Value, surface: Surface) -> Validation<String> {
         .iter()
         .map(|part| {
             let part = part.as_object()?;
-            (keys_allowed(part, &["type", "text"]) && part["type"] == kind)
+            let allowed = if replay {
+                keys_allowed(part, &["type", "text", "annotations"])
+                    && part
+                        .get("annotations")
+                        .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
+            } else {
+                keys_allowed(part, &["type", "text"])
+            };
+            (allowed && part["type"] == kind)
                 .then(|| part.get("text").and_then(Value::as_str))
                 .flatten()
         })
@@ -100,7 +110,7 @@ fn decision_state(body: &Map<String, Value>, surface: Surface) -> Validation<Val
     }
     .ok_or("Send Chat messages or Responses input to the decision alias")?;
     if surface == Surface::Responses && input.is_string() {
-        messages.push(json!({"role":"user","content":message_text(input, surface)?}));
+        messages.push(json!({"role":"user","content":message_text(input, surface, false)?}));
     } else {
         let items = input
             .as_array()
@@ -108,7 +118,24 @@ fn decision_state(body: &Map<String, Value>, surface: Surface) -> Validation<Val
             .ok_or("Expected an array of text messages")?;
         for message in items {
             let item = message.as_object().ok_or("Expected text messages")?;
-            let fields: &[&str] = if surface == Surface::Chat {
+            let Some(role @ ("system" | "developer" | "user" | "assistant")) =
+                item.get("role").and_then(Value::as_str)
+            else {
+                return Err(
+                    "Decision aliases accept system, developer, user and assistant messages",
+                );
+            };
+            let replay = surface == Surface::Responses
+                && role == "assistant"
+                && item.get("type").and_then(Value::as_str) == Some("message")
+                && item.get("status").and_then(Value::as_str) == Some("completed")
+                && item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.trim().is_empty());
+            let fields: &[&str] = if replay {
+                &["role", "content", "type", "id", "status"]
+            } else if surface == Surface::Chat {
                 &["role", "content"]
             } else {
                 &["role", "content", "type"]
@@ -119,17 +146,10 @@ fn decision_state(body: &Map<String, Value>, surface: Surface) -> Validation<Val
                     "Decision aliases accept text messages and no tool or stateful history",
                 );
             }
-            let Some(role @ ("system" | "developer" | "user" | "assistant")) =
-                item.get("role").and_then(Value::as_str)
-            else {
-                return Err(
-                    "Decision aliases accept system, developer, user and assistant messages",
-                );
-            };
             let content = item
                 .get("content")
                 .ok_or("Decision message is missing content")?;
-            messages.push(json!({"role":role,"content":message_text(content, surface)?}));
+            messages.push(json!({"role":role,"content":message_text(content, surface, replay)?}));
         }
     }
     if messages
@@ -826,13 +846,20 @@ async fn dispatch_inner(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let reply =
-        match systemone::evaluate(runtime, credential, alias, plan.request, body_size, started)
-            .await
-        {
-            Ok(reply) => reply,
-            Err(error) => return error.response(),
-        };
+    let reply = match systemone::evaluate(
+        runtime,
+        credential,
+        alias,
+        plan.request,
+        body_size,
+        started,
+        plan.stream,
+    )
+    .await
+    {
+        Ok(reply) => reply,
+        Err(error) => return error.response(),
+    };
     let content = project_answer(&reply, plan.fields.as_deref());
     let response = match surface {
         Surface::Chat => {

@@ -35,6 +35,36 @@ fn openai_text_history_projects_to_one_noul_question() {
     assert_eq!(plan.request.state["messages"][1]["role"], "user");
 }
 
+#[test]
+fn responses_accepts_completed_assistant_text_for_stateless_replay() {
+    let completed = output_message("msg_fixture", "completed", json!([output_part("yes")]));
+    let request = json!({"model":"decide","input":[
+        {"role":"user","content":"Is the light on?"},
+        completed,
+        {"role":"user","content":"Is the light still on?"}
+    ]});
+    let plan = project(&request, "decide", Surface::Responses).unwrap();
+    assert_eq!(
+        plan.request.state["messages"][1],
+        json!({"role":"assistant","content":"yes"})
+    );
+
+    for (path, value) in [
+        ("/status", json!("in_progress")),
+        ("/id", json!("")),
+        ("/role", json!("user")),
+        ("/content/0/type", json!("input_text")),
+        ("/content/0/annotations", json!([{"type":"file_citation"}])),
+    ] {
+        let mut invalid = request.clone();
+        *invalid["input"][1].pointer_mut(path).unwrap() = value;
+        assert!(
+            project(&invalid, "decide", Surface::Responses).is_err(),
+            "{path}"
+        );
+    }
+}
+
 fn strict_schema() -> Value {
     json!({
         "name":"Decision","strict":true,

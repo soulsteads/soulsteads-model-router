@@ -31,11 +31,32 @@ pub(super) fn client(route: &config::Route) -> Result<reqwest::Client, String> {
 }
 
 pub(super) fn route_allowed(credential: &config::Credential, alias: &config::Alias) -> bool {
-    credential.cloud_allowed
-        && alias
-            .routes
-            .first()
-            .is_some_and(|entry| credential.allowed_routes.contains(&entry.route))
+    authorize_route(credential, alias).is_ok()
+}
+
+pub(super) fn authorize_route(
+    credential: &config::Credential,
+    alias: &config::Alias,
+) -> Result<(), DecisionError> {
+    if !credential.cloud_allowed {
+        return Err(DecisionError(
+            StatusCode::FORBIDDEN,
+            "cloud_not_allowed",
+            "External decisions require explicit cloud permission",
+        ));
+    }
+    if !alias
+        .routes
+        .first()
+        .is_some_and(|entry| credential.allowed_routes.contains(&entry.route))
+    {
+        return Err(DecisionError(
+            StatusCode::FORBIDDEN,
+            "route_not_allowed",
+            "Decision route is not authorized",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -392,6 +413,7 @@ async fn dispatch_inner(runtime: &Runtime, req: Request) -> Response {
         request,
         body.len(),
         started,
+        false,
     )
     .await
     {
@@ -424,6 +446,7 @@ pub(super) async fn evaluate(
     mut request: DecisionRequest,
     original_bytes: usize,
     started: Instant,
+    streamed_output: bool,
 ) -> Result<Value, DecisionError> {
     let policy = &runtime.policy.config;
     let budget = policy.class_timeout_budgets.get(&credential.class);
@@ -450,20 +473,7 @@ pub(super) async fn evaluate(
             "Model does not support System One",
         ));
     };
-    if !credential.cloud_allowed {
-        return Err(DecisionError(
-            StatusCode::FORBIDDEN,
-            "cloud_not_allowed",
-            "External decisions require explicit cloud permission",
-        ));
-    }
-    if !route_allowed(credential, alias) {
-        return Err(DecisionError(
-            StatusCode::FORBIDDEN,
-            "route_not_allowed",
-            "Decision route is not authorized",
-        ));
-    }
+    authorize_route(credential, alias)?;
     if original_bytes > alias.context_limit as usize {
         return Err(DecisionError(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -577,28 +587,47 @@ pub(super) async fn evaluate(
     record_attempt(runtime, idx);
     let mut attempt = crate::audit::Attempt::new(runtime, idx);
     let mut status = None;
-    let result = match client.execute(outbound).await {
-        Ok(response) => {
-            status = Some(response.status().as_u16());
-            if !response.status().is_success() {
-                Err(UpstreamFailure::Rejected(response.status()))
-            } else if !is_json(response.headers()) {
-                Err(UpstreamFailure::InvalidBody)
-            } else {
-                bounded_body(response, MAX_RESPONSE_BYTES)
-                    .await
-                    .and_then(|body| unique_json(&body).map_err(|_| UpstreamFailure::InvalidBody))
-                    .and_then(|reply| {
-                        if valid_response(&reply, &request, &route.config.model) {
-                            Ok(reply)
-                        } else {
-                            Err(UpstreamFailure::InvalidBody)
-                        }
-                    })
+    let receive = async {
+        match client.execute(outbound).await {
+            Ok(response) => {
+                status = Some(response.status().as_u16());
+                if !response.status().is_success() {
+                    Err(UpstreamFailure::Rejected(response.status()))
+                } else if !is_json(response.headers()) {
+                    Err(UpstreamFailure::InvalidBody)
+                } else {
+                    bounded_body(response, MAX_RESPONSE_BYTES)
+                        .await
+                        .and_then(|body| {
+                            unique_json(&body).map_err(|_| UpstreamFailure::InvalidBody)
+                        })
+                        .and_then(|reply| {
+                            if valid_response(&reply, &request, &route.config.model) {
+                                Ok(reply)
+                            } else {
+                                Err(UpstreamFailure::InvalidBody)
+                            }
+                        })
+                }
             }
+            Err(error) if error.is_timeout() => Err(UpstreamFailure::Timeout),
+            Err(_) => Err(UpstreamFailure::Transport),
         }
-        Err(error) if error.is_timeout() => Err(UpstreamFailure::Timeout),
-        Err(_) => Err(UpstreamFailure::Transport),
+    };
+    // The provider is buffered, so only a complete validated reply can start SSE.
+    let first_output = budget
+        .filter(|_| streamed_output)
+        .and_then(|budget| budget.first_output_seconds)
+        .map(Duration::from_secs)
+        .filter(|first| *first < deadline);
+    let result = if let Some(first) = first_output {
+        let end = tokio::time::Instant::now() + first;
+        match tokio::time::timeout_at(end, receive).await {
+            Ok(result) if tokio::time::Instant::now() < end => result,
+            _ => Err(UpstreamFailure::FirstOutputTimeout),
+        }
+    } else {
+        receive.await
     };
     match result {
         Ok(reply) => {
@@ -623,6 +652,13 @@ pub(super) async fn evaluate(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "decision_upstream_rejected",
                     "Decision provider rejected the request",
+                ));
+            }
+            if matches!(failure, UpstreamFailure::FirstOutputTimeout) {
+                return Err(DecisionError(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "first_output_timeout",
+                    "Decision provider did not produce a result by the first-output deadline",
                 ));
             }
             mark_failure(runtime, idx);

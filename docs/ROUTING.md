@@ -561,8 +561,9 @@ output follows the order of properties in the supplied schema. Native
 System One has a separate `score` question for ordered rubrics.
 
 Both endpoints accept `stream: true`. The Router validates one complete
-decision before it sends a content delta and terminal events. Chat
-Completions can request a usage chunk with
+decision before it sends any SSE events. With a configured first-output
+budget, missing that deadline returns a JSON HTTP 504 after one
+provider attempt. Chat Completions can request a usage chunk with
 `stream_options.include_usage: true`. Chat Completions includes usage
 when the provider reports both token counts and derives a total from
 those counts if needed. Responses returns `usage: null` because System
@@ -570,6 +571,11 @@ One does not report the breakdowns required by that API. Audit retains
 the observed counts and model confirmation when the provider reports them.
 Tool calls, images, files, audio, persistence, sampling options and
 generation token limits return HTTP 400 for decision aliases.
+
+For stateless Responses history, append a completed assistant message
+from the prior response's `output` to the next request's `input` and
+end with a new user message. The Router uses the assistant's text from
+its `output_text` parts.
 
 ### Configure the System One provider
 
@@ -616,10 +622,11 @@ file. Restart the Router when adding or changing a System One route.
 
 Each alias has a single destination and a request byte limit up to
 65,536 bytes. Decision uploads must complete within the class timeout
-and a maximum of 10 seconds. With a credential that also grants a legacy
-passthrough alias, put the top-level `model` within the first 65,536
-request bytes so the Router can classify the upload. A mix of decisions
-and managed LLM aliases can also recognize an LLM model later within
+and a maximum of 10 seconds. For a credential authorized to use a
+decision route and a legacy passthrough alias on the same endpoint,
+put the top-level `model` within the first 65,536 request bytes so the
+Router can classify the upload. A mix of decisions and managed LLM
+aliases can also recognize an LLM model later within
 the existing 8 MiB request ceiling. Until the Router recognizes an LLM
 alias, the classification window uses the decision upload deadline.
 After recognizing a legacy model, the Router applies its existing
