@@ -1,5 +1,6 @@
 use super::*;
 use base64::Engine;
+use tokio::sync::OwnedSemaphorePermit;
 
 pub(super) const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -83,8 +84,133 @@ impl UpstreamFailure {
     }
 }
 
+// Holds only physical route permits, bounded by configured capacity. An
+// ambiguous transport failure cannot confirm generation stopped. Reloads
+// preserve this state along with the semaphores it protects.
+#[derive(Default)]
+pub(crate) struct LocalCapacityQuarantine {
+    held: Mutex<HashMap<usize, Vec<Arc<OwnedSemaphorePermit>>>>,
+}
+
+impl LocalCapacityQuarantine {
+    pub(super) fn count(&self, physical_route: usize) -> usize {
+        self.held
+            .lock()
+            .unwrap()
+            .get(&physical_route)
+            .map_or(0, Vec::len)
+    }
+
+    fn hold(&self, physical_route: usize, permit: Arc<OwnedSemaphorePermit>) -> usize {
+        let mut held = self.held.lock().unwrap();
+        let slots = held.entry(physical_route).or_default();
+        slots.push(permit);
+        slots.len()
+    }
+}
+
+// Keep managed local generation charged to both admission limits if the caller
+// disconnects. Dropping the HTTP connection alone does not stop all backends.
+struct LocalCapacity {
+    route: Arc<OwnedSemaphorePermit>,
+    _class: Arc<OwnedSemaphorePermit>,
+    quarantine: Arc<LocalCapacityQuarantine>,
+    physical_route: usize,
+    physical_name: String,
+}
+
+impl LocalCapacity {
+    fn quarantine(self, error: &reqwest::Error) {
+        let reason = if error.is_timeout() {
+            "timeout"
+        } else {
+            "transport"
+        };
+        let slots = self.quarantine.hold(self.physical_route, self.route);
+        tracing::warn!(route = %self.physical_name, reason, slots,
+            "quarantined local capacity after unconfirmed upstream termination");
+        // The workload permit is released. Only the physical slot is uncertain;
+        // the workload must still be able to use a different backend.
+    }
+}
+
+pub(super) struct UpstreamResponse {
+    response: Option<reqwest::Response>,
+    capacity: Option<LocalCapacity>,
+}
+
+impl UpstreamResponse {
+    fn response(&self) -> &reqwest::Response {
+        self.response
+            .as_ref()
+            .expect("upstream response is present")
+    }
+
+    pub(super) async fn chunk(&mut self) -> Result<Option<Bytes>, reqwest::Error> {
+        let result = self
+            .response
+            .as_mut()
+            .expect("upstream response is present")
+            .chunk()
+            .await;
+        match result {
+            Ok(None) => {
+                self.complete();
+                Ok(None)
+            }
+            Ok(Some(chunk)) => Ok(Some(chunk)),
+            Err(error) => {
+                if let Some(capacity) = self.capacity.take() {
+                    capacity.quarantine(&error);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn complete(&mut self) {
+        // A validated terminal event or the end of the HTTP exchange no longer
+        // needs a background drain.
+        self.capacity.take();
+    }
+}
+
+impl Drop for UpstreamResponse {
+    fn drop(&mut self) {
+        let (Some(capacity), Some(mut response)) = (self.capacity.take(), self.response.take())
+        else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                // Discard output without buffering it and retain the original
+                // reqwest timeout. This is one attempt, never a fallback/retry.
+                loop {
+                    match response.chunk().await {
+                        Ok(Some(_)) => continue,
+                        Ok(None) => break,
+                        Err(error) => {
+                            capacity.quarantine(&error);
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+impl From<reqwest::Response> for UpstreamResponse {
+    fn from(response: reqwest::Response) -> Self {
+        Self {
+            response: Some(response),
+            capacity: None,
+        }
+    }
+}
+
 pub(super) async fn bounded_json(
-    response: reqwest::Response,
+    response: impl Into<UpstreamResponse>,
     max_bytes: usize,
 ) -> Result<Value, UpstreamFailure> {
     let bytes = bounded_body(response, max_bytes).await?;
@@ -92,10 +218,12 @@ pub(super) async fn bounded_json(
 }
 
 pub(super) async fn bounded_body(
-    mut response: reqwest::Response,
+    response: impl Into<UpstreamResponse>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, UpstreamFailure> {
+    let mut response = response.into();
     if response
+        .response()
         .content_length()
         .is_some_and(|length| length > max_bytes as u64)
     {
@@ -144,7 +272,8 @@ pub(super) async fn forward_validated(
     started: Instant,
     contract: ResponseContract,
     mut selection: Option<&mut super::model_routing::Selection>,
-) -> Result<(usize, tokio::sync::OwnedSemaphorePermit, ValidatedBody), Response> {
+    class_permit: Option<&Arc<OwnedSemaphorePermit>>,
+) -> Result<(usize, Arc<OwnedSemaphorePermit>, ValidatedBody), Response> {
     let expected_choices = request["n"].as_u64().unwrap_or(1);
     let mut tried = Vec::new();
     let mut last_failure: Option<UpstreamFailure> = None;
@@ -253,43 +382,87 @@ pub(super) async fn forward_validated(
         } else {
             None
         };
-        let send = async {
+        let permit = Arc::new(permit);
+        let capacity = class_permit
+            .filter(|_| candidate.config.kind == config::RouteKind::Local)
+            .map(|class| {
+                let physical_route = physical_route_index(&runtime.policy, idx).unwrap_or(idx);
+                LocalCapacity {
+                    route: permit.clone(),
+                    _class: class.clone(),
+                    quarantine: runtime.local_capacity_quarantine.clone(),
+                    physical_route,
+                    physical_name: runtime.policy.routes[physical_route].config.name.clone(),
+                }
+            });
+        let retain_capacity = capacity.is_some();
+        let client = runtime.client.clone();
+        let execute = async move {
             let outbound = outbound.map_err(|_| UpstreamFailure::Transport)?;
-            if let Some(seconds) = first {
-                tokio::time::timeout_at(
-                    attempt_started + Duration::from_secs(seconds).min(stream_hard_timeout),
-                    runtime.client.execute(outbound),
-                )
-                .await
-                .map_err(|_| {
-                    if stream_hard_timeout <= Duration::from_secs(seconds) {
-                        UpstreamFailure::Timeout
-                    } else {
-                        UpstreamFailure::FirstOutputTimeout
-                    }
-                })?
-                .map_err(|error| {
-                    if error.is_timeout() {
+            let response = match client.execute(outbound).await {
+                Ok(response) => response,
+                Err(error) => {
+                    let failure = if error.is_timeout() {
                         UpstreamFailure::Timeout
                     } else {
                         UpstreamFailure::Transport
+                    };
+                    // A connector failure proves dispatch never reached the upstream.
+                    // A timeout or other send failure is ambiguous once dispatch is possible.
+                    if !error.is_connect()
+                        && let Some(capacity) = capacity
+                    {
+                        capacity.quarantine(&error);
                     }
-                })
+                    return Err(failure);
+                }
+            };
+            Ok(UpstreamResponse {
+                response: Some(response),
+                capacity,
+            })
+        };
+        let send = async {
+            if retain_capacity {
+                let (result, reply) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    // Don't dispatch if the caller already left. Once sent, the
+                    // attempt retains capacity independently of the caller.
+                    if !result.is_closed() {
+                        let _ = result.send(execute.await);
+                    }
+                });
+                reply.await.map_err(|_| UpstreamFailure::Transport)?
             } else {
-                runtime.client.execute(outbound).await.map_err(|error| {
-                    if error.is_timeout() {
-                        UpstreamFailure::Timeout
-                    } else {
-                        UpstreamFailure::Transport
-                    }
-                })
+                execute.await
             }
         };
-        let failure = match send.await {
-            Ok(response) if response.status().is_success() => {
-                http_status = Some(response.status().as_u16());
+        let reply = if let Some(seconds) = first {
+            let first_timeout = Duration::from_secs(seconds);
+            let deadline = attempt_started + first_timeout.min(stream_hard_timeout);
+            let expired = || {
+                if stream_hard_timeout <= first_timeout {
+                    UpstreamFailure::Timeout
+                } else {
+                    UpstreamFailure::FirstOutputTimeout
+                }
+            };
+            if tokio::time::Instant::now() >= deadline {
+                Err(expired())
+            } else {
+                tokio::time::timeout_at(deadline, send)
+                    .await
+                    .unwrap_or_else(|_| Err(expired()))
+            }
+        } else {
+            send.await
+        };
+        let failure = match reply {
+            Ok(response) if response.response().status().is_success() => {
+                http_status = Some(response.response().status().as_u16());
                 if stream {
                     if response
+                        .response()
                         .headers()
                         .get(header::CONTENT_TYPE)
                         .and_then(|value| value.to_str().ok())
@@ -342,9 +515,11 @@ pub(super) async fn forward_validated(
                     }
                 }
             }
-            Ok(response) => {
-                http_status = Some(response.status().as_u16());
-                UpstreamFailure::Rejected(response.status())
+            Ok(mut response) => {
+                let status = response.response().status();
+                http_status = Some(status.as_u16());
+                response.complete();
+                UpstreamFailure::Rejected(status)
             }
             Err(failure) => failure,
         };

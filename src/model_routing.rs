@@ -273,6 +273,7 @@ async fn decide(
         Instant::now(),
         ResponseContract::Chat,
         None,
+        None,
     );
     let (idx, permit, result) = tokio::time::timeout(
         Duration::from_secs(policy.decision_timeout_seconds),

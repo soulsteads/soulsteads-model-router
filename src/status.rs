@@ -575,6 +575,9 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
                 "age_seconds": probe.at.elapsed().as_secs(),
             })),
             "active": cfg.safe_concurrency - runtime.semaphores[idx].available_permits(),
+            "quarantined": runtime.local_capacity_quarantine.count(
+                physical_route_index(&runtime.policy, idx).unwrap_or(idx)
+            ),
             "limit": cfg.safe_concurrency, "attempts_total": attempts[idx],
             "attempts_5m": recent[idx],
             "traffic_percent_total": percent(attempts[idx], total),
@@ -962,6 +965,7 @@ pub(super) fn make_runtime(
             codex_client: old.codex_client.clone(),
             hindsight_client: old.hindsight_client.clone(),
             semaphores: old.semaphores.clone(),
+            local_capacity_quarantine: old.local_capacity_quarantine.clone(),
             qualification_locks: old.qualification_locks.clone(),
             observations: old.observations.clone(),
             backend_telemetry: old.backend_telemetry.clone(),
@@ -1045,6 +1049,7 @@ pub(super) fn make_runtime(
             None
         },
         semaphores,
+        local_capacity_quarantine: Arc::default(),
         qualification_locks,
         auth: Arc::new(RwLock::new(auth)),
         auth_limiter: Arc::new(Semaphore::new(8)),

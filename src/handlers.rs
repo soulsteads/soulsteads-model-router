@@ -187,6 +187,7 @@ async fn chat_inner(
     };
     strip_tool_call_history_indexes(&mut request);
     let started = Instant::now();
+    let class_permit = Arc::new(class_permit);
     let (route_idx, route_permit, prepared) = match forward_validated(
         &runtime,
         &credential,
@@ -200,6 +201,7 @@ async fn chat_inner(
         started,
         ResponseContract::Chat,
         selection.as_mut(),
+        Some(&class_permit),
     )
     .await
     {
@@ -228,7 +230,7 @@ async fn chat_inner(
     result
         .headers_mut()
         .insert("x-accel-buffering", HeaderValue::from_static("no"));
-    // Both permits remain owned by the SSE stream. Dropping it on disconnect releases them.
+    // An abandoned local exchange retains its permits while it drains upstream.
     *result.body_mut() = validated_sse(
         runtime,
         route_idx,
@@ -429,6 +431,7 @@ async fn responses_inner(
         }
     };
     let started = Instant::now();
+    let class_permit = Arc::new(class_permit);
     let (route_idx, route_permit, prepared) = match forward_validated(
         &runtime,
         &credential,
@@ -448,6 +451,7 @@ async fn responses_inner(
         started,
         ResponseContract::Responses,
         selection.as_mut(),
+        Some(&class_permit),
     )
     .await
     {
@@ -670,6 +674,7 @@ pub(super) async fn embeddings(
             base64: request.get("encoding_format").and_then(Value::as_str) == Some("base64"),
             dimensions,
         },
+        None,
         None,
     )
     .await
