@@ -22,6 +22,8 @@ Set up a stable model name once. Model Router can send a request to a configured
 - **Make better use of your servers.** In managed mode, route requests to eligible backends using declared capabilities and available capacity.
 - **See where requests go.** Check backend health, capacity, and request timing in the operator console.
 
+<a name="model-router-and-gateway-have-different-jobs"></a>
+
 Router forwards requests to model servers you already run. It does not download or run models, and compatibility depends on your backend and request. [Agent Gateway](https://github.com/soulsteads/soulsteads-agent-gateway) has a different job: controlling access to outside service actions.
 
 ## Before you start
