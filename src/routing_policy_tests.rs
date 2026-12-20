@@ -1610,8 +1610,169 @@ async fn decision_and_concrete_target_grants_are_independent_of_virtual_alias() 
     }
 }
 
+#[tokio::test]
+async fn routing_reload_rejects_mixed_changes_and_preserves_cloud_denial() {
+    let upstream = decision_upstream().await;
+    let fixture = fixture_with_cloud_policy(&upstream, json!({"default_target":"target"}), false);
+    let current = fixture.app.current();
+    let mut next: Value = serde_json::from_slice(&fs::read(&fixture.config_path).unwrap()).unwrap();
+    next["routing_policies"]["smart"] = json!({"default_target":"cloud"});
+    for (path, value) in [
+        ("/credentials/0/cloud_allowed", json!(true)),
+        ("/routes/0/safe_concurrency", json!(2)),
+        ("/codex/model", json!("other-model")),
+        ("/aliases/target/routes/0/priority", json!(1)),
+        ("/retry_policy/total_seconds", json!(11)),
+        (
+            "/routing_policies/smart",
+            json!({"mode":"shadow","default_target":"target"}),
+        ),
+    ] {
+        let mut mixed = next.clone();
+        *mixed.pointer_mut(path).unwrap() = value;
+        fs::write(&fixture.config_path, mixed.to_string()).unwrap();
+        config::load(&fixture.config_path).unwrap(); // valid at startup, not on reload
+        assert!(reload_policy(&fixture.app).await.is_err(), "{path}");
+        assert!(Arc::ptr_eq(&fixture.app.current(), &current));
+    }
+    fs::write(&fixture.config_path, next.to_string()).unwrap();
+    reload_policy(&fixture.app).await.unwrap();
+    let response = invoke(
+        &fixture,
+        "responses",
+        json!({"model":"smart","input":"hi","max_output_tokens":16}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        upstream.state.decision_calls.load(AtomicOrdering::Relaxed),
+        0
+    );
+    assert_eq!(upstream.state.target_calls.load(AtomicOrdering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn routing_reload_requires_the_live_key_snapshot_not_the_startup_snapshot() {
+    let upstream = decision_upstream().await;
+    let fixture = fixture_with_policy(&upstream, json!({"default_target":"target"}));
+    let path = &fixture.config_path;
+    let store = fixture._dir.path().join("keys.sqlite");
+    key_manager::init(&store).unwrap();
+    let mut grant: key_manager::KeyPolicy = serde_json::from_value(json!({
+        "id":"first", "aliases":["smart","target"], "class":"test",
+        "requests_per_minute":60, "burst":10, "max_in_flight":2
+    }))
+    .unwrap();
+    key_manager::issue(&store, &grant, "test").unwrap();
+    let mut source: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    source["credentials"] = json!([]);
+    source["key_store"] = json!(store);
+    fs::write(path, source.to_string()).unwrap();
+    let app = AppState::new(path.clone(), config::load(path).unwrap()).unwrap();
+    let first = app.current();
+    grant.id = "second".into();
+    key_manager::issue(&store, &grant, "test").unwrap();
+    source["routing_policies"]["smart"]["version"] = json!("v2");
+    fs::write(path, source.to_string()).unwrap();
+    assert!(reload_policy(&app).await.is_err());
+    assert!(Arc::ptr_eq(&app.current(), &first));
+    assert!(
+        !first
+            .auth
+            .read()
+            .unwrap()
+            .credentials
+            .contains_key("second")
+    );
+    assert!(reload_auth(&app, &store).await);
+    reload_policy(&app).await.unwrap();
+    let next = app.current();
+    assert!(Arc::ptr_eq(&next.auth, &first.auth));
+    assert!(next.auth.read().unwrap().credentials.contains_key("second"));
+    key_manager::revoke_credential(&store, "first", "test").unwrap();
+    assert!(reload_auth(&app, &store).await);
+    assert!(!first.auth.read().unwrap().credentials.contains_key("first"));
+}
+
+#[tokio::test]
+async fn routing_reload_preserves_inflight_decision_pins_and_admission() {
+    let upstream = decision_upstream().await;
+    let fixture = fixture_with_custom_config(
+        &upstream,
+        json!({"decision_model":"judge","decision_targets":["target"],"decision_timeout_seconds":10}),
+        Some(false),
+        true,
+        |config| config["credentials"][0]["burst"] = json!(10),
+        |_| {},
+    );
+    let old = fixture.app.current();
+    let release = Arc::new(tokio::sync::Notify::new());
+    *upstream.state.decision_release.lock().unwrap() = Some(release.clone());
+    let request = |key: &str| json!({"model":"smart","prompt_cache_key":key,"input":"hi","max_output_tokens":16});
+    let first = invoke(&fixture, "responses", request("original"));
+    let activate = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while upstream.state.decision_calls.load(AtomicOrdering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut candidate: Value =
+            serde_json::from_slice(&fs::read(&fixture.config_path).unwrap()).unwrap();
+        candidate["routing_policies"]["smart"] = json!({"version":"v2","default_target":"judge"});
+        fs::write(&fixture.config_path, candidate.to_string()).unwrap();
+        reload_policy(&fixture.app).await.unwrap();
+        let new = fixture.app.current();
+        assert_eq!(new.policy_generation, old.policy_generation + 1);
+        assert_ne!(new.policy_digest, old.policy_digest);
+        assert!(Arc::ptr_eq(&old.auth, &new.auth));
+        assert!(Arc::ptr_eq(&old.pins, &new.pins));
+        assert!(Arc::ptr_eq(&old.observations, &new.observations));
+        assert!(Arc::ptr_eq(&old.semaphores[0], &new.semaphores[0]));
+        assert_eq!(new.semaphores[0].available_permits(), 0);
+        assert_eq!(
+            new.auth.read().unwrap().credentials["fixture"]
+                .class_semaphore
+                .available_permits(),
+            0
+        );
+        release.notify_one();
+    };
+    let (response, ()) = tokio::join!(first, activate);
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["model"],
+        "target"
+    );
+    let refused = invoke(&fixture, "responses", request("original")).await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(refused.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+        "pin_unavailable"
+    );
+    let fresh = invoke(&fixture, "responses", request("fresh")).await;
+    assert_eq!(fresh.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(fresh.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["model"],
+        "judge"
+    );
+    assert_eq!(
+        upstream.state.decision_calls.load(AtomicOrdering::Relaxed),
+        1
+    );
+    assert_eq!(upstream.state.target_calls.load(AtomicOrdering::Relaxed), 2);
+}
+
 #[test]
-fn decision_authority_changes_policy_digest_and_requires_restart() {
+fn decision_authority_changes_policy_digest_and_reloads() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
         let upstream = decision_upstream().await;
@@ -1629,7 +1790,7 @@ fn decision_authority_changes_policy_digest_and_requires_restart() {
             audit_identity::digest(&candidate.config),
             "decision controls must be included in policy identity"
         );
-        assert!(validate_reload(&original, &candidate).is_err());
+        validate_reload(&original, &candidate).unwrap();
     });
 }
 

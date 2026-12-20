@@ -248,22 +248,41 @@ async fn local_stream_transport_timeout_does_not_free_unconfirmed_slot() {
 
 #[tokio::test]
 async fn local_connection_refusal_does_not_quarantine_a_slot() {
-    // Reserve an address without listening, so the connect is refused before
-    // any generation can start and another fixture cannot claim the address.
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let fallback = mock_route(json!({
+        "model": "fixture", "choices": [managed_contract_choice(0, "fallback")]
+    }))
+    .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
     let routes = [
         MockRoute {
-            address: socket.local_addr().unwrap(),
+            address,
             task: tokio::spawn(std::future::pending()),
             calls: Arc::new(AtomicU64::new(0)),
         },
-        mock_route(json!({
-            "model": "fixture", "choices": [managed_contract_choice(0, "fallback")]
-        }))
-        .await,
+        fallback,
     ];
-    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let (_dir, mut runtime, headers) = fixture(&routes, "chat");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    Arc::get_mut(&mut runtime).unwrap().client = client.clone();
+    drop(listener);
+    let socket_error = tokio::net::TcpStream::connect(address).await.unwrap_err();
+    assert_eq!(socket_error.kind(), std::io::ErrorKind::ConnectionRefused);
+    let connector_error = client
+        .post(format!("http://{address}/v1/chat/completions"))
+        .json(&json!({"model": "fixture"}))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        connector_error.is_connect() && !connector_error.is_timeout(),
+        "fixture must fail before HTTP dispatch: {connector_error:?}"
+    );
     let response = invoke(runtime.clone(), headers, "chat", json!({})).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(routes[1].calls.load(Ordering::Relaxed), 1);
@@ -2739,6 +2758,259 @@ fn response_tool_identity_is_continuable() {
 }
 
 #[tokio::test]
+async fn managed_responses_stream_requires_consistent_function_arguments() {
+    let actual = r#"{"shelf":"A"}"#;
+    let wrong = r#"{"shelf":"B"}"#;
+    let item = |arguments| {
+        json!({"id":"item_lookup","type":"function_call",
+        "call_id":"call_lookup","name":"inventory_lookup","arguments":arguments,"status":"completed"})
+    };
+    for (scenario, valid) in [
+        ("matching", true),
+        ("no-deltas", true),
+        ("arguments-done", false),
+        ("item-done", false),
+        ("completed", false),
+        ("missing-arguments", false),
+        ("matching-incomplete", true),
+        ("incomplete-omits-call", true),
+        ("contradictory-incomplete", false),
+    ] {
+        let arguments = |stage| if scenario == stage { wrong } else { actual };
+        let incomplete = matches!(
+            scenario,
+            "matching-incomplete" | "incomplete-omits-call" | "contradictory-incomplete"
+        );
+        let (terminal, status) = if incomplete {
+            ("response.incomplete", "incomplete")
+        } else {
+            ("response.completed", "completed")
+        };
+        let output = match scenario {
+            "missing-arguments" | "incomplete-omits-call" => json!([]),
+            "contradictory-incomplete" => json!([item(wrong)]),
+            _ => json!([item(arguments("completed"))]),
+        };
+        let mut response = json!({"id":"resp_fixture","object":"response","model":"fixture",
+            "status":status,"output":output});
+        if incomplete {
+            response["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        }
+        let mut added = item("");
+        added["status"] = json!("in_progress");
+        let mut frames = vec![
+            json!({"type":"response.created","response":{"id":"resp_fixture","object":"response","model":"fixture"}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":added}),
+        ];
+        if scenario != "no-deltas" {
+            for delta in [r#"{"shelf":"#, r#""A"}"#] {
+                frames.push(
+                    json!({"type":"response.function_call_arguments.delta","item_id":"item_lookup",
+                    "output_index":0,"delta":delta}),
+                );
+            }
+        }
+        frames.extend([
+            json!({"type":"response.function_call_arguments.done","item_id":"item_lookup",
+                "output_index":0,"name":"inventory_lookup","arguments":arguments("arguments-done")}),
+            json!({"type":"response.output_item.done","output_index":0,"item":item(arguments("item-done"))}),
+            json!({"type":terminal,"response":response}),
+        ]);
+        let wire: String = frames
+            .iter()
+            .map(|frame| format!("data: {frame}\n\n"))
+            .collect();
+        let routes =
+            [mock_http(StatusCode::OK, "text/event-stream", Bytes::from(wire), true).await];
+        let cap = json!(["text", "responses", "tools"]);
+        let (_dir, runtime, headers) = fixture_with_policy(
+            &routes,
+            "chat",
+            json!({
+                "routes":[{"name":"route-0","kind":"local",
+                    "base_url":format!("http://{}/v1",routes[0].address),"model":"fixture",
+                    "safe_concurrency":1,"context_limit":4096,"adapter_version":"fixture",
+                    "capabilities":cap,"streaming":true,"enabled":true}],
+                "aliases":{"test":{"context_limit":4096,"capabilities":cap,
+                    "streaming":true,"routes":[{"route":"route-0","priority":0}]}}
+            }),
+        );
+        let reply = invoke(
+            runtime.clone(),
+            headers,
+            "responses",
+            json!({
+                "input":"Check an inventory shelf.","stream":true,"store":false,
+                "tools":[{"type":"function","name":"inventory_lookup",
+                    "parameters":{"type":"object","properties":{"shelf":{"type":"string"}}}}]
+            }),
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let mut body = reply.into_body().into_data_stream();
+        let mut visible = Vec::new();
+        let mut failures = 0;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+        {
+            match chunk {
+                Ok(bytes) => visible.extend_from_slice(&bytes),
+                Err(_) => failures += 1,
+            }
+        }
+        let visible = String::from_utf8(visible).unwrap();
+        let delivered: Vec<Value> = visible
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        assert!(
+            delivered.iter().all(|event| {
+                event["arguments"] != wrong
+                    && event["item"]["arguments"] != wrong
+                    && event["response"]["output"][0]["arguments"] != wrong
+            }),
+            "{scenario}: {visible}"
+        );
+        if scenario != "no-deltas" {
+            let assembled: String = delivered
+                .iter()
+                .filter(|event| event["type"] == "response.function_call_arguments.delta")
+                .filter_map(|event| event["delta"].as_str())
+                .collect();
+            assert_eq!(assembled, actual, "{scenario}");
+        }
+        assert_eq!(visible.contains(terminal), valid, "{scenario}: {visible}");
+        assert_eq!(failures, usize::from(!valid), "{scenario}");
+        assert_eq!(
+            runtime.route_completions[0].load(Ordering::Relaxed),
+            u64::from(valid)
+        );
+        assert_eq!(
+            runtime.upstream_errors.load(Ordering::Relaxed),
+            u64::from(!valid)
+        );
+        assert_eq!(
+            routes[0].calls.load(Ordering::Relaxed),
+            1,
+            "The stream must not retry"
+        );
+    }
+}
+
+#[tokio::test]
+async fn managed_responses_stream_requires_consistent_final_text() {
+    let actual = "The notebook inventory is ready.";
+    let wrong = "The notebook inventory is unavailable.";
+    let item = |text| {
+        json!({"id":"msg_inventory","type":"message","role":"assistant",
+        "status":"completed","content":[{"type":"output_text","text":text}]})
+    };
+    for (scenario, valid) in [
+        ("matching", true),
+        ("final-only", true),
+        ("text-done", false),
+        ("part-done", false),
+        ("item-done", false),
+        ("completed", false),
+        ("missing-completed-text", false),
+        ("matching-incomplete", true),
+        ("missing-incomplete-text", true),
+        ("contradictory-incomplete", false),
+    ] {
+        let text = |stage| if scenario == stage { wrong } else { actual };
+        let incomplete = matches!(
+            scenario,
+            "matching-incomplete" | "missing-incomplete-text" | "contradictory-incomplete"
+        );
+        let (terminal, status) = if incomplete {
+            ("response.incomplete", "incomplete")
+        } else {
+            ("response.completed", "completed")
+        };
+        let output = match scenario {
+            "missing-completed-text" | "missing-incomplete-text" => json!([]),
+            "contradictory-incomplete" => json!([item(wrong)]),
+            _ => json!([item(text("completed"))]),
+        };
+        let mut response = json!({"id":"resp_fixture","object":"response","model":"fixture",
+            "status":status,"output":output});
+        if incomplete {
+            response["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        }
+        let mut frames = vec![
+            json!({"type":"response.created","response":{"id":"resp_fixture","object":"response","model":"fixture"}}),
+        ];
+        if scenario != "final-only" {
+            for delta in ["The notebook inventory is ", "ready."] {
+                frames.push(
+                    json!({"type":"response.output_text.delta","item_id":"msg_inventory",
+                    "output_index":0,"content_index":0,"delta":delta}),
+                );
+            }
+        }
+        frames.extend([
+            json!({"type":"response.output_text.done","item_id":"msg_inventory",
+                "output_index":0,"content_index":0,"text":text("text-done")}),
+            json!({"type":"response.content_part.done","item_id":"msg_inventory",
+                "output_index":0,"content_index":0,"part":{"type":"output_text","text":text("part-done")}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":item(text("item-done"))}),
+            json!({"type":terminal,"response":response}),
+        ]);
+        let wire: String = frames
+            .iter()
+            .map(|frame| format!("data: {frame}\n\n"))
+            .collect();
+        let routes =
+            [mock_http(StatusCode::OK, "text/event-stream", Bytes::from(wire), true).await];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let reply = invoke(
+            runtime.clone(),
+            headers,
+            "responses",
+            json!({"input":"Check a notebook inventory.","stream":true,"store":false}),
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let mut body = reply.into_body().into_data_stream();
+        let mut visible = Vec::new();
+        let mut failures = 0;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+        {
+            match chunk {
+                Ok(bytes) => visible.extend_from_slice(&bytes),
+                Err(_) => failures += 1,
+            }
+        }
+        let visible = String::from_utf8(visible).unwrap();
+        assert!(!visible.contains(wrong), "{scenario}: {visible}");
+        assert_eq!(visible.contains(terminal), valid, "{scenario}: {visible}");
+        if scenario != "final-only" {
+            assert!(visible.contains("The notebook inventory is "));
+        }
+        assert_eq!(failures, usize::from(!valid), "{scenario}");
+        assert_eq!(
+            runtime.route_completions[0].load(Ordering::Relaxed),
+            u64::from(valid),
+            "{scenario}"
+        );
+        assert_eq!(
+            runtime.upstream_errors.load(Ordering::Relaxed),
+            u64::from(!valid),
+            "{scenario}"
+        );
+        assert_eq!(
+            routes[0].calls.load(Ordering::Relaxed),
+            1,
+            "The stream must not retry"
+        );
+    }
+}
+
+#[tokio::test]
 async fn managed_responses_stream_keeps_one_response_id() {
     let original = "resp_fixture_original";
     let changed = "resp_fixture_changed";
@@ -3071,5 +3343,151 @@ async fn managed_chat_stream_keeps_one_completion_id() {
         );
         assert_eq!(runtime.upstream_errors.load(Ordering::Relaxed), failures);
         assert_eq!(routes[1].calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn managed_responses_normalizes_nullable_structured_text_controls() {
+    use axum::response::IntoResponse;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let texts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicU64::new(0));
+    let upstream = {
+        let texts = texts.clone();
+        let calls = calls.clone();
+        post(move |axum::Json(request): axum::Json<Value>| {
+            let texts = texts.clone();
+            let calls = calls.clone();
+            async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                texts.lock().unwrap().push(request.get("text").cloned());
+                let output = "{\"notebooks\":2}";
+                let reply = json!({"object":"response","model":"fixture","status":"completed",
+                "output":[{"type":"message","status":"completed","content":[
+                    {"type":"output_text","text":output}
+                ]}]});
+                if request["stream"] == true {
+                    let prefix = json!({"type":"response.output_text.delta","delta":output});
+                    let completed = json!({"type":"response.completed","response":reply});
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        format!("data: {prefix}\n\ndata: {completed}\n\n"),
+                    )
+                        .into_response()
+                } else {
+                    axum::Json(reply).into_response()
+                }
+            }
+        })
+    };
+    let upstream = Router::new().route("/v1/responses", upstream);
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let routes = [MockRoute {
+        address,
+        task,
+        calls,
+    }];
+    let caps = json!(["text", "responses", "json_schema", "responses_json_schema"]);
+    let runtime_for = |capabilities: Value| {
+        fixture_with_policy(
+            &routes,
+            "chat",
+            json!({
+                "routes":[{"name":"route-0","kind":"local","base_url":format!("http://{address}/v1"),
+                    "model":"fixture","safe_concurrency":1,"context_limit":4096,
+                    "adapter_version":"fixture","streaming":true,"enabled":true,"capabilities":caps}],
+                "aliases":{"test":{"context_limit":4096,"streaming":true,
+                    "routes":[{"route":"route-0","priority":0}],"capabilities":capabilities}}
+            }),
+        )
+    };
+    let (_dir, runtime, headers) = runtime_for(caps.clone());
+    let (_weak_dir, weak, weak_headers) = runtime_for(json!(["text", "responses", "json_schema"]));
+    let schema = json!({"type":"json_schema","name":"inventory_count",
+        "schema":{"type":"object","properties":{"notebooks":{"type":"integer"}},
+            "required":["notebooks"],"additionalProperties":false}});
+    let mut nullable = schema.clone();
+    nullable["strict"] = Value::Null;
+    let mut explicit = schema.clone();
+    explicit["strict"] = json!(false);
+    let mut invalid = schema.clone();
+    invalid["strict"] = json!("true");
+    for stream in [false, true] {
+        for (text, expected) in [
+            (json!({"format":schema}), Some(json!({"format":schema}))),
+            (json!({"format":nullable}), Some(json!({"format":schema}))),
+            (
+                json!({"format":explicit,"verbosity":null}),
+                Some(json!({"format":explicit})),
+            ),
+            (
+                json!({"format":nullable,"verbosity":null}),
+                Some(json!({"format":schema})),
+            ),
+            (
+                json!({"format":explicit,"verbosity":"low"}),
+                Some(json!({"format":explicit,"verbosity":"low"})),
+            ),
+            (json!({"verbosity":null}), None),
+        ] {
+            let reply = invoke(
+                runtime.clone(),
+                headers.clone(),
+                "responses",
+                json!({"stream":stream,"store":false,"text":text}),
+            )
+            .await;
+            let status = reply.status();
+            let bytes = axum::body::to_bytes(reply.into_body(), 8192).await.unwrap();
+            let body = String::from_utf8_lossy(&bytes);
+            assert_eq!(status, StatusCode::OK, "{text}: {body}");
+            if stream {
+                assert!(body.contains("response.completed"), "{body}");
+            } else {
+                let decoded: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    decoded["output"][0]["content"][0]["text"],
+                    "{\"notebooks\":2}"
+                );
+            }
+            assert_eq!(texts.lock().unwrap().last(), Some(&expected));
+        }
+        let before = routes[0].calls.load(Ordering::Relaxed);
+        for text in [
+            json!({"format":invalid}),
+            json!({"format":schema,"verbosity":"unknown"}),
+            json!({"format":{"type":"json_object","strict":null}}),
+            json!({"format":null}),
+            Value::Null,
+        ] {
+            let reply = invoke(
+                runtime.clone(),
+                headers.clone(),
+                "responses",
+                json!({"stream":stream,"text":text}),
+            )
+            .await;
+            assert_eq!(reply.status(), StatusCode::BAD_REQUEST, "{text}");
+        }
+        let rejected = invoke(
+            weak.clone(),
+            weak_headers.clone(),
+            "responses",
+            json!({
+                "stream":stream,"text":{"format":nullable,"verbosity":null}
+            }),
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            String::from_utf8_lossy(
+                &axum::body::to_bytes(rejected.into_body(), 4096)
+                    .await
+                    .unwrap()
+            )
+            .contains("Model does not support Responses JSON schema")
+        );
+        assert_eq!(routes[0].calls.load(Ordering::Relaxed), before);
     }
 }

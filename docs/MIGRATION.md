@@ -1,5 +1,7 @@
 # Migrate an existing client
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 Move one local-model workload at a time. Soulsteads Model Router is not a
 universal replacement for an existing OpenAI-compatible gateway. It builds as
 `soulsteads-router`; changing a client's base URL alone does not establish compatibility.

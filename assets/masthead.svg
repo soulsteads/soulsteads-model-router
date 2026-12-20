@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="164" viewBox="0 0 960 164" role="img" aria-labelledby="title">
+  <title id="title">Model Router — One endpoint for your models.</title>
+  <rect width="960" height="164" rx="20" fill="#132131"/>
+  <g fill="none" stroke="#fcd34d" opacity=".18">
+    <circle cx="843" cy="82" r="72"/><circle cx="843" cy="82" r="98"/><circle cx="843" cy="82" r="125"/>
+  </g>
+  <g font-family="system-ui, sans-serif">
+    <text x="42" y="57" fill="#fcd34d" font-size="21" letter-spacing="2" font-weight="650">SOULSTEADS   /   MODEL ROUTER</text>
+    <text x="39" y="116" fill="white" font-size="42" font-weight="700" letter-spacing="-1">One endpoint for your models.</text>
+  </g>
+  <g transform="translate(787 26) scale(3.5)">
+  <rect x=".5" y=".5" width="31" height="31" rx="8" fill="#132131" stroke="#ffcf72"/>
+  <g transform="translate(4 4)" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M7 12H10Q13 12 13 9V8Q13 5 16 5H17M10 12Q13 12 13 15V16Q13 19 16 19H17" stroke="#ffcf72"/>
+    <path d="M7 12A2.25 2.25 0 1 1 2.5 12A2.25 2.25 0 1 1 7 12ZM21.5 5A2.25 2.25 0 1 1 17 5A2.25 2.25 0 1 1 21.5 5ZM21.5 19A2.25 2.25 0 1 1 17 19A2.25 2.25 0 1 1 21.5 19Z" stroke="#ffffff"/>
+  </g>
+  </g>
+</svg>

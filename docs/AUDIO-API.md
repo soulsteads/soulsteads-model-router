@@ -1,5 +1,7 @@
 # Speech and transcription routes
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 These routes are separate from audio embeddings and chat. They are opt in: configure one `endpoint: speech` alias and one `endpoint: transcriptions` alias, then explicitly authorize those aliases and their routes for the caller. Each alias points to one managed local, loopback upstream. The router forwards to the upstream's `/v1/audio/...` endpoint using the configured provider model ID, not the client's alias. Do not point an audio alias at the router itself.
 
 Use [the separate listener example](../config/audio.loopback.example.yaml) with an OpenAI-compatible backend such as [Speaches](https://speaches.ai/). The provider must have the configured model IDs available; replace the example IDs if necessary. Set `key_file` to a dedicated private, mode-0600 workload key file for this test listener, or follow the deployment's existing verifier-backed credential provisioning policy. Do not include client or upstream credentials in the example. Run the router with `--check-config` before starting the separate listener. No production listener changes are required for a trial.

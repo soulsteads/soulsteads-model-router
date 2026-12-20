@@ -47,7 +47,7 @@ pub(super) enum ValidatedBody {
 }
 
 #[derive(Clone, Copy)]
-enum UpstreamFailure {
+pub(super) enum UpstreamFailure {
     InvalidBody,
     Transport,
     Timeout,
@@ -73,7 +73,7 @@ impl UpstreamFailure {
         )
     }
 
-    fn category(self) -> &'static str {
+    pub(super) fn category(self) -> &'static str {
         match self {
             Self::InvalidBody => "invalid_body",
             Self::Transport => "transport",
@@ -94,7 +94,11 @@ pub(crate) struct LocalCapacityQuarantine {
 
 impl LocalCapacityQuarantine {
     pub(super) fn count(&self, physical_route: usize) -> usize {
-        self.held.lock().unwrap().get(&physical_route).map_or(0, Vec::len)
+        self.held
+            .lock()
+            .unwrap()
+            .get(&physical_route)
+            .map_or(0, Vec::len)
     }
 
     fn hold(&self, physical_route: usize, permit: Arc<OwnedSemaphorePermit>) -> usize {
@@ -116,12 +120,12 @@ struct LocalCapacity {
 }
 
 impl LocalCapacity {
-    fn on_transport_error(self, error: &reqwest::Error) {
-        // The request was not sent when establishing the connection failed.
-        if error.is_connect() {
-            return;
-        }
-        let reason = if error.is_timeout() { "timeout" } else { "transport" };
+    fn quarantine(self, error: &reqwest::Error) {
+        let reason = if error.is_timeout() {
+            "timeout"
+        } else {
+            "transport"
+        };
         let slots = self.quarantine.hold(self.physical_route, self.route);
         tracing::warn!(route = %self.physical_name, reason, slots,
             "quarantined local capacity after unconfirmed upstream termination");
@@ -157,7 +161,7 @@ impl UpstreamResponse {
             Ok(Some(chunk)) => Ok(Some(chunk)),
             Err(error) => {
                 if let Some(capacity) = self.capacity.take() {
-                    capacity.on_transport_error(&error);
+                    capacity.quarantine(&error);
                 }
                 Err(error)
             }
@@ -186,7 +190,7 @@ impl Drop for UpstreamResponse {
                         Ok(Some(_)) => continue,
                         Ok(None) => break,
                         Err(error) => {
-                            capacity.on_transport_error(&error);
+                            capacity.quarantine(&error);
                             break;
                         }
                     }
@@ -196,11 +200,32 @@ impl Drop for UpstreamResponse {
     }
 }
 
-async fn bounded_json(mut response: UpstreamResponse) -> Result<Value, UpstreamFailure> {
+impl From<reqwest::Response> for UpstreamResponse {
+    fn from(response: reqwest::Response) -> Self {
+        Self {
+            response: Some(response),
+            capacity: None,
+        }
+    }
+}
+
+pub(super) async fn bounded_json(
+    response: impl Into<UpstreamResponse>,
+    max_bytes: usize,
+) -> Result<Value, UpstreamFailure> {
+    let bytes = bounded_body(response, max_bytes).await?;
+    serde_json::from_slice(&bytes).map_err(|_| UpstreamFailure::InvalidBody)
+}
+
+pub(super) async fn bounded_body(
+    response: impl Into<UpstreamResponse>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, UpstreamFailure> {
+    let mut response = response.into();
     if response
         .response()
         .content_length()
-        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+        .is_some_and(|length| length > max_bytes as u64)
     {
         return Err(UpstreamFailure::InvalidBody);
     }
@@ -208,7 +233,7 @@ async fn bounded_json(mut response: UpstreamResponse) -> Result<Value, UpstreamF
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
-                if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
+                if chunk.len() > max_bytes - bytes.len() {
                     return Err(UpstreamFailure::InvalidBody);
                 }
                 bytes.extend_from_slice(&chunk);
@@ -223,7 +248,7 @@ async fn bounded_json(mut response: UpstreamResponse) -> Result<Value, UpstreamF
             }
         }
     }
-    serde_json::from_slice(&bytes).map_err(|_| UpstreamFailure::InvalidBody)
+    Ok(bytes)
 }
 
 #[expect(
@@ -284,7 +309,7 @@ pub(super) async fn forward_validated(
                 "Insufficient request deadline remaining for another attempt",
             ));
         }
-        let (idx, permit) = match select_route(
+        let selected = match select_route(
             runtime,
             alias_name,
             alias,
@@ -310,6 +335,7 @@ pub(super) async fn forward_validated(
                 ));
             }
         };
+        let idx = selected.idx;
         let candidate = &runtime.policy.routes[idx];
         let Some(timeout) =
             policy.attempt_timeout(candidate.config.timeout_seconds, budget, started)
@@ -343,6 +369,8 @@ pub(super) async fn forward_validated(
             selection.admit(runtime)?;
         }
         let mut http_status = None;
+        crate::audit::route_selection(alias_name, &selected);
+        let permit = selected.permit;
         let mut attempt = crate::audit::Attempt::new(runtime, idx);
         let attempt_started = tokio::time::Instant::now();
         // Recompute remaining total time after preparing the request: preparation
@@ -379,8 +407,12 @@ pub(super) async fn forward_validated(
                     } else {
                         UpstreamFailure::Transport
                     };
-                    if let Some(capacity) = capacity {
-                        capacity.on_transport_error(&error);
+                    // A connector failure proves dispatch never reached the upstream.
+                    // A timeout or other send failure is ambiguous once dispatch is possible.
+                    if !error.is_connect()
+                        && let Some(capacity) = capacity
+                    {
+                        capacity.quarantine(&error);
                     }
                     return Err(failure);
                 }
@@ -465,7 +497,7 @@ pub(super) async fn forward_validated(
                     }
                     UpstreamFailure::InvalidBody
                 } else {
-                    match bounded_json(response).await {
+                    match bounded_json(response, MAX_RESPONSE_BYTES).await {
                         Ok(payload)
                             if contract.valid(
                                 &payload,

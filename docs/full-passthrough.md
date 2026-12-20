@@ -1,5 +1,7 @@
 # Full authenticated passthrough
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 Passthrough pins an authorized alias to one configured backend and forwards its
 response without interpreting it. Use it only when your caller/backend controls
 supply the limits that managed routing would otherwise enforce.

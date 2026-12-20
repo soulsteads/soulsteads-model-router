@@ -1,5 +1,7 @@
 # Development and release checks
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 ## Default checks
 
 ```sh

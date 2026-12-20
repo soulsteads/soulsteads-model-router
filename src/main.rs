@@ -88,9 +88,14 @@ async fn reload_policy(app: &AppState) -> Result<(), String> {
     let current = app.current();
     validate_reload(&current.policy, &candidate)?;
     let next = make_runtime(candidate, Some(&current))?;
+    publish_reload(app, &current, next);
+    Ok(())
+}
+
+// Callers hold reload_lock through validation and publication.
+fn publish_reload(app: &AppState, current: &Runtime, next: Arc<Runtime>) {
     info!(build_source_sha256=audit_identity::BUILD, old_policy_sha256=%current.policy_digest, policy_sha256=%next.policy_digest, old_policy_generation=current.policy_generation, policy_generation=next.policy_generation, "policy activated");
     *app.current.write().unwrap() = next;
-    Ok(())
 }
 
 async fn policy_control_loop(app: Arc<AppState>, listener: UnixListener) {
@@ -138,9 +143,6 @@ const MAX_AFFINITY_LEASES: usize = 4096;
 // and configuration keep every indexed observation, counter, lease and shared
 // physical semaphore meaningful while older generations drain.
 fn validate_reload(current: &Policy, candidate: &Policy) -> Result<(), String> {
-    if current.config.routing_policies != candidate.config.routing_policies {
-        return Err("routing policy authority cannot change on reload; restart required".into());
-    }
     if current.config.hindsight != candidate.config.hindsight {
         return Err("Hindsight authority cannot change on reload; restart required".into());
     }
@@ -178,6 +180,35 @@ fn validate_reload(current: &Policy, candidate: &Policy) -> Result<(), String> {
     {
         return Err("route credential material cannot change on reload".into());
     }
+    if current.config.routing_policies != candidate.config.routing_policies {
+        // This is a separate lane from local catalog reload. Compare the full
+        // typed configuration, not the deliberately lossy audit projection.
+        let mut expected = current.config.clone();
+        expected
+            .routing_policies
+            .clone_from(&candidate.config.routing_policies);
+        if expected.key_store.is_some() {
+            // Derived from the verifier snapshot, checked against live auth in
+            // make_runtime (key issuance can postdate this policy generation).
+            expected
+                .credentials
+                .clone_from(&candidate.config.credentials);
+        }
+        if expected != candidate.config {
+            return Err("reload routing policies separately from other configuration".into());
+        }
+        for (name, old) in &current.config.routing_policies {
+            // Shadow bypasses active pins and cannot track earlier placements.
+            // Never redirect an existing continuation to a new shadow baseline.
+            if let Some(new) = candidate.config.routing_policies.get(name)
+                && new.mode == config::RoutingMode::Shadow
+                && (old.mode != new.mode || old.default_target != new.default_target)
+            {
+                return Err("switching to a shadow baseline requires a drained restart".into());
+            }
+        }
+        return Ok(());
+    }
     if candidate.config.routes.iter().any(|route| {
         let adapter = route.adapter_version.to_ascii_lowercase();
         !route.model.starts_with("qwen")
@@ -210,18 +241,20 @@ fn physical_route_index(policy: &Policy, idx: usize) -> Option<usize> {
         .position(|route| route.config.name == name)
 }
 
+fn route_observation_is_fresh(runtime: &Runtime, observation: &RouteObservation) -> bool {
+    observation.checked.is_some_and(|time| {
+        time.elapsed() <= Duration::from_secs(runtime.policy.config.refresh_seconds * 3)
+    }) && observation
+        .qualified
+        .is_some_and(|time| time.elapsed() <= status::QUALIFICATION_MAX_AGE)
+}
+
 fn physical_route_ready(runtime: &Runtime, idx: usize, observations: &[RouteObservation]) -> bool {
     let Some(physical_idx) = physical_route_index(&runtime.policy, idx) else {
         return true;
     };
     let physical = &observations[physical_idx];
-    physical.status == RouteStatus::Serving
-        && physical.checked.is_some_and(|time| {
-            time.elapsed() <= Duration::from_secs(runtime.policy.config.refresh_seconds * 3)
-        })
-        && physical
-            .qualified
-            .is_some_and(|time| time.elapsed() <= Duration::from_secs(900))
+    physical.status == RouteStatus::Serving && route_observation_is_fresh(runtime, physical)
 }
 
 fn effective_route_status(
@@ -229,12 +262,20 @@ fn effective_route_status(
     idx: usize,
     observations: &[RouteObservation],
 ) -> RouteStatus {
-    if !physical_route_ready(runtime, idx, observations)
-        && observations[idx].status == RouteStatus::Serving
+    let observation = &observations[idx];
+    let fresh = if runtime.policy.routes[idx].config.kind == RouteKind::Systemone {
+        observation.served.is_some_and(|at| {
+            at.elapsed() <= Duration::from_secs(runtime.policy.config.refresh_seconds * 3)
+        })
+    } else {
+        route_observation_is_fresh(runtime, observation)
+    };
+    if observation.status == RouteStatus::Serving
+        && (!fresh || !physical_route_ready(runtime, idx, observations))
     {
         RouteStatus::Stale
     } else {
-        observations[idx].status
+        observation.status
     }
 }
 
@@ -506,7 +547,13 @@ async fn models(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Resp
     for (name, alias) in &runtime.policy.config.aliases {
         if credential.aliases.contains(name) {
             let mode = alias.endpoint.as_str();
-            models.push(json!({"id":name,"object":"model","created":0,"owned_by":"soulsteads-router","context_length":alias.context_limit,"model_info":{"mode":mode,"max_input_tokens":alias.context_limit,"max_total_tokens":alias.context_limit}}));
+            if alias.endpoint == Endpoint::Systemone {
+                if systemone::route_allowed(&credential, alias) {
+                    models.push(json!({"id":name,"object":"model","created":0,"owned_by":"soulsteads-router","model_info":{"mode":"chat","decision_backend":mode,"max_request_bytes":alias.context_limit,"supported_endpoints":["/v1/chat/completions","/v1/responses","/v1/systemone"]}}));
+                }
+            } else {
+                models.push(json!({"id":name,"object":"model","created":0,"owned_by":"soulsteads-router","context_length":alias.context_limit,"model_info":{"mode":mode,"max_input_tokens":alias.context_limit,"max_total_tokens":alias.context_limit}}));
+            }
         }
     }
     for (name, policy) in &runtime.policy.config.routing_policies {
@@ -599,6 +646,8 @@ async fn models(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Resp
     response
 }
 
+mod decision_intake;
+mod decision_openai;
 mod model_routing;
 mod responses_compat;
 mod responses_tools;
@@ -606,6 +655,7 @@ mod routing_cli;
 mod routing_plan;
 mod service;
 mod session_pin;
+mod systemone;
 use model_routing::policy_target;
 mod routing;
 use routing::*;
@@ -802,6 +852,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             post(current_responses).get(unsupported_responses_websocket),
         )
         .route("/v1/embeddings", post(current_embeddings))
+        .route("/v1/systemone", post(systemone::dispatch))
         .route("/v1/audio/speech", post(current_speech))
         .route("/v1/audio/transcriptions", post(current_transcriptions))
         .route("/healthz", get(current_health))

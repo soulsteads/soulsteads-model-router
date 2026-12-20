@@ -40,6 +40,7 @@ pub struct KeyPolicy {
     pub expires_at: Option<i64>,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct SnapshotKey {
     pub verifier: String,
     pub policy: KeyPolicy,

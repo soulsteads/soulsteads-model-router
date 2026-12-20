@@ -160,6 +160,7 @@ pub(crate) async fn policy_target(
         decision_ms = started.elapsed().as_millis() as u64,
         "routing policy selected"
     );
+    crate::audit::policy_selection(reason);
     Ok(Some(Selection {
         target,
         reason,

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const [origin] = process.argv.slice(2);
@@ -28,6 +28,126 @@ try {
   assert.equal(await page.evaluate(() => document.cookie.includes("soulsteads_router_dashboard")), false);
 
   const status = `${origin}/dashboard/status`;
+  const map = page.getByRole("list", { name: "Selection order for smart-chat" });
+  assert.deepEqual(await map.getByRole("heading", { level: 4 }).allTextContents(), ["Ordered rules", "Local decision model", "Default target"]);
+  await page.getByRole("button", { name: "New routing policy draft" }).click();
+  const draft = page.getByRole("region", { name: "Routing policy draft" });
+  await draft.getByLabel("Virtual alias").fill("smart-chat");
+  await draft.getByLabel("Default target").selectOption("local-chat");
+  await draft.getByRole("button", { name: "Validate draft" }).click();
+  await draft.getByText(/already exists.*replacement draft/i).waitFor();
+  assert.equal(await draft.getByRole("button", { name: "Download YAML" }).isVisible(), false);
+  assert.equal(await draft.getByLabel("Validated config fragment").isVisible(), false);
+  await draft.getByLabel("Virtual alias").fill("draft-policy");
+  await draft.getByLabel("Default target").selectOption("local-chat");
+  await draft.getByRole("button", { name: "Add rule" }).click();
+  const first = draft.getByRole("group", { name: "Rule 1", exact: true });
+  await first.getByLabel("Rule ID").fill("tools");
+  await first.getByLabel("Target", { exact: true }).selectOption("smart-large");
+  await first.getByLabel("Tools").selectOption("true");
+  await draft.getByRole("button", { name: "Add rule" }).click();
+  const second = draft.getByRole("group", { name: "Rule 2", exact: true });
+  await second.getByLabel("Rule ID").fill("simple");
+  await second.getByLabel("Target", { exact: true }).selectOption("smart-small");
+  await second.getByLabel("Tools").selectOption("false");
+  await second.getByRole("button", { name: "Move rule up" }).click();
+  await draft.getByLabel("Use local decision model").check();
+  const judge = draft.getByLabel("Decision model", { exact: true });
+  assert.equal(await judge.getByRole("option", { name: /fixture-cloud/ }).count(), 0, "the judge cannot be a cloud alias");
+  await judge.selectOption("local-chat");
+  await draft.getByLabel("Decision candidates", { exact: true }).selectOption(["smart-small", "fixture-cloud"]);
+  await draft.getByLabel("Operator guidance").fill("Prefer local for straightforward tasks.\nPreserve line breaks.");
+  const previewRequests = [];
+  const recordPreviewRequest = (request) => previewRequests.push(request.method());
+  page.on("request", recordPreviewRequest);
+  await draft.getByRole("button", { name: "Preview draft", exact: true }).click();
+  const draftMap = draft.getByRole("list", { name: "Selection order for draft-policy" });
+  assert.match(await draftMap.innerText(), /#1 simple[\s\S]*#2 tools[\s\S]*Cloud candidates\s+fixture-cloud/);
+  assert.match(await draftMap.locator('[aria-current="step"]').innerText(), /simple/);
+  await draft.getByLabel(/Tools for draft-policy simulation/).check();
+  assert.match(await draftMap.locator('[aria-current="step"]').innerText(), /tools/);
+  assert.deepEqual(previewRequests, [], "draft preview does not contact the router or a provider");
+  page.off("request", recordPreviewRequest);
+  assert.equal(await draft.getByRole("button", { name: "Download YAML" }).isVisible(), false);
+  await page.getByRole("button", { name: "Refresh" }).click();
+  assert.equal(await draft.getByLabel("Virtual alias").inputValue(), "draft-policy");
+  await draft.getByRole("button", { name: "Validate draft" }).click();
+  await draft.getByText("Draft validated. Nothing was applied.", { exact: true }).waitFor();
+  const exported = JSON.parse(await draft.getByLabel("Validated config fragment").inputValue()).routing_policies["draft-policy"];
+  assert.equal(exported.default_target, "local-chat");
+  assert.equal(exported.decision_model, "local-chat");
+  assert.deepEqual([...exported.decision_targets].sort(), ["fixture-cloud", "smart-small"]);
+  assert.equal(exported.decision_prompt, "Prefer local for straightforward tasks.\nPreserve line breaks.");
+  assert.deepEqual(exported.rules.map(({ id, when }) => [id, when.tools]), [["simple", false], ["tools", true]]);
+  const download = page.waitForEvent("download");
+  await draft.getByRole("button", { name: "Download YAML" }).click();
+  await (await download).saveAs("verified-draft.yaml");
+  // Real validation succeeded above. Substitute only the next observational
+  // snapshot to exercise drift without changing the fixture router policy.
+  await page.route(status, async (route) => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    delete snapshot.routing_authoring.targets["fixture-cloud"];
+    snapshot.audit.policy_sha256 = "a".repeat(64);
+    await route.fulfill({ response, json: snapshot });
+  }, { times: 1 });
+  await page.getByRole("button", { name: "Refresh" }).click();
+  await page.getByText("Connected", { exact: true }).waitFor();
+  assert.equal(await draft.getByLabel("Validated config fragment").isVisible(), false, "a changed snapshot invalidates the old validation");
+  assert.equal(await draft.getByRole("button", { name: "Download YAML" }).isVisible(), false);
+  assert.equal(await draftMap.isVisible(), false, "changed configuration clears the preview");
+  assert.match(await draft.getByLabel("Decision candidates", { exact: true }).innerText(), /fixture-cloud · no longer configured/);
+  assert.equal(await draft.getByLabel("Operator guidance").inputValue(), exported.decision_prompt);
+  await page.getByRole("button", { name: "Refresh" }).click();
+  await page.getByText("Connected", { exact: true }).waitFor();
+  await page.route(status, async (route) => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    snapshot.routing_authoring.targets["smart-small"] = "copilot";
+    snapshot.audit.policy_sha256 = "b".repeat(64);
+    await route.fulfill({ response, json: snapshot });
+  }, { times: 1 });
+  await page.getByRole("button", { name: "Refresh" }).click();
+  await draft.getByText(/smart-small.*Cloud \/ copilot/).first().waitFor({ state: "attached" });
+  const confirmProviders = draft.getByRole("button", { name: "Confirm updated providers" });
+  assert.equal(await confirmProviders.isVisible(), true);
+  assert.equal(await draft.getByRole("button", { name: "Validate draft" }).isDisabled(), true);
+  assert.equal(await draft.getByRole("button", { name: "Download YAML" }).isVisible(), false);
+  await confirmProviders.click();
+  assert.equal(await draft.getByRole("button", { name: "Validate draft" }).isEnabled(), true);
+  await page.getByRole("button", { name: "Refresh" }).click();
+  await confirmProviders.waitFor({ state: "visible" });
+  await confirmProviders.click();
+  await draft.getByLabel("Use local decision model").uncheck();
+  assert.equal(await draft.getByLabel("Validated config fragment").isVisible(), false);
+  await draft.getByRole("button", { name: "Validate draft" }).click();
+  await draft.getByText("Draft validated. Nothing was applied.", { exact: true }).waitFor();
+  const deterministic = JSON.parse(await draft.getByLabel("Validated config fragment").inputValue()).routing_policies["draft-policy"];
+  assert.equal("decision_model" in deterministic, false);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
+
+  const source = readFileSync("policy.yaml", "utf8");
+  writeFileSync("policy.yaml", source.replace("2026-12-01", "browser-v2"));
+  await page.getByRole("button", { name: "Review staged changes" }).click();
+  const review = page.locator("#reload-host");
+  await review.getByText(/browser-v2/).waitFor();
+  for (const label of ["Active", "Staged"]) {
+    const comparison = review.getByRole("list", { name: `Selection order for ${label}: smart-chat` });
+    assert.deepEqual(await comparison.getByRole("heading", { level: 4 }).allTextContents(),
+      ["Ordered rules", "Local decision model", "Default target"]);
+    assert.equal(await comparison.getByText("smart-large", { exact: true }).first().isVisible(), true);
+  }
+  const snapshot = () => page.evaluate(async () => (await (await fetch("/dashboard/status")).json()).routing_policies["smart-chat"].projection.version);
+  assert.equal(await snapshot(), "2026-12-01");
+  await review.getByRole("button", { name: "Activate reviewed changes" }).click();
+  await review.getByText(/Verified active generation/).waitFor();
+  assert.equal(await snapshot(), "browser-v2");
+  writeFileSync("policy.yaml", source);
+  await page.getByRole("button", { name: "Review staged changes" }).click();
+  await review.getByRole("button", { name: "Activate reviewed changes" }).click();
+  await review.getByText(/Verified active generation/).waitFor();
+  assert.equal(await snapshot(), "2026-12-01");
+
   const filter = page.getByLabel("Search routes");
   await filter.fill("local");
   const lastUpdated = await page.locator("#last-updated").textContent();

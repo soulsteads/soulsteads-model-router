@@ -30,7 +30,7 @@ MODEL = "qwen-fixture"
 
 
 @contextmanager
-def fixture_backend():
+def fixture_backend(*, complete_chat=False, on_chat=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -64,7 +64,16 @@ def fixture_backend():
             if data.get("model") != MODEL or data.get("max_tokens") != 1:
                 self.reply({}, 400)
                 return
-            self.reply({"model": MODEL, "choices": [{"message": {"role": "assistant", "content": "ok"}}]})
+            if on_chat is not None:
+                on_chat(data)
+            if complete_chat:
+                self.reply({"id": "chatcmpl-quickstart", "object": "chat.completion", "created": 1,
+                            "model": MODEL, "choices": [{"index": 0, "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "ok"}}],
+                            "usage": {"prompt_tokens": 8, "completion_tokens": 1, "total_tokens": 9}})
+            else:
+                self.reply({"model": MODEL, "choices": [{"index": 0, "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "ok"}}]})
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         worker = Thread(target=server.serve_forever, daemon=True)
@@ -130,6 +139,7 @@ def main(browser: bool) -> None:
                     f"port: {port}",
                     "refresh_seconds: 3600",
                     "affinity_lease_seconds: 60",
+                    "codex: {enabled: false, alias: fixture-cloud}",
                     "credentials:",
                     f"  - {{name: operator, key_file: {key_path}, aliases: [local-chat, smart-chat, smart-large, smart-small], class: test, operator: true}}",
                     f"  - {{name: fixture-client, key_file: {client_path}, aliases: [local-chat, smart-chat, smart-large], class: test}}",
@@ -152,7 +162,7 @@ def main(browser: bool) -> None:
                     "      - {id: keyword-rule, target: smart-small, when: {user_text: {keywords: [fixture-keyword-marker]}}}",
                     "      - {id: regex-rule, target: smart-small, when: {user_text: {regex: fixture-regex-marker, case_sensitive: true}}}",
                     "    decision_model: local-chat",
-                    "    decision_targets: [smart-large, smart-small]",
+                    "    decision_targets: [smart-large, smart-small, fixture-cloud]",
                     "    decision_prompt: classify the request",
                     "",
                 ]
@@ -254,7 +264,7 @@ def main(browser: bool) -> None:
                               "tools": None, "image": None, "min_input_bytes": None, "max_input_bytes": None}},
                 ],
                 "decision_model": "local-chat",
-                "decision_targets": ["smart-large", "smart-small"],
+                "decision_targets": ["smart-large", "smart-small", "fixture-cloud"],
                 "decision_timeout_seconds": 10,
                 "decision_prompt_sha256": smart["projection"]["decision_prompt_sha256"],
                 "default_target": None,
@@ -263,6 +273,7 @@ def main(browser: bool) -> None:
             assert smart["projection"]["decision_prompt_sha256"] == hashlib.sha256(b"classify the request").hexdigest()
             assert re.fullmatch(r"[0-9a-f]{64}", smart["policy_sha256"])
             assert smart["targets"] == {
+                "fixture-cloud": {"kind": "codex", "endpoints": None, "routes": []},
                 "local-chat": {"kind": "local", "endpoints": ["chat"], "routes": ["local"]},
                 "smart-large": {"kind": "local", "endpoints": ["chat"], "routes": ["local"]},
                 "smart-small": {"kind": "local", "endpoints": ["chat"], "routes": ["local"]},
@@ -302,11 +313,46 @@ def main(browser: bool) -> None:
             assert reloaded["alias_catalog"]["unassigned-chat"]["context_limit"] == 768
             assert reloaded["audit"]["policy_generation"] == generation + 1
             assert reloaded["audit"]["policy_sha256"] != payload["audit"]["policy_sha256"]
+            # Exercise the private reload socket, not just the configuration parser.
+            # Reload only the routing policy, then roll back without a restart.
+            catalog = policy.read_text()
+
+            def reload_snapshot(text, accepted=True):
+                policy.write_text(text)
+                result = subprocess.run([str(BINARY), "reload", "./policy.yaml"], cwd=directory,
+                                        capture_output=True, timeout=10)
+                assert (result.returncode == 0) == accepted, result.stderr
+                if not accepted:
+                    assert b"running generation unchanged" in result.stderr
+                assert process.poll() is None
+                # Inspect the same running generation over the private socket. Extra
+                # HTTP polls would consume the operator's shared rate budget.
+                status = subprocess.run([str(BINARY), "status", "./policy.yaml", "--json"],
+                                        cwd=directory, check=True, capture_output=True, timeout=10)
+                return json.loads(status.stdout)
+
+            revised = catalog.replace("classify the request", "new private guidance").replace(
+                "decision_targets: [smart-large, smart-small, fixture-cloud]", "decision_targets: [smart-large, fixture-cloud]")
+            activated = reload_snapshot(revised)
+            assert activated["audit"]["policy_generation"] == generation + 2
+            assert activated["audit"]["policy_sha256"] != reloaded["audit"]["policy_sha256"]
+            active = activated["routing_policies"]["smart-chat"]
+            assert active["projection"]["decision_targets"] == ["smart-large", "fixture-cloud"]
+            assert active["policy_sha256"] != smart["policy_sha256"]
+            assert "new private guidance" not in json.dumps(activated)
+            assert active["credential_grants"] == smart["credential_grants"]
+            rejected = reload_snapshot(source, accepted=False)  # mixing catalog and routing changes
+            assert rejected["audit"]["policy_generation"] == generation + 2
+            assert rejected["routing_policies"] == activated["routing_policies"]
+            restored = reload_snapshot(catalog)
+            assert restored["audit"]["policy_generation"] == generation + 3
+            assert restored["audit"]["policy_sha256"] == reloaded["audit"]["policy_sha256"]
+            assert restored["routing_policies"] == policies
             policy.write_text(source.replace("safe_concurrency: 1", "safe_concurrency: 2"))
             refused = subprocess.run([str(BINARY), "reload", "./policy.yaml"], cwd=directory, capture_output=True, timeout=10)
             assert refused.returncode != 0 and b"running generation unchanged" in refused.stderr, refused.stderr
             unchanged = json.loads(request(f"{base}/status", KEY)[2])
-            assert unchanged["audit"]["policy_generation"] == generation + 1
+            assert unchanged["audit"]["policy_generation"] == generation + 3
             assert unchanged["alias_catalog"] == reloaded["alias_catalog"]
 
             if browser:
@@ -323,6 +369,7 @@ def main(browser: bool) -> None:
                     check=True,
                     timeout=60,
                 )
+            policy.write_text(source)
         finally:
             process.terminate()
             try:

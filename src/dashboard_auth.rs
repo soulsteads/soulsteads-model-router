@@ -1,12 +1,12 @@
 //! Loopback-only operator UI. Sessions do not authorize the inference listener.
 use super::{
-    AppState, dashboard,
+    AppState, config, dashboard,
     dashboard_accounts::{Accounts, LoginError, digest, random_token},
     status,
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
@@ -33,7 +33,11 @@ const SESSION_TTL: Duration = Duration::from_secs(8 * 60 * 60);
 const SESSION_LIMIT: usize = 32;
 const ATTEMPT_INTERVAL: Duration = Duration::from_millis(400);
 
+#[path = "dashboard_reload.rs"]
+mod reload;
+
 struct Console {
+    routing_review: Option<Mutex<Option<reload::Review>>>,
     mode: AuthMode,
     app: Arc<AppState>,
     authority: String,
@@ -269,10 +273,95 @@ async fn logout(State(console): State<Shared>, headers: HeaderMap) -> Response {
 }
 
 async fn router_status(State(console): State<Shared>, headers: HeaderMap) -> Response {
-    if !console.signed_in(&headers) && !status_key_valid(&console, &headers) {
+    let signed_in = console.signed_in(&headers);
+    if !signed_in && !status_key_valid(&console, &headers) {
         return problem(StatusCode::UNAUTHORIZED, "Sign in to view router status.");
     }
-    Json(status::status_payload(&console.app.current())).into_response()
+    let runtime = console.app.current();
+    let mut payload = status::http_status_payload(&runtime);
+    if signed_in {
+        if console.routing_review.is_some() {
+            payload["routing_reload_enabled"] = json!(true);
+        }
+        let config = &runtime.policy.config;
+        let targets: std::collections::BTreeMap<_, _> = config
+            .aliases
+            .keys()
+            .chain(config.codex.alias.iter())
+            .chain(config.copilot.models.iter().map(|model| &model.alias))
+            .filter(|alias| config::concrete_routing_target(config, alias))
+            .map(|alias| (alias, crate::routing_plan::kind_of(config, alias)))
+            .collect();
+        payload["routing_authoring"] = json!({"targets": targets});
+    }
+    Json(payload).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DraftIntent {
+    Create,
+    Replace,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoutingDraft {
+    intent: DraftIntent,
+    alias: String,
+    policy: config::RoutingPolicy,
+}
+
+async fn validate_routing_draft(State(console): State<Shared>, request: Request) -> Response {
+    if !console.signed_in(request.headers()) {
+        return problem(
+            StatusCode::UNAUTHORIZED,
+            "Sign in to validate routing drafts.",
+        );
+    }
+    let Json(draft) = match Json::<RoutingDraft>::from_request(request, &console).await {
+        Ok(draft) => draft,
+        Err(error) if error.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return problem(StatusCode::PAYLOAD_TOO_LARGE, "Draft exceeds 256 KiB.");
+        }
+        Err(_) => {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Draft has an invalid field, value, or user-text regex.",
+            );
+        }
+    };
+    let runtime = console.app.current();
+    let exists = runtime
+        .policy
+        .config
+        .routing_policies
+        .contains_key(&draft.alias);
+    match (draft.intent, exists) {
+        (DraftIntent::Create, true) => {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "This virtual alias already exists. Start a replacement draft to replace it.",
+            );
+        }
+        (DraftIntent::Replace, false) => {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "This virtual alias no longer exists. Start a new routing policy draft to create it.",
+            );
+        }
+        _ => {}
+    }
+    match config::validate_routing_draft(&runtime.policy.config, &draft.alias, &draft.policy) {
+        Ok(()) => {
+            Json(json!({"valid": true, "policy_sha256": runtime.policy_digest})).into_response()
+        }
+        Err(message) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": message})),
+        )
+            .into_response(),
+    }
 }
 
 pub(super) struct Enabled {
@@ -319,11 +408,17 @@ pub(super) async fn from_env(
             );
         }
     };
+    let routing_review = match env::var("SOULSTEADS_ROUTER_DASHBOARD_ROUTING_RELOAD").as_deref() {
+        Ok("1") => Some(Mutex::new(None)),
+        Ok("0") | Err(env::VarError::NotPresent) => None,
+        _ => return Err(io::Error::other("set dashboard routing reload to 0 or 1").into()),
+    };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let listener = TcpListener::bind(address).await?;
     let accounts = Accounts::open(&dir)?;
     let needs_setup = AtomicBool::new(accounts.needs_setup()?);
     let console = Arc::new(Console {
+        routing_review,
         app,
         origin,
         mode,
@@ -344,12 +439,17 @@ pub(super) async fn from_env(
         .route("/dashboard/login", post(login))
         .route("/dashboard/logout", post(logout))
         .route("/dashboard/status", get(router_status))
+        .route("/dashboard/routing/reload", post(reload::handle))
         .route("/favicon.svg", get(dashboard::favicon))
         .route("/favicon.png", get(dashboard::product_tile))
         .route("/assets/dashboard.css", get(dashboard::css))
         .route("/assets/dashboard.js", get(dashboard::javascript))
         .route("/assets/dashboard-login.js", get(dashboard::login_script))
         .layer(DefaultBodyLimit::max(4096))
+        .route(
+            "/dashboard/routing/validate",
+            post(validate_routing_draft).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
         .layer(middleware::from_fn_with_state(
             console.clone(),
             browser_boundary,

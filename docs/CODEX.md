@@ -1,5 +1,7 @@
 # Native Codex provider
 
+**[Model Router](../README.md)**  /  [All guides](README.md)
+
 ## Preferred authentication: read-only reuse of Codex CLI login
 
 With Codex enabled, `auth_source: auto` is the default. If legacy `account_file`

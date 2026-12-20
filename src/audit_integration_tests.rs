@@ -18,7 +18,7 @@ async fn audit_deadline_after_selection_records_no_send_or_retry() {
         .with_writer(move || writer.clone())
         .finish();
     let started = Instant::now();
-    let context = crate::audit::context(started, "chat");
+    let context = crate::audit::context(started, "chat", None);
     let locked_runtime = runtime.clone();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     // Hold the existing observation lock while selection is in progress. The
@@ -88,6 +88,14 @@ async fn audit_deadline_after_selection_records_no_send_or_retry() {
         |event| event["fields"]["message"] == "upstream attempt started"
             || event["fields"]["message"] == "upstream attempt finished"
     ));
+    assert!(
+        runtime
+            .route_receipts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(Option::is_none)
+    );
     for line in runtime
         .audit_metrics
         .render()
@@ -109,7 +117,7 @@ async fn audit_retains_bounded_failed_attempt_status_and_category() {
         .json()
         .with_writer(move || writer.clone())
         .finish();
-    let context = crate::audit::context(Instant::now(), "chat");
+    let context = crate::audit::context(Instant::now(), "chat", None);
     crate::audit::CURRENT
         .scope(context.clone(), async {
             crate::audit::bind(&runtime);
@@ -153,7 +161,7 @@ async fn audit_passthrough_observes_actual_send_without_interpreting_body() {
         .json()
         .with_writer(move || writer.clone())
         .finish();
-    let context = crate::audit::context(Instant::now(), "chat");
+    let context = crate::audit::context(Instant::now(), "chat", None);
     crate::audit::CURRENT
         .scope(context.clone(), async {
             crate::audit::bind(&runtime);
@@ -244,7 +252,7 @@ async fn audit_metrics_bound_labels_and_separate_backend_delivery_samples() {
     let mut policy = config::load(&app.path).unwrap();
     policy.routes[0].config.name = "PRIVATE\n\"\\".repeat(100);
     let runtime = make_runtime(policy, None).unwrap();
-    let context = crate::audit::context(Instant::now(), "chat");
+    let context = crate::audit::context(Instant::now(), "chat", None);
     crate::audit::CURRENT
         .scope(context.clone(), async {
             crate::audit::bind(&runtime);
@@ -311,11 +319,13 @@ async fn audit_attempt_timeline_successful_recovery_and_metrics() {
         .json()
         .with_writer(move || writer.clone())
         .finish();
-    let context = crate::audit::context(Instant::now(), "chat");
+    let request_id = "2c48d821276c1ad93e73c275c76b4c8d";
+    let context = crate::audit::context(Instant::now(), "chat", Some(request_id.into()));
     crate::audit::CURRENT
         .scope(context.clone(), async {
             crate::audit::bind(&runtime);
             crate::audit::category(&credential.class);
+            crate::audit::requested_alias("qwen38");
             let (idx, permit, body) = forward_validated(
                 &runtime,
                 &credential,
@@ -355,6 +365,21 @@ async fn audit_attempt_timeline_successful_recovery_and_metrics() {
     let terminal = &events.last().unwrap()["fields"];
     assert_eq!(terminal["outcome"], "recovered_after_retry");
     assert_eq!(terminal["total_tokens"], 10);
+    let status = crate::status::http_status_payload(&runtime);
+    let successful_route = &runtime.policy.routes[0].config;
+    let failed_route = &runtime.policy.routes[1].config;
+    let receipt = &status["routes"][&successful_route.name]["recent_request"];
+    assert_eq!(receipt["request_id"], request_id);
+    assert_eq!(receipt["requested_alias"], "qwen38");
+    assert_eq!(receipt["selected_alias"], "qwen38");
+    assert_eq!(receipt["selection_reason"], "only_eligible");
+    assert_eq!(receipt["prior_attempt_outcome"], "status");
+    assert_eq!(receipt["outcome"], "recovered_after_retry");
+    assert_eq!(receipt["attempts"], 2);
+    assert_eq!(receipt["validated_upstream_model"], successful_route.model);
+    assert_eq!(receipt["usage"]["total_tokens"], 10);
+    assert!(status["routes"][&failed_route.name]["recent_request"].is_null());
+    assert!(!receipt.to_string().contains("PRIVATE"));
     let metrics = runtime.audit_metrics.render();
     assert!(metrics.contains("outcome=\"recovered_after_retry\"} 1"));
     assert!(!serde_json::to_string(&events).unwrap().contains("PRIVATE"));
@@ -371,7 +396,7 @@ async fn audit_failed_after_retry_not_success_or_overload() {
         .json()
         .with_writer(move || writer.clone())
         .finish();
-    let context = crate::audit::context(Instant::now(), "chat");
+    let context = crate::audit::context(Instant::now(), "chat", None);
     crate::audit::CURRENT
         .scope(context.clone(), async {
             crate::audit::bind(&runtime);
@@ -407,7 +432,7 @@ async fn audit_request_generation_and_metrics_survive_policy_reload() {
         .json()
         .with_writer(move || writer.clone())
         .finish();
-    let context = crate::audit::context(Instant::now(), "responses");
+    let context = crate::audit::context(Instant::now(), "responses", None);
     use tracing::instrument::WithSubscriber;
     crate::audit::CURRENT
         .scope(context.clone(), async {

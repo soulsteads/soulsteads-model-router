@@ -1,16 +1,10 @@
 # Soulsteads Model Router
 
-<p align="center">
-  <img src="assets/banner.svg" alt="Soulsteads Model Router" width="800" />
-</p>
+![Model Router — One endpoint for your models.](assets/masthead.svg)
 
-<p align="center">
-  <strong>Route OpenAI-compatible requests across your own inference servers through one endpoint.<br/>
-  <a href="docs/README.md">Documentation</a></strong><br/>
-  Route OpenAI-compatible requests across your own inference servers without overbooking them.
-</p>
+**[Setup](docs/SETUP.md) · [Routing](docs/ROUTING.md) · [All guides](docs/README.md)**
 
-<p align="center">
+<p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0" /></a>
   <a href="https://github.com/soulsteads/soulsteads-model-router/actions/workflows/rust.yml"><img src="https://github.com/soulsteads/soulsteads-model-router/actions/workflows/rust.yml/badge.svg?branch=main" alt="GitHub Actions checks" /></a>
   <a href="https://github.com/soulsteads/soulsteads-model-router/releases/latest"><img src="https://img.shields.io/github/v/release/soulsteads/soulsteads-model-router" alt="Latest GitHub release" /></a>
@@ -52,6 +46,8 @@ Agents and OpenAI-compatible clients
   Responses, and embeddings only to eligible backends.
 - **Rules and local decision models:** opt-in [routing policies](docs/ROUTING.md)
   choose among explicitly authorized local, Codex and Copilot aliases.
+- **External decision models:** use standard OpenAI Chat Completions or Responses
+  with a [scoped decision alias](docs/ROUTING.md#external-decision-models).
 - **Optional explicit memory:** [connect an existing Hindsight server](docs/HINDSIGHT.md)
   for authorized retain, recall and reflect calls, with no inference memory hooks.
 - **Offline outcome scorecards:** [evaluate reviewed results](docs/ADAPTIVE_ROUTING.md)
@@ -67,6 +63,10 @@ It does **not** host models, manage model loading, or provide cloud subscription
 It does not depend on LiteLLM. The optional [passthrough mode](docs/full-passthrough.md)
 **bypasses managed capacity and safety checks**; leave it off unless you need and
 accept its different contract.
+
+[![Model Router showing a connected local route and its available capacity](docs/images/router-dashboard.png)](docs/images/router-dashboard.png)
+
+*The read-only dashboard connected to a local test backend. See the [operator guide](docs/OPERATOR-CONSOLE.md) for sign-in options.*
 
 ## Before you start
 
@@ -113,6 +113,12 @@ it needs your actual bind address, key path, model ID, and verified limits.
 Download a prebuilt archive from [GitHub Releases](https://github.com/soulsteads/soulsteads-model-router/releases).
 Look for Linux x86-64 or Apple Silicon Mac, and use the accompanying `SHA256SUMS`
 to verify your download. Run the model server separately.
+
+If you run the [v0.3.0 binary](https://github.com/soulsteads/soulsteads-model-router/releases/tag/v0.3.0),
+set `RUST_LOG=soulsteads_router=info` in its environment (the service environment
+for managed installs) to restore [request correlation logs](docs/request-correlation.md).
+The source default has been fixed, but the v0.3.0 archive is unchanged. See
+[release tracking issue #29](https://github.com/soulsteads/soulsteads-model-router/issues/29).
 
 ## Guides
 

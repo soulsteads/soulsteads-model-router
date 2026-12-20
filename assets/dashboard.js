@@ -23,6 +23,8 @@
   const aliasFilter = byId("alias-filter");
   const routingNode = byId("routing-policies");
   const routingFilter = byId("routing-policy-filter");
+  const draftMount = byId("routing-draft");
+  const newDraft = byId("new-routing-draft");
   const navigation = [...byId("operator-nav").querySelectorAll("a[href]")];
 
   function syncNavigation() {
@@ -38,7 +40,9 @@
   let activeController = null;
   let payload = null;
   let selectedRoute = null;
-const routingPreviews = new Map();
+  let refreshDraft = null;
+  const routingPreviews = new Map();
+  const routingDisclosures = new Map();
 
   // These are server-defined status vocabulary, not arbitrary identifiers.
   const healthLabels = new Set(["unknown", "unreachable", "reachable", "advertised", "ready", "serving", "stale", "cooling_down"]);
@@ -103,7 +107,12 @@ const routingPreviews = new Map();
 
   function clearData(message) {
     payload = null;
+    clear(byId("reload-host"));
+    document.querySelector(".masthead .subtitle").textContent = "Read-only operator dashboard";
     routingPreviews.clear();
+    routingDisclosures.clear();
+    closeRoutingDraft();
+    newDraft.hidden = true;
     empty(summary, "No router status loaded.");
     empty(routesNode, "No route data loaded.");
     empty(probesNode, "No probe data loaded.");
@@ -171,6 +180,37 @@ const routingPreviews = new Map();
       disabled: "Disabled",
       unknown: "Eligibility unavailable",
     })[state] || "Eligibility unavailable";
+  }
+
+  function configuredText(input) {
+    return typeof input === "string" && input.trim() ? input : null;
+  }
+
+  function namedEntry(entries, name) {
+    return entries && typeof entries === "object" && !Array.isArray(entries) && Object.hasOwn(entries, name)
+      ? entries[name] : null;
+  }
+
+  function endpointText(input) {
+    if (typeof input !== "string" || !/^http:\/\/[^\s@?#\\]+$/.test(input)) return null;
+    try {
+      const url = new URL(input);
+      return url.hostname && url.pathname.endsWith("/v1") ? input : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function routeMapping(data, name) {
+    const route = namedEntry(data.routes, name);
+    const model = configuredText(route?.model);
+    const physical = configuredText(route?.physical_route);
+    const endpoint = endpointText(route?.base_url);
+    const physicalEndpoint = physical ? endpointText(namedEntry(data.routes, physical)?.base_url) : endpoint;
+    const fields = [["Upstream model", model || "Unavailable"]];
+    if (physical) fields.push(["Proxy endpoint", endpoint || "Unavailable"], ["Physical route", physical]);
+    fields.push(["Physical endpoint", physicalEndpoint || "Unavailable"]);
+    return { route, model, fields, searchable: [name, model, physical, endpoint, physicalEndpoint] };
   }
 
   function matchesRoute(name, route, query) {
@@ -242,6 +282,8 @@ const routingPreviews = new Map();
   }
 
   function renderRouteDetail(data) {
+    const previous = routeDetail.querySelector(".route-observation");
+    const expanded = previous?.dataset.route === selectedRoute && previous.open;
     clear(routeDetail);
     const route = selectedRoute && data.routes && data.routes[selectedRoute];
     if (!route || typeof route !== "object") {
@@ -266,6 +308,8 @@ const routingPreviews = new Map();
       heading,
       back,
       element("p", `Health: ${value(route.state)} · ${eligibilityLabel(routeEligibility(route))}`, "route-detail-status"),
+      element("h4", "Configured backend mapping"),
+      backendFields(routeMapping(data, name).fields),
       definitionList([
         ["Eligibility (snapshot)", eligibilityLabel(routeEligibility(route))],
         ["Model presence", route.model_present === true ? "Present" : route.model_present === false ? "Missing" : "Unavailable"],
@@ -275,6 +319,7 @@ const routingPreviews = new Map();
         ["Last successful qualification", age(route.last_successful_qualification_age_seconds)],
       ]),
     );
+    routeDetail.append(renderRouteObservation(name, route.recent_request, expanded));
     const probes = element("div", undefined, "route-detail-probes");
     if (route.last_probe) probes.append(probeItem(selectedRoute, "Latest probe", route.last_probe));
     if (route.last_failed_probe) probes.append(probeItem(selectedRoute, "Last failed probe", route.last_failed_probe));
@@ -282,6 +327,81 @@ const routingPreviews = new Map();
     routeDetail.append(probes);
     routeDetail.append(renderBackendTelemetry(route.server_metrics));
     return heading;
+  }
+
+  function renderRouteObservation(route, request, expanded) {
+    const details = element("details", undefined, "route-observation");
+    details.dataset.route = route;
+    details.open = expanded;
+    details.append(element("summary", "Why this model?"));
+    if (!request) {
+      details.append(element("p", "No recent managed request ended on this route.", "section-note"));
+      return details;
+    }
+
+    const label = (table, value) => namedEntry(table, value) || "Unavailable";
+    const reasons = {
+      only_eligible: "Only eligible route",
+      occupancy_rank: "Capacity ranking",
+      affinity_tie: "Existing affinity broke the tie",
+      priority_tie: "Configured priority broke the tie",
+      rotation_tie: "Rotation broke the tie",
+    };
+    const policy = {
+      rule: "Matched a policy rule",
+      default: "Used the policy default",
+      decision: "Selected by the policy decision model",
+      pin: "Reused the pinned policy target",
+      shadow: "Served the shadow policy baseline",
+    };
+    const outcome = {
+      success_first_attempt: "Completed",
+      recovered_after_retry: "Completed after retry",
+      failed: "Failed",
+      failed_after_retry: "Failed after retry",
+      overload: "Capacity unavailable",
+      rejected: "Rejected",
+      cancelled: "Cancelled",
+    };
+    const fallback = {
+      existing_affinity: "Existing affinity kept the fallback route eligible",
+      no_eligible_primary: "No eligible primary route",
+    };
+    const previousOutcome = {
+      status: "Upstream HTTP error",
+      transport: "Upstream transport error",
+      timeout: "Upstream timeout",
+      first_output_timeout: "Upstream first-output timeout",
+      invalid_body: "Invalid upstream response",
+    };
+    const backend = { complete: "Complete", failed: "Failed", incomplete: "Incomplete" };
+    const ms = (value) => safeNumber(value) === null ? "Unavailable" : `${number(value)} ms`;
+    const snapshotAge = safeNumber(request.age_seconds);
+    const entries = [
+      ["Request ID", configuredText(request.request_id) || "Unavailable"],
+      ["Age at snapshot", snapshotAge === null ? "Unavailable" : `${number(snapshotAge)} s`],
+      ["Requested alias", configuredText(request.requested_alias) || "Unavailable"],
+      ["Selected alias", configuredText(request.selected_alias) || "Unavailable"],
+      ["Route selection", label(reasons, request.selection_reason)],
+      ["Result", label(outcome, request.outcome)],
+      ["Backend result", label(backend, request.backend_outcome)],
+      ["Route health at dispatch", configuredText(request.route_status_at_attempt)?.replaceAll("_", " ") || "Unavailable"],
+      ["Configured first hop", label({ loopback: "Loopback", tailnet: "Tailnet" }, request.endpoint_address_scope)],
+      ["Validated upstream model", configuredText(request.validated_upstream_model) || "Unavailable"],
+      ["Attempts", number(request.attempts)],
+      ["Request duration", ms(request.elapsed_ms)],
+      ["First streamed output", ms(request.first_output_ms)],
+      ["Reported input tokens", number(request.usage?.input_tokens)],
+      ["Reported output tokens", number(request.usage?.output_tokens)],
+    ];
+    if (request.policy_reason) entries.splice(3, 0, ["Policy decision", label(policy, request.policy_reason)]);
+    if (request.fallback_reason) entries.push(["Fallback route", label(fallback, request.fallback_reason)]);
+    if (request.prior_attempt_outcome) entries.push(["Prior attempt", label(previousOutcome, request.prior_attempt_outcome)]);
+    details.append(
+      element("p", "Most recent observed request in this snapshot. Refresh to check for a newer receipt.", "section-note"),
+      definitionList(entries),
+    );
+    return details;
   }
 
   function renderBackendTelemetry(metrics) {
@@ -307,6 +427,12 @@ const routingPreviews = new Map();
     return panel;
   }
 
+  function backendFields(fields) {
+    const list = definitionList(fields);
+    list.classList.add("backend-fields");
+    return list;
+  }
+
   function renderAliasCatalog(data) {
     const catalog = data.alias_catalog;
     if (!catalog || typeof catalog !== "object" || Array.isArray(catalog)) {
@@ -317,18 +443,27 @@ const routingPreviews = new Map();
     const entries = Object.entries(catalog).sort(([a], [b]) => a.localeCompare(b));
     clear(aliasNode);
     for (const [name, alias] of entries) {
-      if (!alias || !name.toLowerCase().includes(query)) continue;
-      const item = element("article", undefined, "item");
+      if (!alias) continue;
+      const mappings = (Array.isArray(alias.routes) ? alias.routes : [])
+        .filter((entry) => configuredText(entry?.name))
+        .map((entry) => [entry, routeMapping(data, entry.name)]);
+      if (query && !name.toLowerCase().includes(query) && !mappings.some(([, mapping]) =>
+        mapping.searchable.some((part) => part?.toLowerCase().includes(query)))) continue;
+      const item = element("article", undefined, "item model-mapping");
       item.append(element("h3", name), definitionList([
-        ["Endpoint", value(alias.endpoint)],
+        ["Router API", value(alias.endpoint)],
         ["Context limit", number(alias.context_limit)],
       ]));
-      const list = element("ul");
-      for (const route of Array.isArray(alias.routes) ? alias.routes : []) {
-        const status = data.routes?.[route.name];
+      const list = element("ul", undefined, "mapping-routes");
+      list.setAttribute("role", "list");
+      for (const [route, mapping] of mappings) {
         const mode = route.enabled === false ? "Disabled for alias" : route.fallback_only ? "Fallback only" : "Primary";
-        const routeState = eligibilityLabel(routeEligibility(status));
-        list.append(element("li", `${value(route.name)} · Priority ${number(route.priority)} · ${mode} · Route: ${routeState}`));
+        const routeState = eligibilityLabel(routeEligibility(mapping.route));
+        const row = element("li");
+        const header = element("div", undefined, "mapping-route-heading");
+        header.append(element("strong", route.name), element("span", mode, "mapping-role"));
+        row.append(header, element("p", `Priority ${number(route.priority)} · ${routeState}`, "route-meta"), backendFields(mapping.fields));
+        list.append(row);
       }
       item.append(list.childElementCount ? list : element("p", "No routes in this alias.", "empty"));
       aliasNode.append(item);
@@ -340,20 +475,17 @@ const routingPreviews = new Map();
 
   function targetChip(data, policy, name) {
     const target = policy.targets && typeof policy.targets === "object" ? policy.targets[name] : undefined;
-    if (!target || typeof target !== "object") return element("span", `${value(name)} · unreported target`, "routing-chip unknown");
-    const kind = /^[a-z]+$/.test(value(target.kind)) ? value(target.kind).toLowerCase() : "alias";
-    const node = element("span", undefined, `routing-chip ${kind}`);
-    node.append(element("strong", name));
-    const routes = Array.isArray(target.routes) ? target.routes.filter((route) => typeof route === "string") : [];
+    const provider = { local: "Local", codex: "Cloud · Codex", copilot: "Cloud · Copilot" };
+    const kind = Object.hasOwn(provider, target?.kind) ? target.kind : "unknown";
+    const node = element("span", undefined, `routing-target ${kind}`);
+    node.append(element("strong", value(name)), element("span", provider[kind] || "Unreported provider", "target-kind"));
+    const routes = Array.isArray(target?.routes) ? target.routes.filter((route) => typeof route === "string") : [];
     if (routes.length) {
-      const joined = routes.map((route) => {
-        const state = value(data.routes?.[route]?.state);
-        const safeState = /^[a-z0-9_-]+$/i.test(state) ? state.toLowerCase() : "unknown";
-        return `${route} (${state.replaceAll("_", " ")})#${safeState}`;
-      }).join(", ");
-      node.append(element("span", `routes: ${joined}`));
-    } else {
-      node.append(element("span", kind === "alias" ? "no reachable enabled endpoints" : `${kind} provider target`));
+      for (const route of routes) {
+        const status = namedEntry(data.routes, route);
+        const model = configuredText(status?.model);
+        node.append(element("span", `${route} (${value(status?.state).replaceAll("_", " ")})${model ? ` · ${model}` : ""}`, "target-routes"));
+      }
     }
     return node;
   }
@@ -407,7 +539,7 @@ const routingPreviews = new Map();
       // The policy regex lives in the router, so a user-text rule is reported as
       // unconfirmed here instead of guessing; every other predicate matched.
       const needsUserText = when.user_text && typeof when.user_text === "object";
-      return { target: rule.target, ruleId: value(rule.id), needsUserText };
+      return { target: rule.target, ruleId: value(rule.id), rule, needsUserText };
     }
     if (policy?.mode !== "shadow" && typeof policy?.decision_model === "string") {
       return { target: policy.decision_model, ruleId: null, decision: true };
@@ -435,6 +567,651 @@ const routingPreviews = new Map();
     return parts.some((part) => value(part).toLowerCase().includes(query));
   }
 
+  function draftTargets(data = payload) {
+    const targets = data?.routing_authoring?.targets;
+    return sessionMode && targets && typeof targets === "object" && !Array.isArray(targets) ? targets : null;
+  }
+
+  function selectionTargets(data, catalog) {
+    return Object.fromEntries(Object.entries(catalog).map(([name, kind]) => {
+      const routes = namedEntry(data.alias_catalog, name)?.routes;
+      const enabled = kind === "local" && Array.isArray(routes) ? routes.filter((entry) =>
+        entry?.enabled === true && namedEntry(data.routes, entry.name)?.enabled === true).map((entry) => entry.name) : [];
+      return [name, { kind, routes: enabled }];
+    }));
+  }
+
+  function closeRoutingDraft() {
+    clear(draftMount);
+    refreshDraft = null;
+  }
+
+  function draftButton(text, action) {
+    const button = element("button", text, "secondary");
+    button.type = "button";
+    button.addEventListener("click", action);
+    return button;
+  }
+
+  let draftFieldSequence = 0;
+  function draftField(parent, title, tag = "input", properties = {}) {
+    const field = element("div", undefined, "draft-field");
+    const label = element("label", title);
+    const control = Object.assign(element(tag), properties);
+    control.id = `draft-field-${++draftFieldSequence}`;
+    label.htmlFor = control.id;
+    field.append(label, control);
+    parent.append(field);
+    return control;
+  }
+
+  function options(control, entries) {
+    for (const [key, label] of entries) control.add(new Option(label, key));
+    return control;
+  }
+
+  function openRoutingDraft(replacement, opener) {
+    let catalog = draftTargets();
+    if (!catalog) return;
+    if (draftMount.firstElementChild) {
+      draftMount.querySelector("h3").focus();
+      return;
+    }
+    let configIdentity = payload.audit.policy_sha256;
+    const targetControls = new Map();
+    const knownProviders = new Map(Object.entries(catalog));
+    const providerChanges = new Map();
+    const providerLabel = (kind) => kind === "local" ? "Local" : `Cloud / ${kind}`;
+    function fillTargets(control, placeholder, localOnly) {
+      const selected = new Set([...control.selectedOptions].map((option) => option.value).filter(Boolean));
+      const entries = Object.entries(catalog).filter(([, kind]) => !localOnly || kind === "local");
+      const choices = entries.map(([name, kind]) => [name, `${name} · ${providerLabel(kind)}`]);
+      const missing = [...selected].filter((name) => !entries.some(([alias]) => alias === name));
+      clear(control);
+      if (placeholder) options(control, [["", placeholder]]);
+      options(control, [...choices, ...missing.map((name) => [name, `${name} · no longer configured`])]);
+      if (control.multiple) {
+        for (const option of control.options) option.selected = selected.has(option.value);
+      } else {
+        control.value = [...selected][0] ?? "";
+      }
+      targetControls.set(control, [placeholder, localOnly]);
+      return control;
+    }
+    const section = element("section", undefined, "routing-draft");
+    section.setAttribute("aria-labelledby", "routing-draft-heading");
+    const heading = element("h3", "Routing policy draft");
+    heading.id = "routing-draft-heading";
+    heading.tabIndex = -1;
+    section.append(heading, element("p", replacement
+      ? `Full replacement draft for ${replacement}. Current rules and private guidance are not copied. Re-enter everything you want to keep.`
+      : "Create a virtual alias using existing model aliases. This does not edit the router or grant model access.", "section-note"));
+    const editor = element("form", undefined, "draft-form");
+    editor.autocomplete = "off";
+    const basics = element("div", undefined, "draft-grid");
+    editor.append(basics);
+    const alias = draftField(basics, "Virtual alias", "input", { value: replacement, readOnly: Boolean(replacement), required: true, maxLength: 64 });
+    const mode = options(draftField(basics, "Mode", "select"), [["active", "Active · serves selected target"], ["shadow", "Shadow · serves default only"]]);
+    const version = draftField(basics, "Version (optional)", "input", { maxLength: 64 });
+    const fallback = fillTargets(draftField(basics, "Default target", "select"), "No default", false);
+    editor.append(element("p", "Rules run top to bottom. When a judge is enabled, a rule miss goes to the judge, not the default. A failed decision never escalates or falls back. Shadow mode never calls the judge.", "section-note"));
+    const rows = element("div", undefined, "draft-rules");
+    const rules = [];
+    const add = draftButton("Add rule", () => addRule());
+    editor.append(rows, add);
+
+    const useJudge = draftField(editor, "Use local decision model", "input", { type: "checkbox" });
+    useJudge.parentElement.classList.add("draft-checkbox");
+    const judgeFields = element("fieldset", undefined, "draft-grid");
+    judgeFields.append(element("legend", "Decision settings"));
+    const judge = fillTargets(draftField(judgeFields, "Decision model", "select", { required: true }), "Choose local model", true);
+    const candidates = fillTargets(draftField(judgeFields, "Decision candidates", "select", { multiple: true, required: true, size: 4 }), null, false);
+    const timeout = draftField(judgeFields, "Timeout (seconds)", "input", { type: "number", min: "1", max: "30", value: "10", required: true });
+    const guidance = draftField(judgeFields, "Operator guidance", "textarea", { rows: 3, maxLength: 4096 });
+    editor.append(judgeFields);
+    const actions = element("div", undefined, "draft-actions");
+    const validate = element("button", "Validate draft");
+    validate.type = "submit";
+    const draftPreview = element("div");
+    const download = draftButton("Download YAML", () => {
+      if (validatedYaml) downloadFile(validatedYaml, "application/yaml", "routing-policy.yaml");
+    });
+    download.hidden = true;
+    actions.append(draftButton("Preview draft", showPreview), validate, download, draftButton("Discard draft", () => {
+      closeRoutingDraft();
+      (opener?.isConnected ? opener : newDraft).focus();
+    }));
+    const feedback = element("p", "", "draft-feedback");
+    feedback.setAttribute("role", "status");
+    const changes = element("p", undefined, "draft-feedback");
+    changes.setAttribute("role", "status");
+    const confirm = draftButton("Confirm updated providers", () => {
+      providerChanges.clear();
+      syncProviders();
+      if (!validate.disabled) validate.focus();
+    });
+    confirm.hidden = true;
+    editor.append(actions, feedback, changes, confirm);
+    const output = draftField(editor, "Validated config fragment", "textarea", { rows: 12, readOnly: true, spellcheck: false });
+    output.parentElement.hidden = true;
+    section.append(editor, draftPreview);
+    draftMount.append(section);
+
+    let revision = 0;
+    let validatedYaml = "";
+    let validating = false;
+    function syncProviders() {
+      validate.disabled = validating || providerChanges.size > 0;
+      confirm.hidden = !providerChanges.size;
+      changes.textContent = providerChanges.size ? `Review changed providers: ${[...providerChanges].map(([name, kind]) =>
+        `${name} → ${providerLabel(kind)}`).join("; ")}. Confirm before validating the draft.` : "";
+    }
+    function invalidate() {
+      revision += 1;
+      validatedYaml = "";
+      download.hidden = true;
+      output.value = "";
+      output.parentElement.hidden = true;
+      feedback.textContent = "";
+    }
+    function invalidateEdit() {
+      if (draftPreview.childElementCount) clear(draftPreview);
+      invalidate();
+    }
+    function syncJudge() {
+      const shadow = mode.value === "shadow";
+      useJudge.disabled = shadow || (!useJudge.checked && !Object.values(catalog).includes("local"));
+      judgeFields.disabled = judgeFields.hidden = useJudge.disabled || !useJudge.checked;
+      fallback.required = shadow;
+    }
+    function syncRows() {
+      rules.forEach((row, index) => {
+        row.legend.textContent = `Rule ${index + 1}`;
+        row.up.disabled = index === 0;
+        row.down.disabled = index === rules.length - 1;
+      });
+      add.disabled = rules.length >= 128;
+    }
+    function move(row, delta) {
+      const index = rules.indexOf(row);
+      const next = index + delta;
+      if (next < 0 || next >= rules.length) return;
+      const adjacent = rules[next].node;
+      rules.splice(index, 1);
+      rules.splice(next, 0, row);
+      rows.insertBefore(row.node, delta < 0 ? adjacent : adjacent.nextSibling);
+      syncRows();
+      (delta < 0 ? row.down : row.up).focus();
+      invalidateEdit();
+    }
+    function addRule() {
+      const node = element("fieldset", undefined, "draft-rule");
+      const legend = element("legend");
+      const grid = element("div", undefined, "draft-grid");
+      node.append(legend, grid);
+      const id = draftField(grid, "Rule ID", "input", { required: true, maxLength: 64 });
+      const target = fillTargets(draftField(grid, "Target", "select", { required: true }), "Choose target", false);
+      const classes = draftField(grid, "Credential classes (one per line)", "textarea", { rows: 2 });
+      const endpoint = options(draftField(grid, "Endpoint", "select"), [["", "Either endpoint"], ["chat", "Chat Completions"], ["responses", "Responses"]]);
+      const flags = ["stream", "tools", "image"].map((key) => [key, options(draftField(grid, key[0].toUpperCase() + key.slice(1), "select"), [["", "Any"], ["true", "Required"], ["false", "Absent"]])]);
+      const low = draftField(grid, "Minimum request bytes", "input", { type: "number", min: "0", max: "8388608" });
+      const high = draftField(grid, "Maximum request bytes", "input", { type: "number", min: "0", max: "8388608" });
+      const textMode = options(draftField(grid, "Latest user text", "select"), [["", "Do not match text"], ["keywords", "Literal keywords"], ["regex", "Regex"]]);
+      const matchText = draftField(grid, "Pattern or keywords (one keyword per line)", "textarea", { rows: 2 });
+      const sensitive = draftField(grid, "Case sensitive", "input", { type: "checkbox" });
+      sensitive.parentElement.classList.add("draft-checkbox");
+      function syncText() {
+        matchText.required = Boolean(textMode.value);
+        matchText.disabled = sensitive.disabled = !textMode.value;
+      }
+      textMode.addEventListener("change", syncText);
+      syncText();
+      const lines = (control) => control.value.split("\n").filter((part) => part !== "");
+      const row = { node, legend, toPolicy() {
+        const when = {};
+        if (classes.value) when.credential_classes = lines(classes);
+        if (endpoint.value) when.endpoints = [endpoint.value];
+        for (const [key, control] of flags) if (control.value) when[key] = control.value === "true";
+        if (low.value) when.min_input_bytes = low.valueAsNumber;
+        if (high.value) when.max_input_bytes = high.valueAsNumber;
+        if (textMode.value) when.user_text = {
+          case_sensitive: sensitive.checked,
+          [textMode.value]: textMode.value === "regex" ? matchText.value : lines(matchText),
+        };
+        return { id: id.value, target: target.value, when };
+      } };
+      const controls = element("div", undefined, "draft-actions");
+      row.up = draftButton("Move rule up", () => move(row, -1));
+      row.down = draftButton("Move rule down", () => move(row, 1));
+      controls.append(row.up, row.down, draftButton("Remove rule", () => {
+        rules.splice(rules.indexOf(row), 1);
+        targetControls.delete(target);
+        node.remove();
+        syncRows();
+        add.focus();
+        invalidateEdit();
+      }));
+      node.append(controls);
+      rules.push(row);
+      rows.append(node);
+      syncRows();
+      id.focus();
+      invalidateEdit();
+    }
+
+    function readPolicy() {
+      const policy = { mode: mode.value, rules: rules.map((row) => row.toPolicy()) };
+      if (version.value) policy.version = version.value;
+      if (fallback.value) policy.default_target = fallback.value;
+      if (!judgeFields.disabled) {
+        policy.decision_model = judge.value;
+        policy.decision_targets = [...candidates.selectedOptions].map((option) => option.value);
+        policy.decision_timeout_seconds = timeout.valueAsNumber;
+        if (guidance.value) policy.decision_prompt = guidance.value;
+      }
+      return policy;
+    }
+
+    function showPreview() {
+      if (!editor.reportValidity()) return;
+      const { decision_prompt: _guidance, ...projection } = readPolicy();
+      projection.rules = projection.rules.map((rule) => {
+        const text = rule.when.user_text;
+        return { ...rule, when: { ...rule.when, user_text: text ? {
+          keyword_count: text.keywords?.length ?? 0,
+          has_regex: Boolean(text.regex), case_sensitive: text.case_sensitive,
+        } : null } };
+      });
+      const targets = selectionTargets(payload, catalog);
+      const classes = projection.rules.flatMap((rule) => rule.when.credential_classes || []);
+      const draft = { projection, targets, credential_classes: [...new Set(classes)].sort() };
+      clear(draftPreview);
+      const heading = element("h4", "Draft preview · not validated");
+      heading.tabIndex = -1;
+      const selection = selectionMap(payload, alias.value, draft, projection, projection.mode);
+      draftPreview.append(heading, element("p", "Preview a request shape without running a model or checking access. Route health reflects the status snapshot at preview time.", "section-note"), selection.map);
+      appendRoutingPreview(draftPreview, payload, alias.value, draft, selection, false);
+      heading.focus();
+    }
+
+    refreshDraft = (nextCatalog, nextIdentity) => {
+      if (nextIdentity === configIdentity && JSON.stringify(nextCatalog) === JSON.stringify(catalog)) return;
+      for (const control of targetControls.keys()) {
+        for (const { value: name } of control.selectedOptions) {
+          const kind = namedEntry(nextCatalog, name);
+          if (kind && knownProviders.has(name) && knownProviders.get(name) !== kind) providerChanges.set(name, kind);
+        }
+      }
+      for (const [name, kind] of Object.entries(nextCatalog)) knownProviders.set(name, kind);
+      catalog = nextCatalog;
+      configIdentity = nextIdentity;
+      for (const [control, [placeholder, localOnly]] of targetControls) fillTargets(control, placeholder, localOnly);
+      syncJudge();
+      invalidateEdit();
+      syncProviders();
+      feedback.textContent = "Router configuration changed. Review the target choices and validate the draft again.";
+    };
+    syncJudge();
+    editor.addEventListener("input", invalidateEdit);
+    editor.addEventListener("change", () => { invalidateEdit(); syncJudge(); });
+    editor.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (validate.disabled) return;
+      invalidate();
+      const ownRevision = revision;
+      const draftAlias = alias.value;
+      const policy = readPolicy();
+      validating = true;
+      syncProviders();
+      feedback.textContent = "Validating against the current router configuration…";
+      const current = () => draftMount.contains(editor) && revision === ownRevision;
+      try {
+        const response = await fetch("/dashboard/routing/validate", {
+          method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ intent: replacement ? "replace" : "create", alias: draftAlias, policy }),
+        });
+        if (!current()) return;
+        if (response.status === 401) {
+          closeRoutingDraft();
+          window.location.replace("/dashboard");
+          return;
+        }
+        const result = await response.json();
+        if (!current()) return;
+        if (!response.ok || result.valid !== true) {
+          feedback.textContent = typeof result.error === "string" ? result.error : "Draft validation was not available.";
+          return;
+        }
+        if (result.policy_sha256 !== configIdentity) {
+          feedback.textContent = "Router configuration changed. Refresh status and validate the draft again.";
+          return;
+        }
+        output.value = JSON.stringify({ routing_policies: { [draftAlias]: policy } }, null, 2);
+        const yamlQuote = (input) => JSON.stringify(input).replace(/[\u007f-\u009f\u2028\u2029\ufeff]/g,
+          (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
+        validatedYaml = `routing_policies:\n  ${yamlQuote(draftAlias)}: ${yamlQuote(policy)}\n`;
+        download.hidden = false;
+        output.parentElement.hidden = false;
+        feedback.textContent = "Draft validated. Nothing was applied.";
+      } catch {
+        if (current()) feedback.textContent = "Could not validate the draft. No configuration was changed.";
+      } finally {
+        validating = false;
+        syncProviders();
+      }
+    });
+    heading.focus();
+  }
+
+  function selectionMap(data, name, policy, projection, mode) {
+    const map = element("ol", undefined, `selection-map ${mode}`);
+    map.setAttribute("role", "list");
+    map.setAttribute("aria-label", `Selection order for ${name}`);
+    function step(title, note) {
+      const node = element("li", undefined, "selection-step");
+      node.append(element("h4", title), element("p", note, "section-note"));
+      map.append(node);
+      return node;
+    }
+    const hasJudge = typeof projection.decision_model === "string";
+    const shadow = mode === "shadow";
+    const paths = new Map();
+    let baseline;
+    function defaultStep() {
+      const node = step("Default target", shadow
+        ? "Shadow mode serves only this baseline."
+        : hasJudge ? "Configured but not used when a decision model is set. A failed decision never uses the default."
+          : "Used if no rule matches. Without a default, an unmatched request is refused.");
+      if (typeof projection.default_target === "string") node.append(targetChip(data, policy, projection.default_target));
+      else node.append(element("p", "No default configured.", "section-note"));
+      baseline = node;
+    }
+    if (shadow) defaultStep();
+    const rules = (Array.isArray(projection.rules) ? projection.rules : []).filter((rule) => rule && typeof rule === "object");
+    const ruleStep = step("Ordered rules", shadow ? "First match is advisory only; it never changes the serving target." : "First match wins. Next step runs only if no rule matches.");
+    if (!rules.length) ruleStep.append(element("p", "No rules configured.", "section-note"));
+    const list = element("table", undefined, "routing-rules");
+    list.setAttribute("role", "table");
+    list.setAttribute("aria-label", `Ordered rules for ${name}`);
+    const thead = element("thead");
+    thead.setAttribute("role", "rowgroup");
+    const header = element("tr");
+    header.setAttribute("role", "row");
+    for (const title of ["Rule", "Match conditions", "Target"]) {
+      const th = element("th", title);
+      th.scope = "col";
+      th.setAttribute("role", "columnheader");
+      header.append(th);
+    }
+    thead.append(header);
+    const body = element("tbody");
+    body.setAttribute("role", "rowgroup");
+    rules.forEach((rule, index) => {
+      const row = element("tr");
+      row.setAttribute("role", "row");
+      const label = element("td", undefined, "rule-name");
+      const match = element("td", undefined, "rule-match");
+      const destination = element("td", undefined, "rule-target");
+      for (const cell of [label, match, destination]) cell.setAttribute("role", "cell");
+      label.append(element("span", `#${index + 1}`, "rule-order"), document.createTextNode(" "), element("strong", value(rule.id)));
+      match.append(...predicateChips(rule.when));
+      destination.append(targetChip(data, policy, rule.target));
+      row.append(label, match, destination);
+      body.append(row);
+      paths.set(rule, row);
+    });
+    list.append(thead, body);
+    if (rules.length) ruleStep.append(list);
+    const decisionStep = step("Local decision model", shadow ? "Never invoked in shadow mode."
+      : hasJudge ? "On a rule miss, the local judge chooses only among eligible candidates. It cannot grant cloud access."
+        : "Off. Unmatched requests skip this step.");
+    if (hasJudge) {
+      const candidates = Array.isArray(projection.decision_targets) ? projection.decision_targets.filter((t) => typeof t === "string") : [];
+      const judge = element("div", undefined, "judge-summary");
+      judge.append(targetChip(data, policy, projection.decision_model));
+      if (Number.isSafeInteger(projection.decision_timeout_seconds)) {
+        judge.append(chip(`Timeout ${projection.decision_timeout_seconds}s`));
+      }
+      decisionStep.append(judge);
+      const lane = (label, cloud) => {
+        const node = element("div", undefined, "candidate-lane");
+        const aliases = candidates.filter((target) => {
+          const kind = policy.targets?.[target]?.kind;
+          return cloud ? kind === "codex" || kind === "copilot" : kind === "local";
+        });
+        node.append(element("h5", label));
+        if (!aliases.length) node.append(element("p", "None configured", "section-note"));
+        for (const target of aliases) node.append(targetChip(data, policy, target));
+        return node;
+      };
+      const lanes = element("div", undefined, "candidate-lanes");
+      lanes.append(lane("Local candidates", false), lane("Cloud candidates", true));
+      decisionStep.append(lanes);
+      for (const target of candidates) {
+        if (!["local", "codex", "copilot"].includes(policy.targets?.[target]?.kind)) {
+          decisionStep.append(targetChip(data, policy, target));
+        }
+      }
+    }
+    if (!shadow) defaultStep();
+    let highlighted;
+    return { map, highlight(outcome) {
+      highlighted?.removeAttribute("aria-current");
+      highlighted = !outcome ? null : shadow ? baseline : outcome.needsUserText ? null
+        : outcome.rule ? paths.get(outcome.rule) : outcome.decision ? decisionStep : baseline;
+      highlighted?.setAttribute("aria-current", "step");
+    } };
+  }
+
+  function policyDisclosure(name, key, title, hint) {
+    const state = routingDisclosures.get(name) || {};
+    routingDisclosures.set(name, state);
+    const details = element("details", undefined, "policy-disclosure");
+    const summary = element("summary");
+    summary.append(element("span", title), element("span", hint, "disclosure-hint"));
+    details.append(summary);
+    details.open = Boolean(state[key]);
+    details.addEventListener("toggle", () => {
+      if (details.isConnected) state[key] = details.open;
+    });
+    return details;
+  }
+
+  function appendRoutingPreview(item, data, name, policy, selection, persistent = true) {
+    // Simulate the deterministic part of rule evaluation locally; the router
+    // is never called and the policy regex stays server-side.
+    const projection = policy.projection;
+    const preview = persistent ? routingPreviews.get(name) : null;
+    const controls = element("div", undefined, "routing-sim");
+    const previewPanel = persistent ? policyDisclosure(name, "preview", "Preview a request", "Local simulation · no inference") : controls;
+    const classSelect = element("select");
+    classSelect.setAttribute("aria-label", `Credential class for ${name} simulation`);
+    const classes = Array.isArray(policy.credential_classes) ? policy.credential_classes.filter((c) => typeof c === "string") : [];
+    const unknownOption = element("option");
+    unknownOption.value = "";
+    unknownOption.textContent = "No class selected";
+    classSelect.append(unknownOption);
+    for (const cls of classes) {
+      const option = element("option", cls);
+      option.value = cls;
+      classSelect.append(option);
+    }
+    if (preview && classes.includes(preview.credentialClass)) classSelect.value = preview.credentialClass;
+    const endpointSelect = element("select");
+    endpointSelect.setAttribute("aria-label", `Endpoint for ${name} simulation`);
+    for (const [endpoint, title] of [["chat", "Chat Completions"], ["responses", "Responses"]]) {
+      const option = element("option", title);
+      option.value = endpoint;
+      endpointSelect.append(option);
+    }
+    if (preview) endpointSelect.value = preview.endpoint;
+    const bytesInput = element("input");
+    bytesInput.type = "number";
+    bytesInput.min = "0";
+    bytesInput.value = preview?.bytes ?? "1024";
+    bytesInput.setAttribute("aria-label", `Input size in bytes for ${name} simulation`);
+    const field = (label, input) => {
+      const wrapper = element("label", label, "routing-sim-field");
+      wrapper.append(input);
+      return wrapper;
+    };
+    const makeToggle = (label, initial) => {
+      const labelNode = element("label", undefined, "routing-sim-toggle");
+      const box = element("input");
+      box.type = "checkbox";
+      box.checked = initial;
+      box.setAttribute("aria-label", `${label} for ${name} simulation`);
+      labelNode.append(box, document.createTextNode(` ${label}`));
+      return { labelNode, box };
+    };
+    const stream = makeToggle("Streaming", preview?.stream ?? false);
+    const tools = makeToggle("Tools", preview?.tools ?? false);
+    const image = makeToggle("Image", preview?.image ?? false);
+    const result = element("p", undefined, "routing-sim-result");
+    result.setAttribute("role", "status");
+    const rerun = () => {
+      clear(result);
+      const shape = {
+        credentialClass: classSelect.value || null,
+        endpoint: endpointSelect.value === "responses" ? "responses" : "chat",
+        stream: stream.box.checked,
+        tools: tools.box.checked,
+        image: image.box.checked,
+        inputBytes: Number.isSafeInteger(Number(bytesInput.value)) && Number(bytesInput.value) >= 0 ? Number(bytesInput.value) : 0,
+      };
+      if (persistent) routingPreviews.set(name, {
+        credentialClass: classSelect.value, endpoint: shape.endpoint, bytes: bytesInput.value,
+        stream: shape.stream, tools: shape.tools, image: shape.image,
+      });
+      const outcome = simulateRouting(projection, shape);
+      const shadow = projection.mode === "shadow";
+      selection.highlight(!persistent || previewPanel.open ? outcome : null);
+      if (shadow) {
+        result.append(element("span", `Configured shadow default: ${projection.default_target || "none"}`, "routing-sim-verdict"));
+        result.append(element("span", outcome.ruleId === null ? "No advisory rule matched."
+          : `${outcome.needsUserText ? "Advisory match indeterminate" : "Advisory match"}: ${outcome.ruleId} → ${outcome.target}`, "routing-sim-caveat"));
+      } else if (outcome.needsUserText) {
+        result.append(element("span", `Indeterminate: first potential rule ${outcome.ruleId} → ${outcome.target}`, "routing-sim-verdict"));
+      } else {
+        result.append(element("span", outcome.ruleId !== null ? `Rule ${outcome.ruleId} matches → ${value(outcome.target)}` : "No rule matched.", "routing-sim-verdict"));
+      }
+      if (outcome.needsUserText) result.append(element("span", "The router evaluates the private user-text predicate.", "routing-sim-caveat"));
+      if (!shadow && outcome.ruleId === null && !outcome.target) {
+        result.append(element("span", "No default is configured; an unmatched request is rejected.", "routing-sim-caveat"));
+      }
+      if (outcome.decision) result.append(element("span", `unmatched requests go to the decision model ${value(outcome.target)}`, "routing-sim-caveat"));
+      const target = shadow ? projection.default_target : outcome.needsUserText ? null : outcome.target;
+      for (const route of targetRoutes(policy, target)) {
+        const state = value(data.routes?.[route]?.state);
+        result.append(element("span", `${route}: ${state.replaceAll("_", " ")}`, "route-dot"));
+      }
+      if (!targetRoutes(policy, target).length && target) {
+        result.append(element("span", "no concrete endpoints resolved for this target", "routing-sim-caveat"));
+      }
+    };
+    for (const node of [classSelect, endpointSelect, bytesInput, stream.box, tools.box, image.box]) {
+      node.addEventListener("change", rerun);
+    }
+    bytesInput.addEventListener("input", rerun);
+    const fields = element("div", undefined, "routing-sim-fields");
+    fields.append(field("Credential class", classSelect), field("Endpoint", endpointSelect), field("Request size (bytes)", bytesInput));
+    const features = element("fieldset", undefined, "routing-sim-features");
+    features.append(element("legend", "Request features"), stream.labelNode, tools.labelNode, image.labelNode);
+    controls.append(fields, features, result);
+    if (persistent) {
+      previewPanel.append(controls);
+      previewPanel.addEventListener("toggle", rerun);
+    }
+    item.append(previewPanel);
+    rerun();
+  }
+
+  function renderReload(data) {
+    const host = byId("reload-host");
+    clear(host);
+    const enabled = sessionMode && data.routing_reload_enabled === true;
+    document.querySelector(".masthead .subtitle").textContent = enabled
+      ? "Operator dashboard · Routing reload enabled" : "Read-only operator dashboard";
+    if (!enabled) return;
+    const panel = element("article", undefined, "routing-policy");
+    const review = element("button", "Review staged changes");
+    const notice = element("p", "", "notice");
+    notice.setAttribute("role", "status");
+    const details = element("div");
+    panel.append(element("h3", "Reload routing policies"),
+      element("p", "Reads the router’s config file, not the draft above. Back it up and stage only routing policy changes on the host. To roll back, stage the backup and review again.", "section-note"),
+      review, notice, details);
+    host.append(panel);
+
+    async function submit(body) {
+      const response = await fetch("/dashboard/routing/reload", {
+        method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      if (response.status === 401) window.location.replace("/dashboard");
+      if (!response.ok) throw Error();
+      return response.json();
+    }
+    review.addEventListener("click", async () => {
+      clear(details);
+      review.disabled = true;
+      notice.textContent = "Validating the staged configuration…";
+      try {
+        const result = await submit({ action: "preview" });
+        if (!panel.isConnected) return;
+        if (result.generation !== data.audit.policy_generation) {
+          notice.textContent = "The active generation changed. Refresh before reviewing.";
+          return;
+        }
+        const catalog = draftTargets(data);
+        if (!catalog) {
+          notice.textContent = "The routing target catalog is unavailable. Refresh before reviewing.";
+          return;
+        }
+        const targets = selectionTargets(data, catalog);
+        for (const [name, next] of Object.entries(result.changes)) {
+          const old = namedEntry(data.routing_policies, name);
+          details.append(element("h4", `${next ? old ? "Change" : "Add" : "Remove"} · ${name}`));
+          for (const [label, policy] of [["Active", old], ["Staged", next]]) {
+            if (!policy) continue;
+            const projection = policy.projection;
+            details.append(element("p", `${label} · ${projection.mode} · version ${value(projection.version)} · ${policy.policy_sha256}`, "route-meta"),
+              selectionMap(data, `${label}: ${name}`, { ...policy, targets }, projection, projection.mode).map);
+          }
+        }
+        notice.textContent = `Validated against generation ${result.generation}. Check private text and model guidance in the file. Activation changes new requests, not grants. Review expires in two minutes.`;
+        const activate = element("button", "Activate reviewed changes");
+        const cancel = element("button", "Dismiss review");
+        cancel.addEventListener("click", () => { clear(details); notice.textContent = "Review dismissed. The file is still staged."; });
+        activate.addEventListener("click", async () => {
+          review.disabled = activate.disabled = cancel.disabled = true;
+          notice.textContent = "Activating and checking live status…";
+          const unknown = "Activation not verified. Refresh and check the live generation before retrying.";
+          try {
+            const receipt = await submit({ action: "activate", ticket: result.ticket });
+            const active = await loadStatus();
+            if (!active) throw Error();
+            const feedback = host.querySelector('[role="status"]');
+            if (feedback) feedback.textContent = active.audit.policy_generation === receipt.generation
+              && receipt.generation === result.generation + 1 && active.audit.policy_sha256 === result.sha256 && receipt.sha256 === result.sha256
+              ? `Verified active generation ${receipt.generation}.` : unknown;
+          } catch {
+            clear(details);
+            notice.textContent = unknown;
+            review.disabled = false;
+          }
+        });
+        details.append(activate, cancel);
+      } catch {
+        clear(details);
+        notice.textContent = "No valid routing-only change to review. Check the file with --check-config and refresh.";
+      } finally {
+        review.disabled = false;
+      }
+    });
+  }
+
   function renderRoutingPolicies(data) {
     clear(routingNode);
     const policies = data.routing_policies;
@@ -454,153 +1231,30 @@ const routingPreviews = new Map();
       const projection = policy.projection && typeof policy.projection === "object" ? policy.projection : {};
       const mode = safeToken(projection.mode, new Set(["active", "shadow"])) || "unknown";
       const item = element("article", undefined, "routing-policy");
-      const heading = element("h3", name);
-      heading.append(document.createTextNode(" "));
-      heading.append(element("span", `${mode} mode`, `badge ${mode}`));
-      item.append(heading);
-      item.append(element("p", `Version ${value(projection.version)} · policy identity ${value(policy.policy_sha256)} · ${number(Array.isArray(projection.rules) ? projection.rules.length : 0)} rule(s)`, "route-meta"));
-
-      const path = element("div", undefined, "routing-path");
-      path.append(element("span", "client request", "routing-node"));
-      path.append(element("span", "→", "routing-arrow"));
-      path.append(element("span", `alias ${name}`, "routing-node alias"));
-      const rules = (Array.isArray(projection.rules) ? projection.rules : []).filter((rule) => rule && typeof rule === "object");
-      if (rules.length) {
-        path.append(element("span", "→", "routing-arrow"));
-        path.append(element("span", `first match of ${rules.length} rule(s)`, "routing-node rule"));
-      }
-      const fallback = typeof projection.decision_model === "string"
-        ? { label: "judge", target: projection.decision_model }
-        : typeof projection.default_target === "string"
-          ? { label: "default", target: projection.default_target }
-          : null;
-      if (fallback) {
-        path.append(element("span", "→", "routing-arrow"));
-        path.append(element("span", `${fallback.label}: ${fallback.target}`, "routing-node target"));
-      }
-      item.append(path);
-
-      const list = element("div", undefined, "routing-rules");
-      rules.forEach((rule, index) => {
-        const row = element("article", undefined, "routing-rule");
-        row.append(element("strong", `#${index + 1} ${value(rule.id)} → ${value(rule.target)}`));
-        for (const chipNode of predicateChips(rule.when)) row.append(chipNode);
-        list.append(row);
-      });
-      if (rules.length) item.append(list);
-
-      const decisionTargets = Array.isArray(projection.decision_targets) ? projection.decision_targets.filter((t) => typeof t === "string") : [];
-      const extras = element("div", undefined, "routing-target-row");
-      if (typeof projection.decision_model === "string") {
-        extras.append(element("span", "decision model", "routing-role"), targetChip(data, policy, projection.decision_model));
-        if (decisionTargets.length) {
-          extras.append(element("span", `judges between ${decisionTargets.length} target(s)`, "routing-role"));
-          for (const target of decisionTargets) extras.append(targetChip(data, policy, target));
-        }
-        if (Number.isSafeInteger(projection.decision_timeout_seconds)) {
-          extras.append(element("span", `judge timeout ${projection.decision_timeout_seconds}s`, "routing-role"));
-        }
-        if (typeof projection.decision_prompt_sha256 === "string") {
-          extras.append(element("span", `judge prompt ${projection.decision_prompt_sha256.slice(0, 8)}`, "routing-role"));
-        }
-      }
-      if (typeof projection.default_target === "string") {
-        extras.append(element("span", "default target", "routing-role"), targetChip(data, policy, projection.default_target));
-      }
-      if (extras.childElementCount) item.append(extras);
-
-      // Simulate the deterministic part of rule evaluation locally; the router
-      // is never called and the policy regex stays server-side.
-      const preview = routingPreviews.get(name);
-      const controls = element("div", undefined, "routing-sim");
-      const classSelect = element("select");
-      classSelect.setAttribute("aria-label", `Credential class for ${name} simulation`);
-      const classes = Array.isArray(policy.credential_classes) ? policy.credential_classes.filter((c) => typeof c === "string") : [];
-      const unknownOption = element("option");
-      unknownOption.value = "";
-      unknownOption.textContent = "no class";
-      classSelect.append(unknownOption);
-      for (const cls of classes) {
-        const option = element("option", cls);
-        option.value = cls;
-        classSelect.append(option);
-      }
-      if (preview && classes.includes(preview.credentialClass)) classSelect.value = preview.credentialClass;
-      const endpointSelect = element("select");
-      endpointSelect.setAttribute("aria-label", `Endpoint for ${name} simulation`);
-      for (const endpoint of ["chat", "responses"]) {
-        const option = element("option", endpoint);
-        option.value = endpoint;
-        endpointSelect.append(option);
-      }
-      if (preview) endpointSelect.value = preview.endpoint;
-      const bytesInput = element("input");
-      bytesInput.type = "number";
-      bytesInput.min = "0";
-      bytesInput.value = preview?.bytes ?? "1024";
-      bytesInput.setAttribute("aria-label", `Input size in bytes for ${name} simulation`);
-      const makeToggle = (label, initial) => {
-        const labelNode = element("label", undefined, "routing-sim-toggle");
-        const box = element("input");
-        box.type = "checkbox";
-        box.checked = initial;
-        labelNode.append(box, document.createTextNode(` ${label} for ${name} simulation`));
-        return { labelNode, box };
-      };
-      const stream = makeToggle("streaming", preview?.stream ?? false);
-      const tools = makeToggle("tools", preview?.tools ?? false);
-      const image = makeToggle("image", preview?.image ?? false);
-      const result = element("p", "Set a shape to preview rule evaluation.", "routing-sim-result");
-      const rerun = () => {
-        clear(result);
-        const shape = {
-          credentialClass: classSelect.value || "__none__",
-          endpoint: endpointSelect.value === "responses" ? "responses" : "chat",
-          stream: stream.box.checked,
-          tools: tools.box.checked,
-          image: image.box.checked,
-          inputBytes: Number.isSafeInteger(Number(bytesInput.value)) && Number(bytesInput.value) >= 0 ? Number(bytesInput.value) : 0,
-        };
-        routingPreviews.set(name, {
-          credentialClass: classSelect.value, endpoint: shape.endpoint, bytes: bytesInput.value,
-          stream: shape.stream, tools: shape.tools, image: shape.image,
-        });
-        const outcome = simulateRouting(projection, shape);
-        const shadow = projection.mode === "shadow";
-        if (shadow) {
-          result.append(element("span", `Configured shadow default: ${projection.default_target || "none"}`, "routing-sim-verdict"));
-          result.append(element("span", outcome.ruleId === null ? "No advisory rule matched."
-            : `${outcome.needsUserText ? "Advisory match indeterminate" : "Advisory match"}: ${outcome.ruleId} → ${outcome.target}`, "routing-sim-caveat"));
-        } else if (outcome.needsUserText) {
-          result.append(element("span", `Indeterminate: first potential rule ${outcome.ruleId} → ${outcome.target}`, "routing-sim-verdict"));
-        } else {
-          result.append(element("span", outcome.ruleId !== null ? `Rule ${outcome.ruleId} matches → ${value(outcome.target)}` : "No rule matched.", "routing-sim-verdict"));
-        }
-        if (outcome.needsUserText) result.append(element("span", "The router evaluates the private user-text predicate.", "routing-sim-caveat"));
-        if (outcome.decision) result.append(element("span", `unmatched requests go to the decision model ${value(outcome.target)}`, "routing-sim-caveat"));
-        const target = shadow ? projection.default_target : outcome.needsUserText ? null : outcome.target;
-        for (const route of targetRoutes(policy, target)) {
-          const state = value(data.routes?.[route]?.state);
-          result.append(element("span", `${route}: ${state.replaceAll("_", " ")}`, "route-dot"));
-        }
-        if (!targetRoutes(policy, target).length && target) {
-          result.append(element("span", "no concrete endpoints resolved for this target", "routing-sim-caveat"));
-        }
-      };
-      for (const node of [classSelect, endpointSelect, bytesInput, stream.box, tools.box, image.box]) {
-        node.addEventListener("change", rerun);
-      }
-      bytesInput.addEventListener("input", rerun);
-      controls.append(element("span", "Preview rule evaluation", "routing-sim-heading"), classSelect, endpointSelect, bytesInput, stream.labelNode, tools.labelNode, image.labelNode);
-      controls.append(result);
-      item.append(controls);
-      if (preview) rerun();
+      const header = element("header", undefined, "policy-header");
+      const identity = element("div", undefined, "policy-header-identity");
+      const meta = element("p", undefined, "policy-meta");
+      const count = Array.isArray(projection.rules) ? projection.rules.length : 0;
+      meta.append(element("span", `${mode} mode`, `badge ${mode}`), element("span", `Version ${value(projection.version)}`), element("span", `${number(count)} ${count === 1 ? "rule" : "rules"}`));
+      identity.append(element("p", "Virtual alias", "policy-kicker"), element("h3", name), meta);
+      header.append(identity);
+      if (draftTargets()) header.append(draftButton("Start replacement draft", (event) => openRoutingDraft(name, event.currentTarget)));
+      item.append(header);
+      const selection = selectionMap(data, name, policy, projection, mode);
+      item.append(selection.map);
+      appendRoutingPreview(item, data, name, policy, selection);
 
       // Alias grants alone do not establish target or endpoint reachability.
       const grants = policy.credential_grants && typeof policy.credential_grants === "object" && !Array.isArray(policy.credential_grants) ? policy.credential_grants : {};
       const grantEntries = Object.entries(grants).filter(([, aliases]) => Array.isArray(aliases)).sort(([a], [b]) => a.localeCompare(b));
+      const access = policyDisclosure(name, "access", "Access & policy details", "Alias grants · policy identity");
+      const detail = element("div", undefined, "policy-access");
+      const digest = element("p", "Policy identity ", "policy-digest");
+      digest.append(element("code", value(policy.policy_sha256)));
+      detail.append(digest, element("p", "Alias grants allow a credential to request this policy. They do not establish access to a particular target or endpoint.", "section-note"));
       if (grantEntries.length) {
         const table = element("table", undefined, "routing-credential");
+        table.setAttribute("aria-label", "Policy alias grants");
         const head = element("tr");
         for (const label of ["Credential", "Policy alias grant"]) {
           const th = element("th", label);
@@ -612,12 +1266,16 @@ const routingPreviews = new Map();
           const row = element("tr");
           row.append(element("td", credential));
           const granted = aliases.includes(name);
-          row.append(element("td", granted ? "granted" : "not granted"));
+          const cell = element("td");
+          cell.append(element("span", granted ? "granted" : "not granted", `badge ${granted ? "serving" : "muted"}`));
+          row.append(cell);
 
           table.append(row);
         }
-        item.append(table);
-      }
+        detail.append(table);
+      } else detail.append(element("p", "No credential grants were reported.", "section-note"));
+      access.append(detail);
+      item.append(access);
 
       routingNode.append(item);
     }
@@ -676,15 +1334,19 @@ const routingPreviews = new Map();
   function downloadDiagnostics() {
     if (!payload) return;
     const body = `${JSON.stringify(safeDiagnostics(payload), null, 2)}\n`;
-    const url = URL.createObjectURL(new Blob([body], { type: "application/json" }));
+    downloadFile(body, "application/json", "model-router-safe-diagnostics.json");
+    setNotice("Downloaded redacted diagnostics. Route names, models, endpoints, aliases, credentials, policy identities, and server metrics are omitted.");
+  }
+
+  function downloadFile(body, type, filename) {
+    const url = URL.createObjectURL(new Blob([body], { type }));
     const link = element("a", "");
     link.href = url;
-    link.download = "model-router-safe-diagnostics.json";
+    link.download = filename;
     document.body.append(link);
     link.click();
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 0);
-    setNotice("Downloaded redacted diagnostics. Route names, models, endpoints, aliases, credentials, policy identities, and server metrics are omitted.");
   }
 
   function probeItem(routeName, label, probe) {
@@ -748,7 +1410,12 @@ const routingPreviews = new Map();
     renderRouteDetail(data);
     renderProbes(data);
     renderPolicy(data);
+    const catalog = draftTargets(data);
+    newDraft.hidden = !catalog;
+    if (!catalog) closeRoutingDraft();
+    else refreshDraft?.(catalog, data.audit.policy_sha256);
     renderRoutingPolicies(data);
+    renderReload(data);
     renderAliasCatalog(data);
   }
 
@@ -804,6 +1471,7 @@ const routingPreviews = new Map();
       setConnection("Connected", "serving");
       lastUpdated.textContent = `Updated ${new Date().toLocaleTimeString()}`;
       setNotice("Current status loaded. Refresh is read-only.");
+      return data;
     } catch (error) {
       if (error.name === "AbortError" || ownGeneration !== generation || (!sessionMode && !bearerKey)) return;
       if (sessionMode) {
@@ -870,6 +1538,7 @@ const routingPreviews = new Map();
   downloadButton.addEventListener("click", downloadDiagnostics);
   aliasFilter.addEventListener("input", () => { if (payload) renderAliasCatalog(payload); });
   routingFilter.addEventListener("input", () => { if (payload) renderRoutingPolicies(payload); });
+  newDraft.addEventListener("click", () => openRoutingDraft("", newDraft));
   clearData();
   keyInput.disabled = false;
   byId("connect-button").disabled = false;
