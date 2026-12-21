@@ -17,7 +17,7 @@ to download it before running.
 (set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-model-router/main/install.sh | bash -s -- --upstream http://127.0.0.1:8000/v1 --model YOUR_MODEL_ID --context 8192 --state "$HOME/router-first-run")
 ```
 
-Replace the model ID and context limit with those of your server. An installed `soulsteads-router` on PATH is used as-is unless you pass `--download`. Otherwise the script downloads the pinned v0.3.0 Linux x86-64 archive (glibc 2.34+), verifies its SHA-256, and extracts only the executable to the new private state directory. On other platforms install a supported binary separately and pass `--binary /path/to/soulsteads-router`. Nothing is installed to PATH.
+Replace the model ID and context limit with those of your server. An installed `soulsteads-router` on PATH is used as-is unless you pass `--download`. Otherwise the script downloads the pinned v0.4.0 Linux x86-64 archive (glibc 2.34+), verifies its SHA-256, and extracts only the executable to the new private state directory. Automatic downloads require Linux x86-64 with glibc 2.34 or newer. On other systems, install a compatible Router separately and pass `--binary /path/to/soulsteads-router`. To use the pinned download even when an installed Router is on PATH, pass `--download`. Nothing is installed to PATH.
 
 The script rejects an occupied port before creating state. It then validates
 the policy, starts on `127.0.0.1:4011`, and confirms the connection belongs to

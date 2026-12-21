@@ -45,8 +45,9 @@ with fixture_backend(complete_chat=True, on_chat=record_quickstart_call) as back
     assert second.returncode != 0 and "already exists" in second.stderr
     assert key_file.read_text().strip() == key
     if release:
-        assert (state / "soulsteads-router").is_file()
-        assert "Verified and extracted Model Router v0.3.0" in first.stdout
+        version = subprocess.check_output([state / "soulsteads-router", "--version"], text=True, timeout=5)
+        assert version.strip() == "soulsteads-router 0.4.0", version
+        assert "Verified and extracted Model Router v0.4.0" in first.stdout
     else:
         # The same real Router can serve, but its private logs cannot attest
         # the connection. The script must not dispatch the completion.
