@@ -38,6 +38,8 @@ mod reload;
 
 struct Console {
     routing_review: Option<Mutex<Option<reload::Review>>>,
+    manager_origin: Option<String>,
+    launches: Mutex<HashMap<[u8; 32], Instant>>,
     mode: AuthMode,
     app: Arc<AppState>,
     authority: String,
@@ -136,9 +138,17 @@ async fn browser_boundary(State(console): State<Shared>, request: Request, next:
             .authority()
             .is_none_or(|authority| authority.as_str() == console.authority);
     let write = request.method() != Method::GET && request.method() != Method::HEAD;
-    let mut response = if !valid_host
-        || (write && !exact_header(request.headers(), header::ORIGIN, &console.origin))
-    {
+    let request_origin = match (request.method(), request.uri().path()) {
+        (&Method::POST, "/dashboard/login/manager/issue") => {
+            console.manager_origin.is_some() && !request.headers().contains_key(header::ORIGIN)
+        }
+        (&Method::POST, "/dashboard/login/manager/redeem") => console
+            .manager_origin
+            .as_ref()
+            .is_some_and(|origin| exact_header(request.headers(), header::ORIGIN, origin)),
+        _ => !write || exact_header(request.headers(), header::ORIGIN, &console.origin),
+    };
+    let mut response = if !valid_host || !request_origin {
         problem(
             StatusCode::FORBIDDEN,
             "Use the local operator console origin.",
@@ -408,6 +418,12 @@ pub(super) async fn from_env(
             );
         }
     };
+    let manager_origin = match env::var("SOULSTEADS_ROUTER_DASHBOARD_MANAGER_ORIGIN") {
+        Ok(value) if mode.key() && loopback_origin(&origin) && loopback_origin(&value)
+            && value != origin => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        _ => return Err(io::Error::other("Manager launch requires key login and a different canonical http://127.0.0.1:PORT console origin").into()),
+    };
     let routing_review = match env::var("SOULSTEADS_ROUTER_DASHBOARD_ROUTING_RELOAD").as_deref() {
         Ok("1") => Some(Mutex::new(None)),
         Ok("0") | Err(env::VarError::NotPresent) => None,
@@ -419,6 +435,8 @@ pub(super) async fn from_env(
     let needs_setup = AtomicBool::new(accounts.needs_setup()?);
     let console = Arc::new(Console {
         routing_review,
+        manager_origin,
+        launches: Mutex::new(HashMap::new()),
         app,
         origin,
         mode,
@@ -435,6 +453,11 @@ pub(super) async fn from_env(
         .route("/dashboard/auth-options", get(auth_options))
         .route("/dashboard/setup/key", post(setup_key))
         .route("/dashboard/login/key", post(login_key))
+        .route("/dashboard/login/manager/issue", post(issue_manager_launch))
+        .route(
+            "/dashboard/login/manager/redeem",
+            post(redeem_manager_launch),
+        )
         .route("/dashboard/setup", post(setup))
         .route("/dashboard/login", post(login))
         .route("/dashboard/logout", post(logout))
@@ -614,5 +637,130 @@ async fn login_key(
     match console.new_session(&headers) {
         Ok(cookie) => (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response(),
         Err(()) => unavailable(),
+    }
+}
+
+// The initial adapter is deliberately same-machine only. Do not infer trust
+// from localhost names, forwarded hosts or private IP ranges.
+fn loopback_origin(origin: &str) -> bool {
+    origin
+        .strip_prefix("http://127.0.0.1:")
+        .is_some_and(|port| {
+            port.parse::<u16>()
+                .is_ok_and(|number| number != 0 && number != 80 && number.to_string() == port)
+        })
+}
+
+const LAUNCH_TTL: Duration = Duration::from_secs(20);
+const LAUNCH_LIMIT: usize = 32;
+
+async fn issue_manager_launch(State(console): State<Shared>, headers: HeaderMap) -> Response {
+    // Only the existing console operator key can mint a launch. No cookies or
+    // inference keys are accepted; a browser Origin is rejected in middleware.
+    let _permit = match key_attempt(&console) {
+        Ok(permit) => permit,
+        Err(error) => return error,
+    };
+    if !status_key_valid(&console, &headers) {
+        return problem(StatusCode::UNAUTHORIZED, "Invalid console operator key.");
+    }
+    let Ok(ticket) = random_token() else {
+        return unavailable();
+    };
+    let Ok(mut launches) = console.launches.lock() else {
+        return unavailable();
+    };
+    let now = Instant::now();
+    launches.retain(|_, expires| *expires > now);
+    if launches.len() >= LAUNCH_LIMIT {
+        return problem(StatusCode::TOO_MANY_REQUESTS, "Wait and try again.");
+    }
+    launches.insert(digest(&ticket), now + LAUNCH_TTL);
+    Json(json!({"ticket": ticket})).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchTicket {
+    ticket: String,
+}
+
+async fn redeem_manager_launch(
+    State(console): State<Shared>,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<LaunchTicket>,
+) -> Response {
+    let Some(origin) = console.manager_origin.as_ref() else {
+        return unavailable();
+    };
+    let redeemed = {
+        let Ok(mut launches) = console.launches.lock() else {
+            return unavailable();
+        };
+        form.ticket.len() == 43
+            && form
+                .ticket
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            && launches
+                .remove(&digest(&form.ticket))
+                .is_some_and(|expires| expires > Instant::now())
+    };
+    let mut response = if !redeemed {
+        problem(
+            StatusCode::UNAUTHORIZED,
+            "This launch expired or was already used.",
+        )
+    } else {
+        match console.new_session(&headers) {
+            Ok(cookie) => (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response(),
+            Err(()) => unavailable(),
+        }
+    };
+    let headers = response.headers_mut();
+    if let Ok(origin) = HeaderValue::from_str(origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+        HeaderValue::from_static("true"),
+    );
+    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    response
+}
+
+#[cfg(test)]
+mod manager_launch_tests {
+    use super::loopback_origin;
+
+    // Exercise the production dashboard listener in isolation when the test
+    // environment cannot start the separate inference/control listeners.
+    // The test harness is not built into the installed router.
+    #[tokio::test]
+    #[ignore = "disposable browser fixture; started explicitly by cross-product QA"]
+    async fn serve_dashboard_fixture() {
+        let path = std::path::PathBuf::from(std::env::var_os("ROUTER_FIXTURE_POLICY").unwrap());
+        let policy = crate::config::load(&path).unwrap();
+        let app = std::sync::Arc::new(crate::AppState::new(path, policy).unwrap());
+        let dashboard = super::from_env(app).await.unwrap().unwrap();
+        axum::serve(dashboard.listener, dashboard.router)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn only_canonical_explicit_loopback_origins() {
+        assert!(loopback_origin("http://127.0.0.1:7310"));
+        for bad in [
+            "http://localhost:7310",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:80",
+            "http://127.0.0.1:07310",
+            "http://127.0.0.1:7310/",
+            "https://127.0.0.1:7310",
+            "http://127.0.0.1:7310@invalid.test",
+        ] {
+            assert!(!loopback_origin(bad), "{bad}");
+        }
     }
 }

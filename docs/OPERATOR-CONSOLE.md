@@ -22,6 +22,23 @@ soulsteads-router dashboard onboard PORT STATE_DIR/setup-code NEW_KEY_FILE
 
 Replace `PORT`, `STATE_DIR`, and `NEW_KEY_FILE` with your values. The command requires `key` or `both` mode and uses the same one-time setup state as the browser. It creates a new mode-0600 key file in a directory you own that is not group- or world-writable. It does not overwrite a file or print the key. It makes the output durable before submitting the verifier, so retain the private file if the HTTP outcome is uncertain. Verify it against the operator console before retrying. Transfer the key to your approved password manager; never put it in Git or chat.
 
+### Open from a local Agent Manager
+
+Set `SOULSTEADS_ROUTER_DASHBOARD_MANAGER_ORIGIN=http://127.0.0.1:PORT` to the
+exact Agent Manager origin on the same trusted machine. Keep the Router
+console on its own canonical loopback origin and enable console key login.
+Store the **Router console operator key**, not an inference key or the
+legacy status key, in Manager's Vault and bind it to this dashboard.
+The integration is off by default. Do not publish or reverse-proxy its
+launch endpoints.
+
+A launch uses the operator key server-side to mint a 20-second, single-use
+ticket. Only the configured Manager origin can redeem it for the normal
+Router session cookie. No key or ticket goes in a URL. Signing out of Router
+ends its session; locking Manager's Vault prevents new launches and does not
+sign out an existing Router session.
+
+
 ## Find the backend behind a model alias
 
 Open **Model aliases & endpoints** to see the configured local mappings: client-facing alias → router route → upstream model ID and physical API base URL. Search by alias, route, model ID, or address. Each route shows its priority and whether it is primary, fallback-only, or disabled for that alias. All routes for a matching alias remain visible so you can compare them. For a proxied route, the proxy endpoint is distinct from its configured physical route and endpoint. **Inspect route** shows the same mapping alongside the route's current health and probe results.
