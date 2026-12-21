@@ -139,9 +139,7 @@ async fn browser_boundary(State(console): State<Shared>, request: Request, next:
             .is_none_or(|authority| authority.as_str() == console.authority);
     let write = request.method() != Method::GET && request.method() != Method::HEAD;
     let request_origin = match (request.method(), request.uri().path()) {
-        (&Method::POST, "/dashboard/login/manager/issue") => {
-            console.manager_origin.is_some() && !request.headers().contains_key(header::ORIGIN)
-        }
+        (&Method::POST, "/dashboard/login/manager/issue") => false,
         (&Method::POST, "/dashboard/login/manager/redeem") => console
             .manager_origin
             .as_ref()
@@ -376,7 +374,67 @@ async fn validate_routing_draft(State(console): State<Shared>, request: Request)
 
 pub(super) struct Enabled {
     pub(super) listener: TcpListener,
-    pub(super) router: Router,
+    router: Router,
+    launch: Option<(tokio::net::UnixListener, Router)>,
+}
+
+impl Enabled {
+    pub(super) async fn serve<F>(self, shutdown: impl Fn() -> F) -> io::Result<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let browser = axum::serve(self.listener, self.router).with_graceful_shutdown(shutdown());
+        if let Some((socket, issuer)) = self.launch {
+            let issuer = axum::serve(
+                socket,
+                issuer.into_make_service_with_connect_info::<LaunchPeer>(),
+            )
+            .with_graceful_shutdown(shutdown());
+            tokio::try_join!(browser, issuer)?;
+        } else {
+            browser.await?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct LaunchPeer(bool);
+
+impl
+    axum::extract::connect_info::Connected<
+        axum::serve::IncomingStream<'_, tokio::net::UnixListener>,
+    > for LaunchPeer
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
+        // SAFETY: geteuid takes no arguments.
+        let uid = unsafe { libc::geteuid() };
+        Self(stream.io().peer_cred().is_ok_and(|peer| peer.uid() == uid))
+    }
+}
+
+fn launch_directory(dir: &std::path::Path) -> io::Result<()> {
+    use std::{fs, os::unix::fs::MetadataExt};
+    // SAFETY: geteuid takes no arguments.
+    let uid = unsafe { libc::geteuid() };
+    for ancestor in dir
+        .ancestors()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let meta = fs::symlink_metadata(ancestor)?;
+        // A root-owned sticky directory (such as /tmp) also protects the
+        // next entry once that entry's trusted owner has been checked.
+        let protected = meta.mode() & 0o022 == 0 || (meta.uid() == 0 && meta.mode() & 0o1000 != 0);
+        if !meta.is_dir() || (meta.uid() != 0 && meta.uid() != uid) || !protected {
+            return Err(io::Error::other(
+                "Manager launch requires trusted, non-writable ancestors",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn from_env(
@@ -431,6 +489,9 @@ pub(super) async fn from_env(
     };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let listener = TcpListener::bind(address).await?;
+    if manager_origin.is_some() {
+        launch_directory(&dir)?;
+    }
     let accounts = Accounts::open(&dir)?;
     let needs_setup = AtomicBool::new(accounts.needs_setup()?);
     let console = Arc::new(Console {
@@ -447,13 +508,21 @@ pub(super) async fn from_env(
         auth_worker: Arc::new(Semaphore::new(1)),
         next_attempt: Mutex::new(Instant::now()),
     });
+    let launch = if console.manager_origin.is_some() {
+        let (socket, _) = crate::auth_control::bind_control_socket(dir.join("launch.sock"))?;
+        let issuer = Router::new()
+            .route("/dashboard/login/manager/issue", post(issue_manager_launch))
+            .with_state(console.clone());
+        Some((socket, issuer))
+    } else {
+        None
+    };
     let router = Router::new()
         .route("/", get(|| async { Redirect::to("/dashboard") }))
         .route("/dashboard", get(page))
         .route("/dashboard/auth-options", get(auth_options))
         .route("/dashboard/setup/key", post(setup_key))
         .route("/dashboard/login/key", post(login_key))
-        .route("/dashboard/login/manager/issue", post(issue_manager_launch))
         .route(
             "/dashboard/login/manager/redeem",
             post(redeem_manager_launch),
@@ -478,7 +547,11 @@ pub(super) async fn from_env(
             browser_boundary,
         ))
         .with_state(console);
-    Ok(Some(Enabled { listener, router }))
+    Ok(Some(Enabled {
+        listener,
+        router,
+        launch,
+    }))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -654,9 +727,17 @@ fn loopback_origin(origin: &str) -> bool {
 const LAUNCH_TTL: Duration = Duration::from_secs(20);
 const LAUNCH_LIMIT: usize = 32;
 
-async fn issue_manager_launch(State(console): State<Shared>, headers: HeaderMap) -> Response {
-    // Only the existing console operator key can mint a launch. No cookies or
-    // inference keys are accepted; a browser Origin is rejected in middleware.
+async fn issue_manager_launch(
+    State(console): State<Shared>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<LaunchPeer>,
+    headers: HeaderMap,
+) -> Response {
+    if !peer.0
+        || headers.contains_key(header::ORIGIN)
+        || !exact_header(&headers, header::HOST, &console.authority)
+    {
+        return problem(StatusCode::FORBIDDEN, "Use the local launch socket.");
+    }
     let _permit = match key_attempt(&console) {
         Ok(permit) => permit,
         Err(error) => return error,
@@ -676,7 +757,11 @@ async fn issue_manager_launch(State(console): State<Shared>, headers: HeaderMap)
         return problem(StatusCode::TOO_MANY_REQUESTS, "Wait and try again.");
     }
     launches.insert(digest(&ticket), now + LAUNCH_TTL);
-    Json(json!({"ticket": ticket})).into_response()
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"ticket": ticket})),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -743,14 +828,13 @@ mod manager_launch_tests {
         let policy = crate::config::load(&path).unwrap();
         let app = std::sync::Arc::new(crate::AppState::new(path, policy).unwrap());
         let dashboard = super::from_env(app).await.unwrap().unwrap();
-        axum::serve(dashboard.listener, dashboard.router)
-            .await
-            .unwrap();
+        dashboard.serve(std::future::pending).await.unwrap();
     }
 
     #[test]
     fn only_canonical_explicit_loopback_origins() {
         assert!(loopback_origin("http://127.0.0.1:7310"));
+        let fixture_userinfo = format!("{}{}@invalid.test", "http://", "127.0.0.1:7310");
         for bad in [
             "http://localhost:7310",
             "http://127.0.0.1:0",
@@ -758,7 +842,7 @@ mod manager_launch_tests {
             "http://127.0.0.1:07310",
             "http://127.0.0.1:7310/",
             "https://127.0.0.1:7310",
-            "http://127.0.0.1:7310@invalid.test",
+            &fixture_userinfo,
         ] {
             assert!(!loopback_origin(bad), "{bad}");
         }

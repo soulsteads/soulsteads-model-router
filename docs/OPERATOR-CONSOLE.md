@@ -29,8 +29,14 @@ exact Agent Manager origin on the same trusted machine. Keep the Router
 console on its own canonical loopback origin and enable console key login.
 Store the **Router console operator key**, not an inference key or the
 legacy status key, in Manager's Vault and bind it to this dashboard.
-The integration is off by default. Do not publish or reverse-proxy its
-launch endpoints.
+The integration is off by default. Router issues tickets only on `launch.sock`
+inside its dashboard state directory. Configure that absolute socket path in
+Manager. Run both products as the same trusted OS user; the state directory
+must be private, and its ancestors must be real directories protected from
+replacement by other users. A root-owned sticky directory is allowed. Choose
+a short state path within the platform's Unix socket path limit.
+Only redemption uses the browser's loopback connection. Do not reverse-proxy
+it. Upgrade both products before enabling the integration.
 
 A launch uses the operator key server-side to mint a 20-second, single-use
 ticket. Only the configured Manager origin can redeem it for the normal

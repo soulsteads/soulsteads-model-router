@@ -47,8 +47,17 @@ def request(port, path, payload=None, *, key=None, origin=None, host=None):
         c.close()
 
 
-def manager_request(port, suffix, *, origin=None, token=None, ticket=None, cookie=None, host=None):
-    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+def manager_request(port, suffix, *, origin=None, token=None, ticket=None, cookie=None,
+                    host=None, socket_path=None):
+    class LocalConnection(http.client.HTTPConnection):
+        def connect(self):
+            if socket_path is None:
+                return super().connect()
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.settimeout(self.timeout)
+            self.sock.connect(str(socket_path))
+
+    conn = LocalConnection('127.0.0.1', port, timeout=5)
     headers = {}
     if origin is not None:
         headers['Origin'] = origin
@@ -70,8 +79,10 @@ def manager_request(port, suffix, *, origin=None, token=None, ticket=None, cooki
         conn.close()
 
 
-def manager_launch(port, origin, key, inference_key):
-    issue = lambda **kw: manager_request(port, 'issue', **kw)
+def manager_launch(port, origin, key, inference_key, path):
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert manager_request(port, 'issue', token=key)[0] == 403
+    issue = lambda **kw: manager_request(port, 'issue', socket_path=path, **kw)
     redeem = lambda **kw: manager_request(port, 'redeem', **kw)
     assert issue(token=key, origin=origin)[0] == 403, 'browser can mint ticket'
     assert issue(token=key, host='invalid.test')[0] == 403
@@ -104,13 +115,13 @@ def manager_launch(port, origin, key, inference_key):
 
 
 def check(binary, method, mode='both'):
-    with tempfile.TemporaryDirectory(prefix='router-operator-key-') as temp:
+    with tempfile.TemporaryDirectory(prefix='ro-') as temp:
         home = Path(temp).resolve()
         inference, dashboard, fixture = ports()
         mock = home / 'fixture.key'
         mock.write_text('inference-fixture-key-is-not-a-secret\n')
         mock.chmod(0o600)
-        state = home / 'operator'
+        state = home / 'd'
         policy = (ROOT / 'config/audio.loopback.example.yaml').read_text()
         policy = policy.replace('14821', str(inference)).replace('14822', str(fixture))
         policy = policy.replace('/absolute/private/path/to/voice-client.key', str(mock))
@@ -205,9 +216,10 @@ def check(binary, method, mode='both'):
                     'password': 'fixture passphrase not a secret'})[0] == 204
             if method == 'web':
                 time.sleep(.45)
-                manager_launch(dashboard, manager_origin, key, mock.read_text().strip())
+                manager_launch(dashboard, manager_origin, key, mock.read_text().strip(), state / 'launch.sock')
             else:
                 assert manager_request(dashboard, 'issue', token=key)[0] == 403
+                assert not (state / 'launch.sock').exists()
             stop(child)
             child = start()
             assert request(dashboard, '/dashboard/status', key=key)[0] == 200
