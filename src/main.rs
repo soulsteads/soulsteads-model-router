@@ -705,9 +705,12 @@ async fn current_metrics(State(app): State<Arc<AppState>>, headers: HeaderMap) -
     metrics(State(app.current()), headers).await
 }
 
+mod tailscale_listener;
+
 const CLI_HELP: &str = "Route OpenAI-compatible requests across your own inference servers.\nValidate a configuration before starting: soulsteads-router --check-config CONFIG.yaml\nOperator guides: https://github.com/soulsteads/soulsteads-model-router/tree/main/docs\n\nUsage:
   soulsteads-router CONFIG.yaml
   soulsteads-router --check-config CONFIG.yaml
+  soulsteads-router --check-listener CONFIG.yaml
   soulsteads-router reload CONFIG.yaml
   soulsteads-router status [CONFIG.yaml] [--json]
   soulsteads-router dashboard onboard PORT SETUP_CODE_FILE NEW_KEY_FILE
@@ -804,10 +807,23 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         println!("soulsteads-router policy reloaded");
         return Ok(());
     }
+    if let [flag, path] = args.as_slice()
+        && flag == "--check-listener"
+    {
+        let config = config::read(Path::new(path))?;
+        config::validate_listener(&config)?;
+        if config.listener_mode != config::ListenerMode::Tailscale {
+            return Err("--check-listener requires listener_mode: tailscale".into());
+        }
+        // Verify an ephemeral bind without listening or reserving the configured service port.
+        drop(tailscale_listener::bind(SocketAddr::new(config.bind, 0)).await?);
+        println!("soulsteads-router Tailscale listener preflight passed (not listening)");
+        return Ok(());
+    }
     let (check, path) = match args.as_slice() {
         [path] => (false, PathBuf::from(path)),
         [flag, path] if flag == "--check-config" => (true, PathBuf::from(path)),
-        _ => return Err("usage: soulsteads-router [--check-config|reload] CONFIG.yaml | status [CONFIG.yaml] [--json] | keys ...".into()),
+        _ => return Err("usage: soulsteads-router [--check-config|--check-listener|reload] CONFIG.yaml | status [CONFIG.yaml] [--json] | keys ...".into()),
     };
     if check {
         config::load(&path)?;
@@ -823,11 +839,19 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| format!("cannot acquire key store lock: {error}"))?;
     let policy = config::load_parsed(parsed)?;
     let policy_socket_store = policy.config.key_store.clone();
+    let address = SocketAddr::new(policy.config.bind, policy.config.port);
+    let tailscale_socket = if policy.config.listener_mode == config::ListenerMode::Tailscale {
+        Some(tailscale_listener::bind(address).await?)
+    } else {
+        None
+    };
     let app_state = Arc::new(AppState::new(path.clone(), policy)?);
     let runtime = app_state.current();
     info!(build_source_sha256=audit_identity::BUILD, build_source_revision=env!("SOULSTEADS_ROUTER_SOURCE_REVISION"), build_source_state=env!("SOULSTEADS_ROUTER_SOURCE_STATE"), policy_sha256=%runtime.policy_digest, policy_generation=runtime.policy_generation, "policy activated");
-    let address = SocketAddr::new(runtime.policy.config.bind, runtime.policy.config.port);
-    let listener = tokio::net::TcpListener::bind(address).await?;
+    let listener = match tailscale_socket {
+        Some(socket) => socket.listen(1024)?,
+        None => tokio::net::TcpListener::bind(address).await?,
+    };
     let dashboard = dashboard_auth::from_env(app_state.clone())
         .await
         .map_err(std::io::Error::other)?;

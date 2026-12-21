@@ -182,6 +182,34 @@ check](QUALIFICATION.md#qualify-a-qwen4-tool-route-without-executing-tools)
 before enabling tools on the intended alias. A greeting only qualifies
 ordinary text.
 
+### Verify an existing Tailscale or Headscale node on Linux
+
+If this host already uses the Tailscale client, add `listener_mode: tailscale`
+next to the existing `bind` in the Router policy. Set `bind` to this node's own
+IPv4 address, as shown by `tailscale ip -4`. The controller can be Tailscale or
+Headscale; the Router talks only to the local `tailscaled` Unix socket at
+`/var/run/tailscale/tailscaled.sock`. This mode requires the standard Linux
+kernel interface `tailscale0`; it does not support userspace-only networking
+or custom interface names.
+
+```sh
+soulsteads-router --check-config ./config.yaml
+soulsteads-router --check-listener ./config.yaml
+```
+
+`--check-config` remains offline. `--check-listener` checks the daemon's current
+IPv4 assignment and tests an ephemeral, interface-bound socket without
+listening, using a provider, or reserving the configured service port. Run it
+under the identity that will run the Router. At startup, the actual listener is
+bound to both the configured IPv4 address and `tailscale0`. A daemon or interface
+failure stops startup; it never falls back to LAN or loopback. Existing
+`tailnet` and `loopback` modes keep their previous behavior.
+
+Restrict access with your tailnet policy and keep Router bearer credentials in
+use. This mode does not enroll nodes, administer policy, publish HTTPS, or
+provide remote browser sign-in. Use trusted HTTPS ingress where your clients
+require HTTPS.
+
 ## 5. Optional background service
 
 Only do this after the foreground checks pass. The installer uses the current

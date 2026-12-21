@@ -18,6 +18,10 @@ This page describes **managed routing**. Opt-in
   `100.64.0.0/10`. Explicit `listener_mode: loopback` permits numeric IPv4/IPv6
   loopback for same-host clients with the same authentication requirements. LAN
   and wildcard binds remain rejected.
+- Optional `listener_mode: tailscale` on Linux checks that the running host
+  Tailscale client owns the configured IPv4 address and binds to `tailscale0`.
+  It retains the same bearer authentication and works with the host-client
+  architecture for either controller; see [setup](SETUP.md#verify-an-existing-tailscale-or-headscale-node-on-linux).
 - Port `4001` is reserved by the current validator.
 - Local upstreams use literal loopback or private IPv4 addresses, not DNS names.
 - The gateway serves HTTP without built-in TLS. Keep it on a protected network;

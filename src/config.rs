@@ -62,15 +62,17 @@ pub enum ListenerMode {
     #[default]
     Tailnet,
     Loopback,
+    Tailscale,
 }
 
-fn validate_listener(config: &Config) -> Result<(), String> {
+pub(crate) fn validate_listener(config: &Config) -> Result<(), String> {
     match config.listener_mode {
         ListenerMode::Loopback if config.bind.is_loopback() => Ok(()),
-        ListenerMode::Tailnet
+        ListenerMode::Tailnet | ListenerMode::Tailscale
             if matches!(config.bind, IpAddr::V4(v) if v.octets()[0] == 100 && (64..=127).contains(&v.octets()[1])) => Ok(()),
         ListenerMode::Loopback => Err("loopback listener mode requires a numeric loopback address".into()),
         ListenerMode::Tailnet => Err("bind must be an explicit Tailnet IPv4 address (or explicitly select listener_mode: loopback)".into()),
+        ListenerMode::Tailscale => Err("Tailscale mode requires an explicit IPv4 address in 100.64.0.0/10".into()),
     }
 }
 
