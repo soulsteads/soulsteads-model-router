@@ -874,11 +874,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     };
     if let Some(dashboard) = dashboard {
         info!(bind = %dashboard.listener.local_addr()?, "operator console listening");
-        tokio::try_join!(inference, async {
-            axum::serve(dashboard.listener, dashboard.router)
-                .with_graceful_shutdown(shutdown())
-                .await
-        })?;
+        tokio::try_join!(inference, dashboard.serve(shutdown))?;
     } else {
         inference.await?;
     }
