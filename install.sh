@@ -33,7 +33,7 @@ parser.add_argument("--state", required=True, type=Path, help="new private direc
 parser.add_argument("--port", default=4011, type=int)
 source = parser.add_mutually_exclusive_group()
 source.add_argument("--binary", help="use this installed executable; do not download")
-source.add_argument("--download", action="store_true", help="use the pinned Linux x86-64 binary")
+source.add_argument("--download", action="store_true", help="use the pinned Linux x86-64 binary (glibc 2.34+)")
 parser.add_argument("--check", action="store_true", help="stop after the first successful completion")
 args = parser.parse_args()
 
@@ -47,8 +47,16 @@ if not args.model.strip() or args.context < 256:
 binary = None if args.download else shutil.which(args.binary or "soulsteads-router")
 if args.binary and not binary:
     parser.error("--binary is not executable; no download attempted")
-if not binary and (platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64")):
-    parser.error("automatic download is Linux x86-64 only; install a binary and pass --binary")
+if not binary:
+    if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
+        parser.error("automatic download is Linux x86-64 only; install a binary and pass --binary")
+    try:
+        libc = os.confstr("CS_GNU_LIBC_VERSION")
+    except (OSError, ValueError):
+        libc = None
+    glibc = re.fullmatch(r"glibc ([0-9]+)\.([0-9]+)(?:\.[0-9]+)?", libc or "")
+    if not glibc or tuple(map(int, glibc.groups())) < (2, 34):
+        parser.error("automatic download requires glibc 2.34 or newer; use a compatible binary and pass --binary")
 state = args.state.absolute()
 if state.exists() or state.is_symlink():
     parser.error("--state already exists; use a new directory or restart its existing policy directly")
@@ -60,8 +68,8 @@ except OSError:
     parser.error("Router port is unavailable; choose a free --port")
 os.umask(0o077)
 # Stage and verify the archive before creating configuration or credentials.
-release = "https://github.com/soulsteads/soulsteads-model-router/releases/download/v0.3.0/soulsteads-model-router-linux-x86_64.tar.gz"
-digest = "0c37339d2f4cb595f04bce535100bb7ec5e1c8a43395eb4e141996d8a6e30a38"
+release = "https://github.com/soulsteads/soulsteads-model-router/releases/download/v0.4.0/soulsteads-model-router-linux-x86_64.tar.gz"
+digest = "4ae3759de6bf6fbe5d66047978ea5d9508adbf86e270042d8dc62b013d2aef4c"
 with tempfile.TemporaryDirectory(prefix="router-download-", dir=state.parent) as temporary:
     extracted = None
     if not binary:
@@ -91,7 +99,7 @@ with tempfile.TemporaryDirectory(prefix="router-download-", dir=state.parent) as
         with extracted.open("rb") as source, open(binary, "xb") as output:
             shutil.copyfileobj(source, output)
         os.chmod(binary, 0o700)
-        print("Verified and extracted Model Router v0.3.0 into the private state directory.", flush=True)
+        print("Verified and extracted Model Router v0.4.0 into the private state directory.", flush=True)
 key = secrets.token_urlsafe(32)
 key_path = state / "client.key"
 policy = state / "policy.yaml"
@@ -173,8 +181,8 @@ def verified_completion(connection, deadline):
             raise ValueError("Expected a completion object")
         return payload
 
-# v0.3.0's default filter does not name the shipped crate. Require the
-# request-ID evidence even if a caller's ambient logging filter disables it.
+# Require request-ID evidence even if the installed binary's default filter
+# or the caller's ambient logging filter would suppress it.
 child = subprocess.Popen([binary, str(policy)], cwd=state, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
                          env={**os.environ, "RUST_LOG": "soulsteads_router=info"})
