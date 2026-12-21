@@ -16,6 +16,12 @@
 
 Set up a stable model name once. Model Router can send a request to a configured backend that supports what the app is asking for and has capacity. Move or add a backend without changing every client.
 
+## Where it helps
+
+- **Move a model without chasing down every app.** Your chat app and coding assistant both use `team-chat`. When you move that model to a bigger machine, update the route instead of changing settings in each app.
+- **Share two machines without treating them as identical.** Say one server handles text and the other can also read images. With compatible backends configured, a screenshot request can go to a server that accepts images instead of failing on the text-only server. If more than one server qualifies, Router can account for available capacity.
+- **Find out why the team’s chat feels slow.** Open the operator console to check whether a backend is unhealthy or its request slots are full. That gives you a place to start before changing clients or guessing at model settings.
+
 ## What you can do
 
 - **Keep client setup simple.** Give OpenAI-compatible apps one endpoint and limit each client key to the model names it needs.
@@ -25,6 +31,10 @@ Set up a stable model name once. Model Router can send a request to a configured
 <a name="model-router-and-gateway-have-different-jobs"></a>
 
 Router forwards requests to model servers you already run. It does not download or run models, and compatibility depends on your backend and request. [Agent Gateway](https://github.com/soulsteads/soulsteads-agent-gateway) has a different job: controlling access to outside service actions.
+
+## One address doesn’t mean one policy
+
+A shared endpoint can still give different apps different access. For example, give a general chat client only your everyday model, and give a coding client access to a separate coding model. If you want to test a routing rule before using it, [shadow mode](docs/ROUTING.md#shadow-mode) records what the rule would have chosen without sending the request to that alternative.
 
 ## Before you start
 
