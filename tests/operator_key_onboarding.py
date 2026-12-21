@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlencode
 import secrets
 import socket
 
@@ -46,6 +47,62 @@ def request(port, path, payload=None, *, key=None, origin=None, host=None):
         c.close()
 
 
+def manager_request(port, suffix, *, origin=None, token=None, ticket=None, cookie=None, host=None):
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+    headers = {}
+    if origin is not None:
+        headers['Origin'] = origin
+    if host is not None:
+        headers['Host'] = host
+    if token is not None:
+        headers['Authorization'] = 'Bearer ' + token
+    if cookie is not None:
+        headers['Cookie'] = cookie
+    data = None
+    if ticket is not None:
+        headers['Content-Type'] = 'application/x-www-form-urlencoded'
+        data = urlencode({'ticket': ticket})
+    try:
+        conn.request('POST', '/dashboard/login/manager/' + suffix, data, headers)
+        response = conn.getresponse()
+        return response.status, {k.lower(): v for k, v in response.getheaders()}, response.read()
+    finally:
+        conn.close()
+
+
+def manager_launch(port, origin, key, inference_key):
+    issue = lambda **kw: manager_request(port, 'issue', **kw)
+    redeem = lambda **kw: manager_request(port, 'redeem', **kw)
+    assert issue(token=key, origin=origin)[0] == 403, 'browser can mint ticket'
+    assert issue(token=key, host='invalid.test')[0] == 403
+    assert issue(token=inference_key)[0] == 401
+    time.sleep(.45)
+    status, headers, body = issue(token=key)
+    assert status == 200 and headers.get('cache-control') == 'no-store'
+    assert key.encode() not in body
+    ticket = json.loads(body)['ticket']
+    assert len(ticket) == 43 and ticket != key
+    assert redeem(ticket=ticket, origin='http://127.0.0.1:1')[0] == 403
+    assert redeem(ticket=ticket)[0] == 403
+    status, headers, body = redeem(ticket=ticket, origin=origin)
+    assert status == 204 and not body
+    assert headers.get('access-control-allow-origin') == origin
+    assert headers.get('access-control-allow-credentials') == 'true'
+    cookie = headers['set-cookie']
+    assert all(part in cookie for part in ('HttpOnly', 'Secure', 'SameSite=Strict'))
+    assert ticket not in cookie and key not in cookie
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+    try:
+        conn.request('GET', '/dashboard/status', headers={'Cookie':cookie.split(';')[0]})
+        response = conn.getresponse()
+        assert response.status == 200, 'redeemed cookie did not authenticate'
+        response.read()
+    finally:
+        conn.close()
+    assert redeem(ticket=ticket, origin=origin)[0] == 401, 'ticket was reusable'
+
+
+
 def check(binary, method, mode='both'):
     with tempfile.TemporaryDirectory(prefix='router-operator-key-') as temp:
         home = Path(temp).resolve()
@@ -61,6 +118,10 @@ def check(binary, method, mode='both'):
         env = dict(os.environ, SOULSTEADS_ROUTER_DASHBOARD_PORT=str(dashboard),
                    SOULSTEADS_ROUTER_DASHBOARD_STATE_DIR=str(state), SOULSTEADS_ROUTER_DASHBOARD_AUTH=mode)
         env.pop('SOULSTEADS_ROUTER_DASHBOARD_ORIGIN', None)
+        env.pop('SOULSTEADS_ROUTER_DASHBOARD_MANAGER_ORIGIN', None)
+        manager_origin = f'http://127.0.0.1:{fixture}'
+        if method == 'web':
+            env['SOULSTEADS_ROUTER_DASHBOARD_MANAGER_ORIGIN'] = manager_origin
         log = (home / 'router.log').open('wb')
 
         def start():
@@ -142,6 +203,11 @@ def check(binary, method, mode='both'):
                 time.sleep(.6)
                 assert request(dashboard, '/dashboard/login', {'username': 'fixture-operator',
                     'password': 'fixture passphrase not a secret'})[0] == 204
+            if method == 'web':
+                time.sleep(.45)
+                manager_launch(dashboard, manager_origin, key, mock.read_text().strip())
+            else:
+                assert manager_request(dashboard, 'issue', token=key)[0] == 403
             stop(child)
             child = start()
             assert request(dashboard, '/dashboard/status', key=key)[0] == 200
