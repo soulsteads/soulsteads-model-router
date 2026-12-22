@@ -610,6 +610,44 @@
     return control;
   }
 
+  // The observable projection intentionally omits text matchers and guidance.
+  // Prefill only rules we can represent without silently changing semantics.
+  const emptyGuidanceHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  function editableProjection(data, name, catalog) {
+    const entry = namedEntry(data?.routing_policies, name);
+    const projection = entry?.projection;
+    if (!/^[a-f0-9]{64}$/.test(entry?.policy_sha256 ?? "") || !projection || !catalog || !["active", "shadow"].includes(projection.mode)
+      || projection.decision_prompt_sha256 !== emptyGuidanceHash || !Array.isArray(projection.rules)
+      || projection.rules.length > 128) return null;
+    const policyFields = new Set(["mode", "version", "rules", "decision_model", "decision_targets", "decision_timeout_seconds", "decision_prompt_sha256", "default_target"]);
+    if (Object.keys(projection).some(key => !policyFields.has(key))
+      || (projection.version != null && (typeof projection.version !== "string" || projection.version.length > 64))) return null;
+    const targetExists = key => typeof key === "string" && Object.hasOwn(catalog, key);
+    if (projection.default_target != null && !targetExists(projection.default_target)) return null;
+    if (projection.decision_model != null) {
+      if (!targetExists(projection.decision_model) || catalog[projection.decision_model] !== "local"
+        || projection.mode === "shadow" || !Array.isArray(projection.decision_targets)
+        || !projection.decision_targets.every(targetExists)
+        || JSON.stringify(Object.keys(catalog).filter(key => projection.decision_targets.includes(key))) !== JSON.stringify(projection.decision_targets)
+        || !Number.isSafeInteger(projection.decision_timeout_seconds)
+        || projection.decision_timeout_seconds < 1 || projection.decision_timeout_seconds > 30) return null;
+    } else if (projection.decision_targets?.length || projection.decision_timeout_seconds !== 10) return null;
+    const permittedPredicates = new Set(["user_text", "credential_classes", "endpoints", "stream", "tools", "image", "min_input_bytes", "max_input_bytes"]);
+    for (const rule of projection.rules) {
+      if (!rule || typeof rule !== "object") return null;
+      const { id, target, when } = rule;
+      if (typeof id !== "string" || !id || id.length > 64 || !targetExists(target) || !when || when.user_text != null
+        || Object.keys(when).some(key => !permittedPredicates.has(key))
+        || !Array.isArray(when.endpoints) || when.endpoints.length > 1
+        || when.endpoints.some(endpoint => !routingEndpoints.has(endpoint))
+        || !Array.isArray(when.credential_classes)
+        || when.credential_classes.some(cls => typeof cls !== "string" || !cls || /[\r\n]/.test(cls))
+        || ["stream", "tools", "image"].some(key => when[key] != null && typeof when[key] !== "boolean")
+        || ["min_input_bytes", "max_input_bytes"].some(key => when[key] != null && (!Number.isSafeInteger(when[key]) || when[key] < 0 || when[key] > 8388608))) return null;
+    }
+    return projection;
+  }
+
   function openRoutingDraft(replacement, opener) {
     let catalog = draftTargets();
     if (!catalog) return;
@@ -618,6 +656,9 @@
       return;
     }
     let configIdentity = payload.audit.policy_sha256;
+    const initialPolicy = replacement ? editableProjection(payload, replacement, catalog) : null;
+    const copiedIdentity = initialPolicy ? namedEntry(payload.routing_policies, replacement)?.policy_sha256 : null;
+    let copiedPolicyStale = false;
     const targetControls = new Map();
     const knownProviders = new Map(Object.entries(catalog));
     const providerChanges = new Map();
@@ -644,12 +685,15 @@
     heading.id = "routing-draft-heading";
     heading.tabIndex = -1;
     section.append(heading, element("p", replacement
-      ? `Full replacement draft for ${replacement}. Current rules and private guidance are not copied. Re-enter everything you want to keep.`
+      ? initialPolicy
+        ? `Draft copied from the current visible configuration for ${replacement}. Review it before staging; the active router has not changed.`
+        : `Full replacement draft for ${replacement}. Current rules and private guidance are not copied. Re-enter everything you want to keep.`
       : "Create a virtual alias using existing model aliases. This does not edit the router or grant model access.", "section-note"));
     const editor = element("form", undefined, "draft-form");
     editor.autocomplete = "off";
     const basics = element("div", undefined, "draft-grid");
-    editor.append(basics);
+    const draftFlow = element("div", undefined, "draft-flow-host");
+    editor.append(basics, draftFlow);
     const alias = draftField(basics, "Virtual alias", "input", { value: replacement, readOnly: Boolean(replacement), required: true, maxLength: 64 });
     const mode = options(draftField(basics, "Mode", "select"), [["active", "Active · serves selected target"], ["shadow", "Shadow · serves default only"]]);
     const version = draftField(basics, "Version (optional)", "input", { maxLength: 64 });
@@ -701,9 +745,9 @@
     let validatedYaml = "";
     let validating = false;
     function syncProviders() {
-      validate.disabled = validating || providerChanges.size > 0;
+      validate.disabled = validating || copiedPolicyStale || providerChanges.size > 0;
       confirm.hidden = !providerChanges.size;
-      changes.textContent = providerChanges.size ? `Review changed providers: ${[...providerChanges].map(([name, kind]) =>
+      changes.textContent = copiedPolicyStale ? "This policy changed after you copied it. Discard this draft and open a fresh one before validating." : providerChanges.size ? `Review changed providers: ${[...providerChanges].map(([name, kind]) =>
         `${name} → ${providerLabel(kind)}`).join("; ")}. Confirm before validating the draft.` : "";
     }
     function invalidate() {
@@ -717,6 +761,7 @@
     function invalidateEdit() {
       if (draftPreview.childElementCount) clear(draftPreview);
       invalidate();
+      redrawFlow();
     }
     function syncJudge() {
       const shadow = mode.value === "shadow";
@@ -744,7 +789,7 @@
       (delta < 0 ? row.down : row.up).focus();
       invalidateEdit();
     }
-    function addRule() {
+    function addRule(initial = null) {
       const node = element("fieldset", undefined, "draft-rule");
       const legend = element("legend");
       const grid = element("div", undefined, "draft-grid");
@@ -766,8 +811,17 @@
       }
       textMode.addEventListener("change", syncText);
       syncText();
+      if (initial) {
+        id.value = initial.id;
+        target.value = initial.target;
+        classes.value = initial.when.credential_classes.join("\n");
+        endpoint.value = initial.when.endpoints[0] || "";
+        for (const [key, control] of flags) if (initial.when[key] != null) control.value = String(initial.when[key]);
+        if (initial.when.min_input_bytes != null) low.value = String(initial.when.min_input_bytes);
+        if (initial.when.max_input_bytes != null) high.value = String(initial.when.max_input_bytes);
+      }
       const lines = (control) => control.value.split("\n").filter((part) => part !== "");
-      const row = { node, legend, toPolicy() {
+      const row = { node, legend, id, target, toPolicy() {
         const when = {};
         if (classes.value) when.credential_classes = lines(classes);
         if (endpoint.value) when.endpoints = [endpoint.value];
@@ -783,20 +837,20 @@
       const controls = element("div", undefined, "draft-actions");
       row.up = draftButton("Move rule up", () => move(row, -1));
       row.down = draftButton("Move rule down", () => move(row, 1));
-      controls.append(row.up, row.down, draftButton("Remove rule", () => {
+      row.remove = draftButton("Remove rule", () => {
         rules.splice(rules.indexOf(row), 1);
         targetControls.delete(target);
         node.remove();
         syncRows();
         add.focus();
         invalidateEdit();
-      }));
+      });
+      controls.append(row.up, row.down, row.remove);
       node.append(controls);
       rules.push(row);
       rows.append(node);
       syncRows();
-      id.focus();
-      invalidateEdit();
+      if (!initial) { id.focus(); invalidateEdit(); }
     }
 
     function readPolicy() {
@@ -812,8 +866,7 @@
       return policy;
     }
 
-    function showPreview() {
-      if (!editor.reportValidity()) return;
+    function draftProjection() {
       const { decision_prompt: _guidance, ...projection } = readPolicy();
       projection.rules = projection.rules.map((rule) => {
         const text = rule.when.user_text;
@@ -822,6 +875,80 @@
           has_regex: Boolean(text.regex), case_sensitive: text.case_sensitive,
         } : null } };
       });
+      return projection;
+    }
+
+    function redrawFlow(focusKey = null) {
+      const projection = draftProjection();
+      const targets = selectionTargets(payload, catalog);
+      const button = (text, action, key) => {
+        const control = draftButton(text, action);
+        if (key) control.dataset.flowControl = key;
+        return control;
+      };
+      const group = (label) => {
+        const node = element("div", undefined, "flow-edit-controls");
+        node.setAttribute("role", "group");
+        node.setAttribute("aria-label", label);
+        return node;
+      };
+      // The controls in the diagram mirror the existing canonical form.
+      function visualSelect(source, labelText, ariaLabel, key, update) {
+        const label = element("label", labelText, "flow-target-editor");
+        const select = element("select");
+        select.setAttribute("aria-label", ariaLabel);
+        select.dataset.flowControl = key;
+        for (const option of source.options) select.add(new Option(option.text, option.value));
+        select.value = source.value;
+        select.addEventListener("change", event => {
+          event.stopPropagation();
+          source.value = select.value;
+          if (update) update();
+          invalidateEdit();
+          redrawFlow(key);
+        });
+        label.append(select);
+        return label;
+      }
+      const controls = {
+        modeControl: () => visualSelect(mode, "Routing mode", "Visual routing mode", "mode", syncJudge),
+        add: () => {
+          const control = button("Add route rule", () => addRule(), "add");
+          control.disabled = rules.length >= 128;
+          return control;
+        },
+        defaultControl: () => visualSelect(fallback, "Change default target", "Visual default target", "default"),
+        judgeControl: () => button("Edit decision settings", () => useJudge.disabled ? mode.focus() : useJudge.focus()),
+        ruleControls(index) {
+          const row = rules[index];
+          const node = group(`Visual rule ${index + 1} controls`);
+          node.append(button("Edit conditions", () => row.id.focus()));
+          for (const [delta, label, key] of [[-1, "Earlier", "up"], [1, "Later", "down"]]) {
+            const control = button(label, () => {
+              move(row, delta);
+              redrawFlow(`${row.id.id}-${delta < 0 ? "down" : "up"}`);
+            }, `${row.id.id}-${key}`);
+            control.disabled = delta < 0 ? index === 0 : index === rules.length - 1;
+            node.append(control);
+          }
+          node.append(button("Remove rule", () => { row.remove.click(); redrawFlow("add"); }));
+          return node;
+        },
+        ruleTarget(index) {
+          const row = rules[index];
+          return visualSelect(row.target, "Change rule destination", `Visual target for rule ${index + 1}`, `${row.id.id}-destination`);
+        },
+      };
+      const graph = routingFlow(payload, alias.value, {projection, targets}, projection, projection.mode, controls).graph;
+      const title = element("h4", "Visual routing editor · draft only");
+      const help = element("p", "Change destinations and reorder rules here, or select Edit conditions for detailed fields. Validate and export the draft before staging a change.", "section-note");
+      draftFlow.replaceChildren(title, help, graph);
+      if (focusKey) [...draftFlow.querySelectorAll("[data-flow-control]")].find(node => node.dataset.flowControl === focusKey)?.focus();
+    }
+
+    function showPreview() {
+      if (!editor.reportValidity()) return;
+      const projection = draftProjection();
       const targets = selectionTargets(payload, catalog);
       const classes = projection.rules.flatMap((rule) => rule.when.credential_classes || []);
       const draft = { projection, targets, credential_classes: [...new Set(classes)].sort() };
@@ -835,7 +962,14 @@
     }
 
     refreshDraft = (nextCatalog, nextIdentity) => {
-      if (nextIdentity === configIdentity && JSON.stringify(nextCatalog) === JSON.stringify(catalog)) return;
+      const stale = initialPolicy && namedEntry(payload.routing_policies, replacement)?.policy_sha256 !== copiedIdentity;
+      const newlyStale = stale && !copiedPolicyStale;
+      if (stale) copiedPolicyStale = true;
+      if (!newlyStale && nextIdentity === configIdentity && JSON.stringify(nextCatalog) === JSON.stringify(catalog)) {
+        // Health and capacity can change without a policy digest change.
+        redrawFlow();
+        return;
+      }
       for (const control of targetControls.keys()) {
         for (const { value: name } of control.selectedOptions) {
           const kind = namedEntry(nextCatalog, name);
@@ -851,9 +985,23 @@
       syncProviders();
       feedback.textContent = "Router configuration changed. Review the target choices and validate the draft again.";
     };
+    if (initialPolicy) {
+      mode.value = initialPolicy.mode;
+      version.value = initialPolicy.version ?? "";
+      fallback.value = initialPolicy.default_target ?? "";
+      if (initialPolicy.decision_model) {
+        useJudge.checked = true;
+        judge.value = initialPolicy.decision_model;
+        const selected = new Set(initialPolicy.decision_targets);
+        for (const option of candidates.options) option.selected = selected.has(option.value);
+        timeout.value = String(initialPolicy.decision_timeout_seconds);
+      }
+      initialPolicy.rules.forEach(rule => addRule(rule));
+    }
     syncJudge();
-    editor.addEventListener("input", invalidateEdit);
-    editor.addEventListener("change", () => { invalidateEdit(); syncJudge(); });
+    editor.addEventListener("input", event => { if (!draftFlow.contains(event.target)) invalidateEdit(); });
+    editor.addEventListener("change", event => { if (!draftFlow.contains(event.target)) { syncJudge(); invalidateEdit(); } });
+    redrawFlow();
     editor.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (validate.disabled) return;
@@ -902,6 +1050,101 @@
       }
     });
     heading.focus();
+  }
+
+  // An explicit topology of configured paths; this is neither a reservation
+  // nor a report of a live request. Keep the detailed rule table alongside it.
+  function routingFlow(data, name, policy, projection, mode, edit = null) {
+    const graph = element("section", undefined, "routing-flow");
+    graph.setAttribute("aria-label", edit ? "Visual routing editor" : `Routing flow for ${name}`);
+    const shadow = mode === "shadow";
+    const known = mode === "active" || shadow;
+    const hasJudge = typeof projection.decision_model === "string";
+    const source = element("div", undefined, "flow-source");
+    source.append(element("span", "Incoming request", "flow-kicker"),
+      element("strong", name || "New virtual alias"), element("span", shadow ? "Shadow · serves default only" : known ? "Active · first match wins" : "Unreported mode", "flow-caption"));
+    graph.append(source);
+    const branches = element("div", undefined, "flow-branches");
+    graph.append(branches);
+    const arrow = () => {
+      const node = element("span", "→", "flow-arrow");
+      node.setAttribute("aria-hidden", "true");
+      return node;
+    };
+    const rulePaths = new Map();
+    let judgePath, baseline;
+    function path(label, title, note, target) {
+      const row = element("div", undefined, "flow-path");
+      const condition = element("div", undefined, "flow-condition");
+      condition.append(element("span", label, "flow-kicker"), element("strong", title));
+      if (note) condition.append(element("p", note, "flow-caption"));
+      const destination = element("div", undefined, "flow-destination");
+      destination.append(element("span", "Target alias / configured routes", "flow-kicker"));
+      if (target) destination.append(targetChip(data, policy, target));
+      else destination.append(element("span", "No target selected", "flow-caption"));
+      row.append(condition, arrow(), destination);
+      branches.append(row);
+      return { row, condition, destination };
+    }
+    function terminal() {
+      const ignored = !shadow && hasJudge;
+      const {row, condition, destination} = path(shadow ? "Serving path" : "Rule miss",
+        shadow ? "Shadow baseline" : ignored ? "Unused default" : "Default target",
+        shadow ? "All requests use this target." : ignored ? "Not a fallback after a judge failure." :
+          "Used only when no rule matches and the judge is off.",
+        projection.default_target);
+      if (!projection.default_target && !ignored) destination.append(element("span",
+        edit ? "Choose a default in the draft if needed." : "Unmatched requests are refused.", "flow-caption"));
+      if (ignored) row.classList.add("flow-inactive");
+      baseline = row;
+      if (edit) condition.append(edit.defaultControl());
+    }
+    if (edit && edit.modeControl) source.append(edit.modeControl());
+    if (shadow) terminal();
+    const rules = Array.isArray(projection.rules) ? projection.rules.filter(rule => rule && typeof rule === "object") : [];
+    rules.forEach((rule, i) => {
+      const {row, condition, destination} = path(
+        shadow ? `Advisory rule ${i + 1}` : `Rule ${i + 1} · on match`,
+        rule.id || "Untitled rule", shadow ? "Never changes serving target." : "Evaluated in this order.", rule.target);
+      const predicates = element("div", undefined, "flow-predicates");
+      predicates.append(...predicateChips(rule.when));
+      condition.append(predicates);
+      if (shadow) row.classList.add("flow-advisory");
+      if (edit) {
+        condition.append(edit.ruleControls(i));
+        destination.append(edit.ruleTarget(i));
+      }
+      rulePaths.set(rule, row);
+    });
+    if (!rules.length) branches.append(element("p", "No ordered rules configured.", "flow-caption"));
+    if (edit) branches.append(edit.add());
+    if (hasJudge) {
+      const {row, condition, destination} = path(shadow ? "Advisory · off" : "Rule miss", "Local decision model",
+        shadow ? "Never invoked in shadow mode." : "A failed decision refuses the request; no default or escalation.", projection.decision_model);
+      judgePath = row;
+      if (shadow) row.classList.add("flow-inactive");
+      const candidates = element("div", undefined, "flow-candidates");
+      candidates.append(element("span", "Decision candidates (not selected yet)", "flow-kicker"));
+      const names = Array.isArray(projection.decision_targets) ? projection.decision_targets.filter(x => typeof x === "string") : [];
+      for (const candidate of names) candidates.append(targetChip(data, policy, candidate));
+      if (!names.length) candidates.append(element("span", "None selected", "flow-caption"));
+      destination.append(candidates);
+      if (edit) condition.append(edit.judgeControl());
+    } else if (edit) {
+      const off = path("Rule miss", "Decision model off", "Unmatched requests skip this step.", null);
+      off.condition.append(edit.judgeControl());
+    }
+    if (!shadow) terminal();
+    graph.append(element("p", "Configured topology · not a live request decision. Health is a status snapshot; grants, request fit and backend availability still matter.", "flow-footnote"));
+    return { graph, highlight(outcome) {
+      const chosen = !outcome || !known ? null : shadow ? baseline : outcome.needsUserText ? null :
+        outcome.rule ? rulePaths.get(outcome.rule) : outcome.decision ? judgePath : baseline;
+      for (const row of branches.querySelectorAll(".flow-path")) {
+        row.classList.toggle("flow-preview-match", row === chosen);
+        if (row === chosen) row.setAttribute("aria-current", "step");
+        else row.removeAttribute("aria-current");
+      }
+    } };
   }
 
   function selectionMap(data, name, policy, projection, mode) {
@@ -1238,10 +1481,18 @@
       meta.append(element("span", `${mode} mode`, `badge ${mode}`), element("span", `Version ${value(projection.version)}`), element("span", `${number(count)} ${count === 1 ? "rule" : "rules"}`));
       identity.append(element("p", "Virtual alias", "policy-kicker"), element("h3", name), meta);
       header.append(identity);
-      if (draftTargets()) header.append(draftButton("Start replacement draft", (event) => openRoutingDraft(name, event.currentTarget)));
+      const authoringTargets = draftTargets();
+      if (authoringTargets) header.append(draftButton(
+        editableProjection(data, name, authoringTargets) ? "Edit visual draft" : "Start replacement draft",
+        (event) => openRoutingDraft(name, event.currentTarget)));
       item.append(header);
       const selection = selectionMap(data, name, policy, projection, mode);
-      item.append(selection.map);
+      const flow = routingFlow(data, name, policy, projection, mode);
+      const detailed = policyDisclosure(name, "selection", "Detailed selection order", "Rule table · decision candidates · default");
+      detailed.append(selection.map);
+      item.append(flow.graph, detailed);
+      const highlight = selection.highlight;
+      selection.highlight = (outcome) => { highlight(outcome); flow.highlight(outcome); };
       appendRoutingPreview(item, data, name, policy, selection);
 
       // Alias grants alone do not establish target or endpoint reachability.

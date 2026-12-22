@@ -28,18 +28,70 @@ try {
   assert.equal(await page.evaluate(() => document.cookie.includes("soulsteads_router_dashboard")), false);
 
   const status = `${origin}/dashboard/status`;
+  const activePolicyCard = page.locator(".routing-policy").filter({has: page.getByRole("heading", {name: "smart-chat", exact: true})});
+  await activePolicyCard.getByText("Detailed selection order", {exact: true}).click();
   const map = page.getByRole("list", { name: "Selection order for smart-chat" });
   assert.deepEqual(await map.getByRole("heading", { level: 4 }).allTextContents(), ["Ordered rules", "Local decision model", "Default target"]);
+  // A policy containing withheld match text cannot be silently copied.
+  await activePolicyCard.getByRole("button", {name: "Start replacement draft"}).click();
+  const replacement = page.getByRole("region", {name: "Routing policy draft"});
+  assert.match(await replacement.innerText(), /Current rules and private guidance are not copied/);
+  assert.equal(await replacement.getByRole("group", {name: "Rule 1", exact: true}).count(), 0);
+  await replacement.getByRole("button", {name: "Discard draft"}).click();
+
+  // Exercise lossless hydration using a synthetic observational status
+  // response. Leave the real server policy intact and never validate this
+  // synthetic projection against production data.
+  await page.route(status, async route => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    const p = snapshot.routing_policies["smart-chat"].projection;
+    p.rules = [{id: "visual-only", target: "smart-small", when: {
+      user_text: null, credential_classes: ["test"], endpoints: ["chat"], stream: false,
+      tools: false, image: null, min_input_bytes: 0, max_input_bytes: 1000
+    }}];
+    p.decision_model = null;
+    p.decision_targets = [];
+    p.decision_timeout_seconds = 10;
+    p.decision_prompt_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    p.default_target = "local-chat";
+    await route.fulfill({response, json: snapshot});
+  }, {times: 1});
+  await page.getByRole("button", {name: "Refresh"}).click();
+  await activePolicyCard.getByRole("button", {name: "Edit visual draft"}).click();
+  const copied = page.getByRole("region", {name: "Routing policy draft"});
+  assert.match(await copied.innerText(), /Draft copied from the current visible configuration/);
+  const copiedRule = copied.getByRole("group", {name: "Rule 1", exact: true});
+  assert.equal(await copiedRule.getByLabel("Rule ID").inputValue(), "visual-only");
+  assert.equal(await copiedRule.getByLabel("Target", {exact: true}).inputValue(), "smart-small");
+  assert.equal(await copiedRule.getByLabel("Endpoint").inputValue(), "chat");
+  assert.equal(await copiedRule.getByLabel("Minimum request bytes").inputValue(), "0");
+  assert.equal(await copiedRule.getByLabel("Tools").inputValue(), "false");
+  await page.route(status, async route => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    snapshot.routing_policies["smart-chat"].policy_sha256 = "c".repeat(64);
+    snapshot.audit.policy_sha256 = "d".repeat(64);
+    await route.fulfill({response, json: snapshot});
+  }, {times: 1});
+  await page.getByRole("button", {name: "Refresh"}).click();
+  await copied.getByText(/This policy changed after you copied it/).waitFor();
+  assert.equal(await copied.getByRole("button", {name: "Validate draft"}).isDisabled(), true);
+  await copied.getByRole("button", {name: "Discard draft"}).click();
+  await page.getByRole("button", {name: "Refresh"}).click();
+  await activePolicyCard.getByRole("button", {name: "Start replacement draft"}).waitFor();
+
   await page.getByRole("button", { name: "New routing policy draft" }).click();
   const draft = page.getByRole("region", { name: "Routing policy draft" });
   await draft.getByLabel("Virtual alias").fill("smart-chat");
-  await draft.getByLabel("Default target").selectOption("local-chat");
+  await draft.getByLabel("Visual default target", {exact:true}).selectOption("local-chat");
+  assert.equal(await draft.getByLabel("Default target", {exact:true}).inputValue(), "local-chat");
   await draft.getByRole("button", { name: "Validate draft" }).click();
   await draft.getByText(/already exists.*replacement draft/i).waitFor();
   assert.equal(await draft.getByRole("button", { name: "Download YAML" }).isVisible(), false);
   assert.equal(await draft.getByLabel("Validated config fragment").isVisible(), false);
   await draft.getByLabel("Virtual alias").fill("draft-policy");
-  await draft.getByLabel("Default target").selectOption("local-chat");
+  await draft.getByLabel("Default target", {exact:true}).selectOption("local-chat");
   await draft.getByRole("button", { name: "Add rule" }).click();
   const first = draft.getByRole("group", { name: "Rule 1", exact: true });
   await first.getByLabel("Rule ID").fill("tools");
@@ -50,7 +102,19 @@ try {
   await second.getByLabel("Rule ID").fill("simple");
   await second.getByLabel("Target", { exact: true }).selectOption("smart-small");
   await second.getByLabel("Tools").selectOption("false");
-  await second.getByRole("button", { name: "Move rule up" }).click();
+  const visual = draft.getByRole("region", { name: "Visual routing editor" });
+  await visual.getByLabel("Visual target for rule 2").selectOption("smart-large");
+  assert.equal(await second.getByLabel("Target", { exact: true }).inputValue(), "smart-large");
+  await visual.getByLabel("Visual target for rule 2").selectOption("smart-small");
+  assert.equal(await second.getByLabel("Target", { exact: true }).inputValue(), "smart-small");
+  await visual.getByRole("group", { name: "Visual rule 2 controls" }).getByRole("button", { name: "Earlier" }).click();
+  assert.match(await visual.innerText(), /Rule 1[\s\S]*simple[\s\S]*smart-small[\s\S]*Rule 2[\s\S]*tools[\s\S]*smart-large/);
+  assert.equal(await draft.getByRole("group", { name: "Rule 1", exact: true }).getByLabel("Rule ID").inputValue(), "simple");
+  // Add/remove controls change the same draft, without a separate policy writer.
+  await visual.getByRole("button", { name: "Add route rule" }).click();
+  await draft.getByRole("group", { name: "Rule 3", exact: true }).getByLabel("Rule ID").fill("temporary");
+  await visual.getByRole("group", { name: "Visual rule 3 controls" }).getByRole("button", { name: "Remove rule" }).click();
+  assert.equal(await draft.getByRole("group", { name: "Rule 3", exact: true }).count(), 0);
   await draft.getByLabel("Use local decision model").check();
   const judge = draft.getByLabel("Decision model", { exact: true });
   assert.equal(await judge.getByRole("option", { name: /fixture-cloud/ }).count(), 0, "the judge cannot be a cloud alias");
@@ -78,7 +142,7 @@ try {
   assert.equal(exported.decision_model, "local-chat");
   assert.deepEqual([...exported.decision_targets].sort(), ["fixture-cloud", "smart-small"]);
   assert.equal(exported.decision_prompt, "Prefer local for straightforward tasks.\nPreserve line breaks.");
-  assert.deepEqual(exported.rules.map(({ id, when }) => [id, when.tools]), [["simple", false], ["tools", true]]);
+  assert.deepEqual(exported.rules.map(({ id, when, target }) => [id, when.tools, target]), [["simple", false, "smart-small"], ["tools", true, "smart-large"]]);
   const download = page.waitForEvent("download");
   await draft.getByRole("button", { name: "Download YAML" }).click();
   await (await download).saveAs("verified-draft.yaml");
