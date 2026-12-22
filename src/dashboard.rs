@@ -55,9 +55,14 @@ pub(super) fn legacy_routes<S: Clone + Send + Sync + 'static>(
         .route("/assets/dashboard.js", get(javascript))
 }
 
-pub(super) fn account_page() -> Response {
+pub(super) fn account_page(first_endpoint: bool) -> Response {
+    let body = if first_endpoint {
+        "<body data-operator-session data-first-endpoint"
+    } else {
+        "<body data-operator-session"
+    };
     asset(
-        DASHBOARD_HTML.replacen("<body", "<body data-operator-session", 1),
+        DASHBOARD_HTML.replacen("<body", body, 1),
         "text/html; charset=utf-8",
     )
 }
@@ -98,7 +103,7 @@ mod tests {
 
     #[tokio::test]
     async fn product_tile_serves_the_same_local_image_used_by_both_views() {
-        for response in [account_page(), login_page(true), login_page(false)] {
+        for response in [account_page(false), account_page(true), login_page(true), login_page(false)] {
             let html = axum::body::to_bytes(response.into_body(), 128 * 1024)
                 .await
                 .unwrap();

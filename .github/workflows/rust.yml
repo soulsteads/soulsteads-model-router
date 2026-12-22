@@ -31,6 +31,7 @@ jobs:
     - run: cargo test --locked
     - run: python3 -B tests/service_install_validation.py --binary target/debug/soulsteads-router
     - run: python3 -B tests/dashboard_http.py
+    - run: python3 -B tests/first_endpoint_setup.py
     - run: python3 -B tests/operator_key_onboarding.py target/debug/soulsteads-router
     - run: python3 -B tests/audio_http.py
 
@@ -70,6 +71,7 @@ jobs:
         node "$browser_dir/node_modules/playwright/cli.js" install --with-deps --only-shell chromium
         python3 -B tests/dashboard_http.py --browser
         python3 -B tests/operator_key_onboarding.py target/debug/soulsteads-router --browser
+        python3 -B tests/first_endpoint_setup.py
     - name: Audio HTTP integration
       run: python3 -B tests/audio_http.py
     - name: Run tests

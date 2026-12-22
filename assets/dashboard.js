@@ -1491,6 +1491,58 @@
     }
   }
 
+  function setupFirstEndpoint() {
+    const panel = byId("first-endpoint");
+    const endpointForm = byId("first-endpoint-form");
+    const message = byId("first-endpoint-status");
+    const submit = byId("first-endpoint-submit");
+    const path = "/dashboard/first-endpoint";
+    const options = { credentials: "same-origin", cache: "no-store", redirect: "error" };
+    panel.hidden = false;
+    message.textContent = "Checking endpoint setup…";
+    endpointForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      submit.disabled = true;
+      message.textContent = "Saving endpoint…";
+      const data = Object.fromEntries(new FormData(endpointForm));
+      data.context_limit = Number(data.context_limit);
+      try {
+        const response = await fetch(path, {
+          ...options, method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(data),
+        });
+        if (response.status === 201 || response.status === 409) {
+          endpointForm.hidden = true;
+          message.textContent = "Endpoint saved. Stop Router with Ctrl+C, then repeat your setup start command to activate it.";
+          return;
+        }
+        const result = await response.json();
+        message.textContent = typeof result.error === "string" ? result.error : "Could not save endpoint.";
+      } catch {
+        message.textContent = "Could not confirm the save. Reload this page to check whether the endpoint was saved.";
+      } finally {
+        submit.disabled = false;
+      }
+    });
+    void (async () => {
+      try {
+        const response = await fetch(path, options);
+        if (!response.ok) throw new Error("Setup status unavailable");
+        const { saved, active } = await response.json();
+        if (saved) {
+          message.textContent = active ? "The endpoint is configured. Check route health below."
+            : "Endpoint saved. Stop Router with Ctrl+C, then repeat your setup start command to activate it.";
+        } else {
+          message.textContent = "Enter the address and exact model ID of your running server.";
+          endpointForm.hidden = false;
+        }
+      } catch {
+        message.textContent = "Could not check endpoint setup. Reload the page and sign in again if needed.";
+      }
+    })();
+  }
+
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     const candidate = keyInput.value;
@@ -1550,6 +1602,7 @@
     byId("access-heading").nextElementSibling.textContent = "Signed in to the local operator console.";
     signoutButton.disabled = false;
     void loadStatus();
+    if (document.body.hasAttribute("data-first-endpoint")) setupFirstEndpoint();
     window.addEventListener("pageshow", (event) => {
       if (event.persisted) window.location.reload();
     });

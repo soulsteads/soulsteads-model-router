@@ -38,6 +38,7 @@ mod reload;
 
 struct Console {
     routing_review: Option<Mutex<Option<reload::Review>>>,
+    first_endpoint_dir: Option<PathBuf>,
     manager_origin: Option<String>,
     launches: Mutex<HashMap<[u8; 32], Instant>>,
     mode: AuthMode,
@@ -162,7 +163,7 @@ async fn browser_boundary(State(console): State<Shared>, request: Request, next:
 
 async fn page(State(console): State<Shared>, headers: HeaderMap) -> Response {
     if console.signed_in(&headers) {
-        return dashboard::account_page();
+        return dashboard::account_page(console.first_endpoint_dir.is_some());
     }
     dashboard::login_page(console.needs_setup.load(Ordering::Acquire))
 }
@@ -437,11 +438,72 @@ fn launch_directory(dir: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
+fn setup_session(console: &Console, headers: &HeaderMap) -> Option<[u8; 32]> {
+    (!headers.contains_key(header::AUTHORIZATION) && console.signed_in(headers))
+        .then(|| cookie_digest(headers))
+        .flatten()
+}
+
+async fn first_endpoint_status(State(console): State<Shared>, headers: HeaderMap) -> Response {
+    let Some(dir) = console.first_endpoint_dir.clone() else {
+        return problem(StatusCode::NOT_FOUND, "Endpoint setup is disabled.");
+    };
+    if setup_session(&console, &headers).is_none() {
+        return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.");
+    }
+    match tokio::task::spawn_blocking(move || crate::first_endpoint::status(&dir)).await {
+        Ok(Ok(saved)) => {
+            let active = !console.app.current().policy.config.routes.is_empty();
+            Json(json!({"saved": saved, "active": active})).into_response()
+        }
+        _ => unavailable(),
+    }
+}
+
+async fn save_first_endpoint(
+    State(console): State<Shared>,
+    headers: HeaderMap,
+    Json(endpoint): Json<crate::first_endpoint::FirstEndpoint>,
+) -> Response {
+    let Some(dir) = console.first_endpoint_dir.clone() else {
+        return problem(StatusCode::NOT_FOUND, "Endpoint setup is disabled.");
+    };
+    let Some(session) = setup_session(&console, &headers) else {
+        return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.");
+    };
+    let saved = tokio::task::spawn_blocking(move || {
+        // Keep session revocation and file publication ordered.
+        let sessions = console.sessions.lock().map_err(|_| io::Error::other("session state unavailable"))?;
+        if !sessions.get(&session).is_some_and(|deadline| *deadline > Instant::now()) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Expired session"));
+        }
+        crate::first_endpoint::save(&dir, &endpoint)
+    }).await;
+    match saved {
+        Ok(Ok(())) => (StatusCode::CREATED, Json(json!({"saved":true,"restart_required":true}))).into_response(),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::AlreadyExists => problem(
+            StatusCode::CONFLICT, "The first endpoint is already saved; restart Router to load it.",
+        ),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => problem(
+            StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.",
+        ),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => problem(
+            StatusCode::BAD_REQUEST, "Check the alias, model, context limit, and numeric loopback or Tailnet URL ending in /v1.",
+        ),
+        _ => unavailable(),
+    }
+}
+
 pub(super) async fn from_env(
     app: Arc<AppState>,
+    first_endpoint_dir: Option<PathBuf>,
 ) -> super::dashboard_accounts::Result<Option<Enabled>> {
-    let port = env::var_os("SOULSTEADS_ROUTER_DASHBOARD_PORT");
-    let dir = env::var_os("SOULSTEADS_ROUTER_DASHBOARD_STATE_DIR");
+    let (port, dir) = if let Some(root) = &first_endpoint_dir {
+        (Some(crate::first_endpoint::DASHBOARD_PORT.to_string().into()),
+            Some(root.join("dashboard").into_os_string()))
+    } else {
+        (env::var_os("SOULSTEADS_ROUTER_DASHBOARD_PORT"), env::var_os("SOULSTEADS_ROUTER_DASHBOARD_STATE_DIR"))
+    };
     let (port, dir) = match (port, dir) {
         (None, None) => return Ok(None),
         (Some(port), Some(dir)) => (port, PathBuf::from(dir)),
@@ -465,7 +527,11 @@ pub(super) async fn from_env(
             io::Error::other("dashboard state requires a dedicated absolute directory").into(),
         );
     }
-    let (authority, origin) = console_origin(port)?;
+    let (authority, origin) = if first_endpoint_dir.is_some() {
+        (format!("127.0.0.1:{port}"), format!("http://127.0.0.1:{port}"))
+    } else {
+        console_origin(port)?
+    };
     let mode = match env::var("SOULSTEADS_ROUTER_DASHBOARD_AUTH").as_deref() {
         Ok("key") => AuthMode::Key,
         Ok("password") => AuthMode::Password,
@@ -476,17 +542,17 @@ pub(super) async fn from_env(
             );
         }
     };
-    let manager_origin = match env::var("SOULSTEADS_ROUTER_DASHBOARD_MANAGER_ORIGIN") {
+    let manager_origin = if first_endpoint_dir.is_some() { None } else { match env::var("SOULSTEADS_ROUTER_DASHBOARD_MANAGER_ORIGIN") {
         Ok(value) if mode.key() && loopback_origin(&origin) && loopback_origin(&value)
             && value != origin => Some(value),
         Err(env::VarError::NotPresent) => None,
         _ => return Err(io::Error::other("Manager launch requires key login and a different canonical http://127.0.0.1:PORT console origin").into()),
-    };
-    let routing_review = match env::var("SOULSTEADS_ROUTER_DASHBOARD_ROUTING_RELOAD").as_deref() {
+    }};
+    let routing_review = if first_endpoint_dir.is_some() { None } else { match env::var("SOULSTEADS_ROUTER_DASHBOARD_ROUTING_RELOAD").as_deref() {
         Ok("1") => Some(Mutex::new(None)),
         Ok("0") | Err(env::VarError::NotPresent) => None,
         _ => return Err(io::Error::other("set dashboard routing reload to 0 or 1").into()),
-    };
+    }};
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let listener = TcpListener::bind(address).await?;
     if manager_origin.is_some() {
@@ -496,6 +562,7 @@ pub(super) async fn from_env(
     let needs_setup = AtomicBool::new(accounts.needs_setup()?);
     let console = Arc::new(Console {
         routing_review,
+        first_endpoint_dir,
         manager_origin,
         launches: Mutex::new(HashMap::new()),
         app,
@@ -531,6 +598,7 @@ pub(super) async fn from_env(
         .route("/dashboard/login", post(login))
         .route("/dashboard/logout", post(logout))
         .route("/dashboard/status", get(router_status))
+        .route("/dashboard/first-endpoint", get(first_endpoint_status).post(save_first_endpoint))
         .route("/dashboard/routing/reload", post(reload::handle))
         .route("/favicon.svg", get(dashboard::favicon))
         .route("/favicon.png", get(dashboard::product_tile))
