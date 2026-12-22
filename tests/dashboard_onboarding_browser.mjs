@@ -14,6 +14,18 @@ try {
   const errors = [];
   page.on("pageerror", (error) => errors.push(String(error)));
   await page.goto(`${origin}/dashboard`);
+  await page.locator("#operator-form fieldset:enabled").waitFor();
+  for (const width of [1440, 375]) {
+    await page.setViewportSize({ width, height: 900 });
+    const card = await page.locator(".operator-card").boundingBox();
+    assert.ok(card, "operator setup card is visible");
+    assert.deepEqual({
+      centered: Math.abs(card.x + card.width / 2 - width / 2) <= 1,
+      wideEnough: card.width >= Math.min(width - 40, 400),
+      staleJavaScriptWarning: await page.getByText("JavaScript is required to sign in.", { exact: true }).isVisible(),
+    }, { centered: true, wideEnough: true, staleJavaScriptWarning: false }, `operator setup at ${width}px`);
+  }
+  await page.setViewportSize({ width: 375, height: 800 });
   await page.getByRole("heading", { name: "Create the operator account" }).waitFor();
   await page.getByLabel("One-time setup code").fill(fixture.code);
   await page.getByLabel("Sign-in method").selectOption("password");

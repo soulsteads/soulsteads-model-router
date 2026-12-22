@@ -47,6 +47,7 @@
     method.value = modes.key ? "key" : "password";
     update();
     fields.disabled = false;
+    notice.textContent = "";
   } catch {
     notice.textContent = "Could not load the sign-in options. Reload to try again.";
     return;

@@ -216,7 +216,7 @@ dt { color: var(--muted); } dd { margin: 0; font-weight: 700; text-align: right;
 }
 
 /* Shared workspace layout: dark navigation rail, light content surfaces. */
-body { display: grid; grid-template-columns: 14.625rem minmax(0, 1fr); min-height: 100vh; }
+.operator-dashboard { display: grid; grid-template-columns: 14.625rem minmax(0, 1fr); min-height: 100vh; }
 .sidebar { position: sticky; top: 0; height: 100vh; overflow: auto; padding: 1rem .8rem; background: var(--rail); color: var(--rail-text); }
 .sidebar a { text-decoration: none; }
 .sidebar-brand { display: flex; align-items: center; gap: .7rem; padding: .45rem .55rem 1.15rem; color: white; line-height: 1.25; }
@@ -247,7 +247,7 @@ body { display: grid; grid-template-columns: 14.625rem minmax(0, 1fr); min-heigh
   .details-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 760px) {
-  body { grid-template-columns: minmax(0, 1fr); }
+  .operator-dashboard { grid-template-columns: minmax(0, 1fr); }
   .sidebar { position: static; height: auto; padding: .5rem .7rem .8rem; }
   .sidebar-brand { padding-bottom: .55rem; }
   #operator-nav { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .55rem; }
