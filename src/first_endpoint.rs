@@ -83,7 +83,8 @@ fn open_child(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
             dir.as_raw_fd(),
             name.as_ptr(),
             flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::mode_t,
+            // openat is variadic: Darwin's 16-bit mode_t must be promoted.
+            0o600 as libc::c_uint,
         )
     };
     if fd < 0 {
