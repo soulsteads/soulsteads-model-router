@@ -160,7 +160,7 @@ input, select, textarea { color: var(--text); background: var(--surface); border
           <button id="new-routing-draft" type="button" hidden>New routing policy draft</button>
         </div>
       </div>
-      <p class="section-note">Follow configured paths from the virtual alias to its targets. These are not live request decisions: credentials, session pins, request fit and backend availability still matter. See <a href="#alias-heading">Model aliases &amp; endpoints</a> for the backend addresses.</p>
+      <p class="section-note">Follow each path from a request through ordered rules, the decision model or default, and into its configured model routes. Signed-in operators can edit a visual draft, validate it, and export the policy before staging it. These are not live request decisions: credentials, session pins, request fit and backend availability still matter. See <a href="#alias-heading">Model aliases &amp; endpoints</a> for the backend addresses.</p>
       <div id="routing-draft"></div>
       <div id="reload-host"></div>
       <div id="routing-policies" class="list" aria-live="polite"></div>

@@ -46,7 +46,17 @@ try {
   await live.locator("#operator-key").fill(operatorKey);
   await live.locator("#connect-button").click();
   await assertStatus(live, "Connected");
+  const livePolicy = live.locator(".routing-policy").filter({has: live.getByRole("heading", {name: "smart-chat", exact: true})});
+  await livePolicy.getByText("Detailed selection order", {exact: true}).click();
   const selectionMap = live.getByRole("list", { name: "Selection order for smart-chat" });
+  const liveFlow = live.getByRole("region", { name: "Routing flow for smart-chat" });
+  // Chromium includes the flow labels' CSS text-transform in innerText.
+  assert.match(await liveFlow.innerText(), /Incoming request[\s\S]*smart-chat[\s\S]*Rule 1[\s\S]*large-tools[\s\S]*smart-large[\s\S]*local \(serving\)/i);
+  assert.match(await liveFlow.innerText(), /Local decision model[\s\S]*Decision candidates[\s\S]*fixture-cloud/i);
+  assert.match(await liveFlow.innerText(), /Unused default[\s\S]*Not a fallback after a judge failure/);
+  assert.equal(await liveFlow.getByRole("button").count(), 0, "observational graph is read-only");
+  assert.equal(await liveFlow.locator('[aria-current="step"]').count(), 0);
+
   assert.deepEqual(await selectionMap.getByRole("heading", { level: 4 }).allTextContents(), ["Ordered rules", "Local decision model", "Default target"]);
   assert.match(await selectionMap.innerText(), /A failed decision never uses the default/);
   assert.match(await selectionMap.innerText(), /Cloud candidates\s+fixture-cloud/);
@@ -58,7 +68,6 @@ try {
   const [rulesBounds, judgeBounds] = await selectionMap.getByRole("listitem").evaluateAll((items) =>
     items.slice(0, 2).map((node) => ({ left: node.getBoundingClientRect().left, top: node.getBoundingClientRect().top })));
   assert.ok(judgeBounds.left > rulesBounds.left && judgeBounds.top === rulesBounds.top, "desktop decision path sits alongside the rules");
-  const livePolicy = live.locator(".routing-policy").filter({ has: selectionMap });
   assert.equal(await livePolicy.getByLabel(/Input size in bytes/).isVisible(), false);
   assert.equal(await selectionMap.locator('[aria-current="step"]').count(), 0, "closed preview does not imply a selected route");
   await livePolicy.getByText("Preview a request", { exact: true }).click();
@@ -66,8 +75,10 @@ try {
   await livePolicy.getByLabel(/Credential class for smart-chat simulation/).selectOption("test");
   await livePolicy.getByLabel(/Tools for smart-chat simulation/).check();
   assert.match(await selectionMap.locator('[aria-current="step"]').innerText(), /large-tools/);
+  assert.match(await liveFlow.locator('[aria-current="step"]').innerText(), /large-tools/);
   await livePolicy.getByLabel(/Credential class for smart-chat simulation/).selectOption("");
   assert.equal(await selectionMap.locator('[aria-current="step"]').count(), 0, "an indeterminate text match must not highlight a path");
+  assert.equal(await liveFlow.locator('[aria-current="step"]').count(), 0);
   assert.equal(await livePolicy.getByRole("table", { name: "Policy alias grants" }).isVisible(), false);
   assert.equal(await live.getByRole("button", { name: "New routing policy draft" }).isVisible(), false);
   const search = live.getByRole("searchbox", { name: "Search aliases" });
@@ -245,6 +256,7 @@ try {
   assert.match(await aliasCatalog.innerText(), /Proxy endpoint\s+Unavailable[\s\S]*Physical route\s+missing-physical[\s\S]*Physical endpoint\s+Unavailable/);
   assert.doesNotMatch(await aliasCatalog.innerText(), /fixture-hidden-value/);
   await mapSearch.clear();
+  for (const disclosure of await page.getByText("Detailed selection order", {exact: true}).all()) await disclosure.click();
   const routingText = await page.locator("#routing-policies").innerText();
   assert.match(routingText, /fixture-routing-alias[\s\S]*active mode[\s\S]*version fixture-1/i);
   assert.match(routingText, /#2\s+route-large[\s\S]*class: fixture-class[\s\S]*tools required[\s\S]*target-large/);
@@ -254,6 +266,11 @@ try {
   assert.doesNotMatch(routingText, /Reachable endpoints|no reachable enabled endpoints/i);
   assert.doesNotMatch(routingText, /fixture-credential|other-credential|fixture-policy-sha/);
   assert.doesNotMatch(routingText, /0123456789abcdef0123456789abcdef/);
+  const shadowFlow = page.getByRole("region", { name: "Routing flow for fixture-shadow" });
+  assert.match(await shadowFlow.innerText(), /Shadow baseline[\s\S]*All requests use this target[\s\S]*Advisory rule 1[\s\S]*Never changes serving target/i);
+  const stackedPath = shadowFlow.locator(".flow-path").first();
+  const [firstTop, lastTop] = await stackedPath.locator(".flow-condition, .flow-destination").evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().top));
+  assert.ok(firstTop < lastTop, "flow branches stack at phone width");
   const shadowMap = page.getByRole("list", { name: "Selection order for fixture-shadow" });
   assert.deepEqual(await shadowMap.getByRole("heading", { level: 4 }).allTextContents(), ["Default target", "Ordered rules", "Local decision model"]);
   assert.match(await shadowMap.innerText(), /Never invoked in shadow mode/);
@@ -343,7 +360,8 @@ try {
   assert.doesNotMatch(await shadow.innerText(), /alpha-healthy|decision model/);
   await page.getByLabel(/Image for fixture-shadow simulation/i).check();
   assert.match(await shadow.innerText(), /Configured shadow default: target-small[\s\S]*Advisory match indeterminate: text-first → target-large/);
-  assert.match(await shadowCard.locator('[aria-current="step"]').innerText(), /Default target[\s\S]*target-small/);
+  assert.match(await shadowMap.locator('[aria-current="step"]').innerText(), /Default target[\s\S]*target-small/);
+  assert.match(await shadowFlow.locator('[aria-current="step"]').innerText(), /Shadow baseline[\s\S]*target-small/);
   assert.equal(await page.locator("#route-result-count").getAttribute("aria-live"), "polite");
   assert.equal(await page.getByLabel("Eligibility").getAttribute("id"), "route-eligibility-filter");
   await page.locator("#route-filter").focus();
