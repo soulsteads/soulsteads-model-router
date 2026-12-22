@@ -46,7 +46,9 @@ The visual editor makes it easy to see which requests go to which models, reorde
 
 ## Before you start
 
-Start with an existing model server and use the [setup guide](docs/SETUP.md) on a trusted network or loopback. Do not expose the router directly to the internet.
+The published package requires an existing model server to configure a route.
+Current source builds can start an empty Router and connect a model server
+later. Use a trusted network or loopback; do not expose Router directly to the internet.
 
 <a name="try-it"></a>
 
@@ -56,13 +58,19 @@ Start with an existing model server and use the [setup guide](docs/SETUP.md) on 
 (set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-model-router/main/scripts/install-release.sh | bash)
 ```
 
-This installs just the published Router package, without a checkout or Rust.
-Keep using your own model server and [configure your first real route](docs/SETUP.md).
+This installs the published **v0.4.0 CLI**, without a checkout or Rust; it
+does not start a service. If you already have a model server, follow the
+[release quickstart](docs/SETUP.md#quickstart-with-a-release-binary) to
+configure your first real route.
 [Homebrew and other packages](https://github.com/soulsteads/soulsteads/blob/main/docs/HOMEBREW.md) are also available.
 
 <a name="ask-your-agent"></a><a name="set-it-up-yourself"></a>
 
-Builds with the new `setup` command can [connect a first model server from the console or CLI](docs/FIRST-RUN.md). This feature is not in v0.4.0.
+**No model server yet?** Empty-start onboarding is available in a current
+source build, not in v0.4.0. Follow [Connect your first model server](docs/FIRST-RUN.md)
+to build Router, run `soulsteads-router setup init DIR` and open the local
+console without a configured endpoint. You can register a model server
+when it is ready; until then Router cannot serve inference.
 
 ## Guides
 

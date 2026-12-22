@@ -1,16 +1,28 @@
 # Connect your first model server
 
-This guide requires a build with `soulsteads-router setup`. For v0.4.0, use the
-[release quickstart](SETUP.md#quickstart-with-a-release-binary) instead. Router
-does not download or run models; start your model server separately.
+This guide requires a build with `soulsteads-router setup`. The published
+Bash installer currently pins v0.4.0, which does not have this command.
+If you already run a model server, use the
+[release quickstart](SETUP.md#quickstart-with-a-release-binary) instead.
+
+To start with an empty model catalog today, [build Router from its current
+source checkout](SETUP.md#1-build), then use the compiled binary:
+
+```bash
+export PATH="$PWD/target/release:$PATH"
+soulsteads-router setup --help
+```
+
+Router does not download or run models. You can open its console now, but
+inference only works after you register and start a compatible model server.
 
 ## Create a normal Router config
 
-The [installer](../README.md#install-model-router) installs the binary only.
-With a build that supports `setup`, run:
+The [published installer](../README.md#install-model-router) installs the
+binary only, and the current pinned release cannot initialize an empty Router.
+With the source build on PATH as described above, run:
 
 ```bash
-export PATH="$HOME/.local/bin:$PATH"
 config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
 state="$config_home/soulsteads-router"
 mkdir -p -- "$config_home"

@@ -161,5 +161,7 @@ case ":$PATH:" in
   *":$bin_dir:"*) ;;
   *) printf 'For this terminal: export PATH=%q:"$PATH"\n' "$bin_dir";;
 esac
-printf 'No service was started. Next: %s\n' "$setup"
+printf 'No service was started. The pinned %s does not include empty-start setup.\n' "$tag"
+printf 'With an existing model server, follow the release quickstart: %s#quickstart-with-a-release-binary\n' "$setup"
+printf 'To start without endpoints, use a current source build: %s/blob/main/docs/FIRST-RUN.md\n' "$base"
 }

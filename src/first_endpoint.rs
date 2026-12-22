@@ -311,6 +311,11 @@ fn init(path: &Path) -> io::Result<()> {
 
 pub(super) fn run(args: &[String]) -> io::Result<()> {
     match args {
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("Usage: soulsteads-router setup init DIR | setup add-endpoint DIR ALIAS BASE_URL MODEL CONTEXT");
+            println!("Initialize an empty private Router config, then connect a running model server when ready.");
+            Ok(())
+        }
         [command, dir] if command == "init" => init(Path::new(dir)),
         [command, dir, alias, base_url, model, context_limit] if command == "add-endpoint" => {
             save(

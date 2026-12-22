@@ -108,6 +108,8 @@ class ReleaseAssets(unittest.TestCase):
         self.assertNotIn("contents: write", workflow)
         self.assertNotIn("release upload", workflow)
         self.assertIn("verify-published", workflow)
+        self.assertIn('tests/first_endpoint_setup.py "$binary"', workflow)
+        self.assertIn('"$binary" setup --help', workflow)
         builder = (ROOT / "scripts/build-release-bundle.sh").read_text()
         self.assertIn("--bin soulsteads-router", builder)
         self.assertIn("tests/service_install_validation.py --binary", builder)
