@@ -444,7 +444,7 @@ mod tests {
         let config = config_home.join("soulsteads-router/config.yaml");
         let account = Account {
             name: "router".into(),
-            home: PathBuf::from("/home/router $cash%"),
+            home: PathBuf::from("/var/lib/router-home $cash%"),
         };
 
         let user = unit_text(executable, &config, Scope::User, None, config_home).unwrap();
@@ -466,7 +466,7 @@ mod tests {
         )
         .unwrap();
         assert!(system.contains("User=router"));
-        assert!(system.contains("Environment=\"HOME=/home/router $cash%%\""));
+        assert!(system.contains("Environment=\"HOME=/var/lib/router-home $cash%%\""));
         assert!(system.contains("ReadWritePaths=\"/var/lib/router $cash%%/soulsteads-router\""));
         assert!(system.contains("ProtectSystem=strict"));
         assert!(system.contains("ProtectHome=read-only"));
