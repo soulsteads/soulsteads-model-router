@@ -28,7 +28,6 @@ struct Account {
 struct Install {
     scope: Scope,
     run_as: Option<String>,
-    setup_dir: Option<PathBuf>,
     dry_run: bool,
 }
 
@@ -51,11 +50,6 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let config = absolute_clean(&config_home.join("soulsteads-router/config.yaml"))?;
-    let setup_dir = install.setup_dir.as_deref().map(|dir| {
-        let (dir, config) = crate::first_endpoint::configuration(dir).map_err(|e| e.to_string())?;
-        crate::config::load_parsed(config)?;
-        Ok::<_, String>(dir)
-    }).transpose()?;
     let (directory, name, unit) = if cfg!(target_os = "macos") {
         if install.scope == Scope::System {
             return Err("macOS service install supports a per-user LaunchAgent; use --user".into());
@@ -65,7 +59,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         (
             directory,
             LAUNCHD_UNIT_NAME,
-            launchd_plist(&executable, &config, &config_home, setup_dir.as_deref())?,
+            launchd_plist(&executable, &config, &config_home)?,
         )
     } else {
         let directory = match install.scope {
@@ -81,7 +75,6 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 install.scope,
                 account.as_ref(),
                 &config_home,
-                setup_dir.as_deref(),
             )?,
         )
     };
@@ -105,11 +98,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 fn parse(args: &[String]) -> Result<Install, String> {
     if args.first().map(String::as_str) != Some("install") {
-        return Err("usage: soulsteads-router service install [--user|--system] [--run-as USER] [--setup-dir DIR] [--dry-run]".into());
+        return Err("usage: soulsteads-router service install [--user|--system] [--run-as USER] [--dry-run]".into());
     }
     let mut scope = Scope::User;
     let mut run_as = None;
-    let mut setup_dir = None;
     let mut dry_run = false;
     let mut scope_set = false;
     let mut index = 1;
@@ -139,27 +131,17 @@ fn parse(args: &[String]) -> Result<Install, String> {
                     return Err("--run-as may be supplied only once".into());
                 }
             }
-            "--setup-dir" if setup_dir.is_none() => {
-                index += 1;
-                let dir = args.get(index).filter(|value| !value.is_empty() && !value.starts_with('-'))
-                    .ok_or("--setup-dir requires a directory")?;
-                setup_dir = Some(PathBuf::from(dir));
-            }
             "--dry-run" if !dry_run => dry_run = true,
-            _ => return Err("usage: soulsteads-router service install [--user|--system] [--run-as USER] [--setup-dir DIR] [--dry-run]".into()),
+            _ => return Err("usage: soulsteads-router service install [--user|--system] [--run-as USER] [--dry-run]".into()),
         }
         index += 1;
     }
     if scope == Scope::User && run_as.is_some() {
         return Err("--run-as is only valid with --system".into());
     }
-    if scope == Scope::System && setup_dir.is_some() {
-        return Err("--setup-dir is only valid with a user service".into());
-    }
     Ok(Install {
         scope,
         run_as,
-        setup_dir,
         dry_run,
     })
 }
@@ -267,7 +249,6 @@ fn unit_text(
     scope: Scope,
     account: Option<&Account>,
     config_home: &Path,
-    setup_dir: Option<&Path>,
 ) -> Result<String, String> {
     let config_state = config
         .parent()
@@ -295,14 +276,10 @@ fn unit_text(
         ));
     }
     text.push_str(&format!("Environment={config_home_environment}\n"));
-    if let Some(dir) = setup_dir {
-        let dir = systemd_exec_quote(dir)?;
-        text.push_str(&format!("ExecStartPre={executable} setup check {dir}\n"));
-        text.push_str(&format!("ExecStart={executable} setup start {dir}\n"));
-    } else {
-        text.push_str(&format!("ExecStartPre={executable} --check-config {config}\n"));
-        text.push_str(&format!("ExecStart={executable} {config}\n"));
-    }
+    text.push_str(&format!(
+        "ExecStartPre={executable} --check-config {config}\n"
+    ));
+    text.push_str(&format!("ExecStart={executable} {config}\n"));
     if scope == Scope::System {
         text.push_str(&format!("ReadWritePaths={config_state}\n"));
     }
@@ -321,12 +298,7 @@ fn unit_text(
     Ok(text)
 }
 
-fn launchd_plist(
-    executable: &Path,
-    config: &Path,
-    config_home: &Path,
-    setup_dir: Option<&Path>,
-) -> Result<String, String> {
+fn launchd_plist(executable: &Path, config: &Path, config_home: &Path) -> Result<String, String> {
     fn xml_path(path: &Path) -> Result<String, String> {
         let path = path.to_str().ok_or("service paths must be valid UTF-8")?;
         if path
@@ -342,11 +314,7 @@ fn launchd_plist(
     }
 
     let executable = xml_path(executable)?;
-    let args = if let Some(dir) = setup_dir {
-        format!("<string>setup</string><string>start</string><string>{}</string>", xml_path(dir)?)
-    } else {
-        format!("<string>{}</string>", xml_path(config)?)
-    };
+    let config = xml_path(config)?;
     let config_home = xml_path(config_home)?;
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -355,7 +323,7 @@ fn launchd_plist(
 <dict>
   <key>Label</key><string>org.soulsteads.router</string>
   <key>ProgramArguments</key>
-  <array><string>{executable}</string>{args}</array>
+  <array><string>{executable}</string><string>{config}</string></array>
   <key>EnvironmentVariables</key>
   <dict><key>XDG_CONFIG_HOME</key><string>{config_home}</string></dict>
   <key>Umask</key><integer>63</integer>
@@ -479,7 +447,7 @@ mod tests {
             home: PathBuf::from("/home/router $cash%"),
         };
 
-        let user = unit_text(executable, &config, Scope::User, None, config_home, None).unwrap();
+        let user = unit_text(executable, &config, Scope::User, None, config_home).unwrap();
         assert!(user.contains("Environment=\"XDG_CONFIG_HOME=/var/lib/router $cash%%\""));
         assert!(user.contains("ExecStart=\"/opt/router $$cash%%/soulsteads-router\" \"/var/lib/router $$cash%%/soulsteads-router/config.yaml\""));
         assert!(user.contains("RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX"));
@@ -495,7 +463,6 @@ mod tests {
             Scope::System,
             Some(&account),
             config_home,
-            None,
         )
         .unwrap();
         assert!(system.contains("User=router"));
@@ -505,22 +472,6 @@ mod tests {
         assert!(system.contains("ProtectHome=read-only"));
         assert!(system.contains("PrivateTmp=yes"));
         assert!(system.contains("WantedBy=multi-user.target"));
-    }
-
-    #[test]
-    fn managed_setup_uses_the_same_state_in_both_user_services() {
-        let bin = Path::new("/opt/router/bin");
-        let config = Path::new("/home/user/.config/soulsteads-router/config.yaml");
-        let config_home = Path::new("/home/user/.config");
-        let state = Path::new("/home/user/router & local");
-        let unit = unit_text(bin, config, Scope::User, None, config_home, Some(state)).unwrap();
-        assert!(unit.contains("setup check \"/home/user/router & local\""));
-        assert!(unit.contains("setup start \"/home/user/router & local\""));
-        assert!(!unit.contains("--check-config"));
-        let plist = launchd_plist(bin, config, config_home, Some(state)).unwrap();
-        assert!(plist.contains("<string>setup</string><string>start</string><string>/home/user/router &amp; local</string>"));
-        let arguments = ["install", "--system", "--run-as", "router", "--setup-dir", "/state"];
-        assert!(parse(&arguments.map(str::to_owned)).is_err());
     }
 
     #[test]

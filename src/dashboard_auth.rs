@@ -38,7 +38,7 @@ mod reload;
 
 struct Console {
     routing_review: Option<Mutex<Option<reload::Review>>>,
-    first_endpoint_dir: Option<PathBuf>,
+    first_endpoint: bool,
     manager_origin: Option<String>,
     launches: Mutex<HashMap<[u8; 32], Instant>>,
     mode: AuthMode,
@@ -163,7 +163,7 @@ async fn browser_boundary(State(console): State<Shared>, request: Request, next:
 
 async fn page(State(console): State<Shared>, headers: HeaderMap) -> Response {
     if console.signed_in(&headers) {
-        return dashboard::account_page(console.first_endpoint_dir.is_some());
+        return dashboard::account_page(console.first_endpoint);
     }
     dashboard::login_page(console.needs_setup.load(Ordering::Acquire))
 }
@@ -445,58 +445,60 @@ fn setup_session(console: &Console, headers: &HeaderMap) -> Option<[u8; 32]> {
 }
 
 async fn first_endpoint_status(State(console): State<Shared>, headers: HeaderMap) -> Response {
-    let Some(dir) = console.first_endpoint_dir.clone() else {
+    if !console.first_endpoint {
         return problem(StatusCode::NOT_FOUND, "Endpoint setup is disabled.");
-    };
+    }
     if setup_session(&console, &headers).is_none() {
         return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.");
     }
-    match tokio::task::spawn_blocking(move || crate::first_endpoint::status(&dir)).await {
-        Ok(Ok((revision, saved_count))) => {
-            let active_count = console.app.current().policy.config.routes.len();
-            Json(json!({"revision": revision, "saved_count": saved_count, "active_count": active_count})).into_response()
-        }
+    let path = console.app.path.clone();
+    match tokio::task::spawn_blocking(move || crate::first_endpoint::available(&path)).await {
+        Ok(Ok(can_save)) => Json(json!({"can_save": can_save})).into_response(),
         _ => unavailable(),
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AddSetupEndpoint {
-    expected_revision: u32,
-    endpoint: crate::first_endpoint::FirstEndpoint,
 }
 
 async fn save_first_endpoint(
     State(console): State<Shared>,
     headers: HeaderMap,
-    Json(change): Json<AddSetupEndpoint>,
+    Json(endpoint): Json<crate::first_endpoint::FirstEndpoint>,
 ) -> Response {
-    let Some(dir) = console.first_endpoint_dir.clone() else {
+    if !console.first_endpoint {
         return problem(StatusCode::NOT_FOUND, "Endpoint setup is disabled.");
-    };
+    }
     let Some(session) = setup_session(&console, &headers) else {
         return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.");
     };
     let saved = tokio::task::spawn_blocking(move || {
         // Keep session revocation and file publication ordered.
-        let sessions = console.sessions.lock().map_err(|_| io::Error::other("session state unavailable"))?;
-        if !sessions.get(&session).is_some_and(|deadline| *deadline > Instant::now()) {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Expired session"));
+        let sessions = console
+            .sessions
+            .lock()
+            .map_err(|_| io::Error::other("session state unavailable"))?;
+        if !sessions
+            .get(&session)
+            .is_some_and(|deadline| *deadline > Instant::now())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Expired session",
+            ));
         }
-        crate::first_endpoint::save(&dir, &change.endpoint, Some(change.expected_revision))
-    }).await;
+        crate::first_endpoint::save(&console.app.path, &endpoint)
+    })
+    .await;
     match saved {
-        Ok(Ok(revision)) => (StatusCode::CREATED,
-            Json(json!({"revision":revision,"restart_required":true}))).into_response(),
+        Ok(Ok(())) => StatusCode::CREATED.into_response(),
         Ok(Err(error)) if error.kind() == io::ErrorKind::AlreadyExists => problem(
-            StatusCode::CONFLICT, "That alias or server URL is already registered, or the configuration changed. Refresh to review registered endpoints.",
+            StatusCode::CONFLICT,
+            "The configuration changed or already has an endpoint. Review config.yaml before restarting.",
         ),
-        Ok(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => problem(
-            StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.",
-        ),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => {
+            problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.")
+        }
         Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => problem(
-            StatusCode::BAD_REQUEST, "Check the alias, model, context limit, and numeric loopback or Tailnet URL ending in /v1.",
+            StatusCode::BAD_REQUEST,
+            "Check the alias, model, context limit, and numeric loopback or Tailnet URL ending in /v1.",
         ),
         _ => unavailable(),
     }
@@ -504,14 +506,9 @@ async fn save_first_endpoint(
 
 pub(super) async fn from_env(
     app: Arc<AppState>,
-    first_endpoint_dir: Option<PathBuf>,
 ) -> super::dashboard_accounts::Result<Option<Enabled>> {
-    let (port, dir) = if let Some(root) = &first_endpoint_dir {
-        (Some(crate::first_endpoint::DASHBOARD_PORT.to_string().into()),
-            Some(root.join("dashboard").into_os_string()))
-    } else {
-        (env::var_os("SOULSTEADS_ROUTER_DASHBOARD_PORT"), env::var_os("SOULSTEADS_ROUTER_DASHBOARD_STATE_DIR"))
-    };
+    let port = env::var_os("SOULSTEADS_ROUTER_DASHBOARD_PORT");
+    let dir = env::var_os("SOULSTEADS_ROUTER_DASHBOARD_STATE_DIR");
     let (port, dir) = match (port, dir) {
         (None, None) => return Ok(None),
         (Some(port), Some(dir)) => (port, PathBuf::from(dir)),
@@ -535,11 +532,7 @@ pub(super) async fn from_env(
             io::Error::other("dashboard state requires a dedicated absolute directory").into(),
         );
     }
-    let (authority, origin) = if first_endpoint_dir.is_some() {
-        (format!("127.0.0.1:{port}"), format!("http://127.0.0.1:{port}"))
-    } else {
-        console_origin(port)?
-    };
+    let (authority, origin) = console_origin(port)?;
     let mode = match env::var("SOULSTEADS_ROUTER_DASHBOARD_AUTH").as_deref() {
         Ok("key") => AuthMode::Key,
         Ok("password") => AuthMode::Password,
@@ -550,17 +543,23 @@ pub(super) async fn from_env(
             );
         }
     };
-    let manager_origin = if first_endpoint_dir.is_some() { None } else { match env::var("SOULSTEADS_ROUTER_DASHBOARD_MANAGER_ORIGIN") {
+    let manager_origin = match env::var("SOULSTEADS_ROUTER_DASHBOARD_MANAGER_ORIGIN") {
         Ok(value) if mode.key() && loopback_origin(&origin) && loopback_origin(&value)
             && value != origin => Some(value),
         Err(env::VarError::NotPresent) => None,
         _ => return Err(io::Error::other("Manager launch requires key login and a different canonical http://127.0.0.1:PORT console origin").into()),
-    }};
-    let routing_review = if first_endpoint_dir.is_some() { None } else { match env::var("SOULSTEADS_ROUTER_DASHBOARD_ROUTING_RELOAD").as_deref() {
+    };
+    let routing_review = match env::var("SOULSTEADS_ROUTER_DASHBOARD_ROUTING_RELOAD").as_deref() {
         Ok("1") => Some(Mutex::new(None)),
         Ok("0") | Err(env::VarError::NotPresent) => None,
         _ => return Err(io::Error::other("set dashboard routing reload to 0 or 1").into()),
-    }};
+    };
+    let first_endpoint = env::var("SOULSTEADS_ROUTER_FIRST_ENDPOINT").as_deref() == Ok("1")
+        && loopback_origin(&origin)
+        && manager_origin.is_none()
+        && routing_review.is_none()
+        && app.current().policy.config.routes.is_empty()
+        && crate::first_endpoint::available(&app.path).unwrap_or(false);
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let listener = TcpListener::bind(address).await?;
     if manager_origin.is_some() {
@@ -570,7 +569,7 @@ pub(super) async fn from_env(
     let needs_setup = AtomicBool::new(accounts.needs_setup()?);
     let console = Arc::new(Console {
         routing_review,
-        first_endpoint_dir,
+        first_endpoint,
         manager_origin,
         launches: Mutex::new(HashMap::new()),
         app,
@@ -606,7 +605,10 @@ pub(super) async fn from_env(
         .route("/dashboard/login", post(login))
         .route("/dashboard/logout", post(logout))
         .route("/dashboard/status", get(router_status))
-        .route("/dashboard/setup/endpoints", get(first_endpoint_status).post(save_first_endpoint))
+        .route(
+            "/dashboard/setup/endpoints",
+            get(first_endpoint_status).post(save_first_endpoint),
+        )
         .route("/dashboard/routing/reload", post(reload::handle))
         .route("/favicon.svg", get(dashboard::favicon))
         .route("/favicon.png", get(dashboard::product_tile))
@@ -903,7 +905,7 @@ mod manager_launch_tests {
         let path = std::path::PathBuf::from(std::env::var_os("ROUTER_FIXTURE_POLICY").unwrap());
         let policy = crate::config::load(&path).unwrap();
         let app = std::sync::Arc::new(crate::AppState::new(path, policy).unwrap());
-        let dashboard = super::from_env(app, None).await.unwrap().unwrap();
+        let dashboard = super::from_env(app).await.unwrap().unwrap();
         dashboard.serve(std::future::pending).await.unwrap();
     }
 

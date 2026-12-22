@@ -99,7 +99,7 @@ fn publish_reload(app: &AppState, current: &Runtime, next: Arc<Runtime>) {
     *app.current.write().unwrap() = next;
 }
 
-async fn policy_control_loop(app: Arc<AppState>, listener: UnixListener, allow_reload: bool) {
+async fn policy_control_loop(app: Arc<AppState>, listener: UnixListener) {
     loop {
         match listener.accept().await {
             Ok((mut stream, _)) => {
@@ -116,7 +116,7 @@ async fn policy_control_loop(app: Arc<AppState>, listener: UnixListener, allow_r
                         )
                         .await;
                     }
-                    Ok(Ok(_)) if allow_reload && command == *b"reload\n" => {
+                    Ok(Ok(_)) if command == *b"reload\n" => {
                         let success = match reload_policy(&app).await {
                             Ok(()) => true,
                             Err(error) => {
@@ -713,8 +713,6 @@ const CLI_HELP: &str = "Route OpenAI-compatible requests across your own inferen
   soulsteads-router status [CONFIG.yaml] [--json]
   soulsteads-router dashboard onboard PORT SETUP_CODE_FILE NEW_KEY_FILE
   soulsteads-router setup init DIR
-  soulsteads-router setup check DIR
-  soulsteads-router setup start DIR
   soulsteads-router setup add-endpoint DIR ALIAS BASE_URL MODEL CONTEXT
   soulsteads-router <keys|routing|service|hindsight|codex|copilot> ...
   soulsteads-router --help
@@ -735,9 +733,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
     }
-    if args.first().is_some_and(|arg| arg == "setup")
-        && !matches!(args.as_slice(), [_, command, _] if command == "start")
-    {
+    if args.first().is_some_and(|arg| arg == "setup") {
         return first_endpoint::run(&args[1..]).map_err(Into::into);
     }
     if args.first().is_some_and(|arg| arg == "service") {
@@ -814,31 +810,17 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         println!("soulsteads-router policy reloaded");
         return Ok(());
     }
-    let setup = match args.as_slice() {
-        [family, command, dir] if family == "setup" && command == "start" => {
-            Some(first_endpoint::configuration(Path::new(dir))?)
-        }
-        _ => None,
-    };
-    let (check, path) = if let Some((dir, _)) = &setup {
-        (false, first_endpoint::policy_path(dir))
-    } else {
-        match args.as_slice() {
-            [path] => (false, PathBuf::from(path)),
-            [flag, path] if flag == "--check-config" => (true, PathBuf::from(path)),
-            _ => return Err(CLI_HELP.into()),
-        }
+    let (check, path) = match args.as_slice() {
+        [path] => (false, PathBuf::from(path)),
+        [flag, path] if flag == "--check-config" => (true, PathBuf::from(path)),
+        _ => return Err("usage: soulsteads-router [--check-config|reload] CONFIG.yaml | status [CONFIG.yaml] [--json] | keys ...".into()),
     };
     if check {
         config::load(&path)?;
         println!("soulsteads-router configuration valid");
         return Ok(());
     }
-    let (setup_dir, parsed) = if let Some((dir, parsed)) = setup {
-        (Some(dir), parsed)
-    } else {
-        (None, config::read(&path)?)
-    };
+    let parsed = config::read(&path)?;
     // Exclude offline issuance from the initial snapshot through shutdown.
     let store_lock = parsed
         .key_store_path()?
@@ -852,7 +834,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     info!(build_source_sha256=audit_identity::BUILD, build_source_revision=env!("SOULSTEADS_ROUTER_SOURCE_REVISION"), build_source_state=env!("SOULSTEADS_ROUTER_SOURCE_STATE"), policy_sha256=%runtime.policy_digest, policy_generation=runtime.policy_generation, "policy activated");
     let address = SocketAddr::new(runtime.policy.config.bind, runtime.policy.config.port);
     let listener = tokio::net::TcpListener::bind(address).await?;
-    let dashboard = dashboard_auth::from_env(app_state.clone(), setup_dir.clone())
+    let dashboard = dashboard_auth::from_env(app_state.clone())
         .await
         .map_err(std::io::Error::other)?;
     let mut control_guard = None;
@@ -865,9 +847,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let (policy_control, policy_socket) =
         bind_policy_control(&path, policy_socket_store.as_deref().map(Path::new))?;
     let policy_control_guard = ControlSocketGuard::new(policy_socket)?;
-    tokio::spawn(policy_control_loop(
-        app_state.clone(), policy_control, setup_dir.is_none(),
-    ));
+    tokio::spawn(policy_control_loop(app_state.clone(), policy_control));
     tokio::spawn(refresh_loop(app_state.clone()));
     let app = Router::new()
         .merge(hindsight::routes())
@@ -890,14 +870,6 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         .layer(axum::middleware::from_fn(request_logging::correlate));
     let epoch = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     info!(bind=%address,start_epoch=epoch,"soulsteads-router listening");
-    if let Some(dir) = &setup_dir {
-        println!("Operator console: http://127.0.0.1:{}/dashboard", first_endpoint::DASHBOARD_PORT);
-        let code = dir.join("dashboard/setup-code");
-        if code.is_file() {
-            println!("One-time operator setup code file: {}", code.display());
-        }
-        println!("Client key file: {}", dir.join("client.key").display());
-    }
     async fn shutdown() {
         let _ = tokio::signal::ctrl_c().await;
     }

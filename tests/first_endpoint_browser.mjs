@@ -34,11 +34,16 @@ try {
       panel.getByRole("button", { name: "Save endpoint", exact: true }).click(),
     ]);
     assert.equal(response.status(), 201);
-    assert.deepEqual(response.request().postDataJSON(), { expected_revision: 0, endpoint });
-    await panel.getByText(/^1 saved, 0 active\. Stop Router with Ctrl\+C/).waitFor();
+    assert.deepEqual(response.request().postDataJSON(), endpoint);
+    await panel.getByText(/^Endpoint saved — restart to activate\./).waitFor();
+    await panel.getByRole("button", { name: "Save endpoint", exact: true }).waitFor({ state: "hidden" });
+    await page.reload();
+    await panel.getByText(/^The configuration changed on disk\./).waitFor();
   } else {
     assert.equal(phase, "active");
-    await panel.getByText("1 active. Check route health below.", { exact: true }).waitFor();
+    await page.getByText("Connected", { exact: true }).waitFor();
+    await page.getByText(fixture.endpoint.alias, { exact: true }).first().waitFor();
+    assert.equal(await panel.count(), 0);
   }
   assert.deepEqual(errors, []);
 } finally {

@@ -95,7 +95,7 @@ input, select, textarea { color: var(--text); background: var(--surface); border
 
     <section id="first-endpoint" class="panel route-detail" aria-labelledby="first-endpoint-heading" hidden>
       <h2 id="first-endpoint-heading">Connect a model server</h2>
-      <p class="section-note">Connect model servers you already run. Each alias you register is granted to the client key created during setup. Restart Router to activate saved endpoints. This setup supports text chat; it does not download models.</p>
+      <p class="section-note">Connect one model server you already run. This saves the route and its client key grant in config.yaml. Restart Router to activate the route. Setup supports text chat; it does not download models.</p>
       <form id="first-endpoint-form" hidden>
         <label class="filter-label" for="first-endpoint-alias">Model alias</label>
         <input id="first-endpoint-alias" name="alias" maxlength="64" required placeholder="local-chat">
@@ -107,7 +107,7 @@ input, select, textarea { color: var(--text); background: var(--surface); border
         <input id="first-endpoint-context" name="context_limit" type="number" min="256" max="2000000" required>
         <button id="first-endpoint-submit" type="submit">Save endpoint</button>
       </form>
-      <p id="first-endpoint-status" class="section-note" role="status"></p>
+      <p id="first-endpoint-status" class="section-note" role="status" tabindex="-1"></p>
     </section>
 
     <section id="summary" class="summary-grid" aria-label="Router summary"></section>

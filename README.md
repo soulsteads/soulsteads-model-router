@@ -54,7 +54,7 @@ Keep using your own model server and [configure your first real route](docs/SETU
 
 <a name="ask-your-agent"></a><a name="set-it-up-yourself"></a>
 
-Builds with the new `setup` command can [start with no endpoints and register them in the console or CLI](docs/FIRST-RUN.md). This feature is not in v0.4.0.
+Builds with the new `setup` command can [connect a first model server from the console or CLI](docs/FIRST-RUN.md). This feature is not in v0.4.0.
 
 ## Guides
 

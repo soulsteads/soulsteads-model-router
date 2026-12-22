@@ -1498,26 +1498,21 @@
     const submit = byId("first-endpoint-submit");
     const path = "/dashboard/setup/endpoints";
     const options = { credentials: "same-origin", cache: "no-store", redirect: "error" };
-    let revision = null;
     panel.hidden = false;
     message.textContent = "Checking endpoint setup…";
-    const restart = "Stop Router with Ctrl+C, then repeat your setup start command, or restart its user service.";
+    const restart = "Stop Router with Ctrl+C, then start it again with the same config.yaml.";
     async function check() {
       const response = await fetch(path, options);
       if (!response.ok) throw new Error("Setup status unavailable");
       const result = await response.json();
-      revision = result.revision;
-      const pending = result.saved_count - result.active_count;
-      message.textContent = pending > 0
-        ? `${result.saved_count} saved, ${result.active_count} active. ${restart}`
-        : result.saved_count > 0
-          ? `${result.active_count} active. Check route health below.`
-          : "Enter the address and exact model ID of your running server.";
-      endpointForm.hidden = false;
+      endpointForm.hidden = result.can_save !== true;
+      message.textContent = endpointForm.hidden
+        ? `The configuration changed on disk. Review config.yaml before restarting. ${restart}`
+        : "Enter the address and exact model ID of your running server.";
     }
     endpointForm.addEventListener("submit", async (event) => {
       event.preventDefault();
-      if (submit.disabled || revision === null) return;
+      if (submit.disabled || endpointForm.hidden) return;
       submit.disabled = true;
       message.textContent = "Saving endpoint…";
       const endpoint = Object.fromEntries(new FormData(endpointForm));
@@ -1525,18 +1520,20 @@
       try {
         const response = await fetch(path, {
           ...options, method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ expected_revision: revision, endpoint }),
+          body: JSON.stringify(endpoint),
         });
         if (response.status === 201) {
           endpointForm.reset();
-          await check();
-          byId("first-endpoint-alias").focus();
+          endpointForm.hidden = true;
+          message.textContent = `Endpoint saved — restart to activate. ${restart}`;
+          message.focus();
           return;
         }
         const result = await response.json();
-        if (response.status === 409) await check();
+        if (response.status === 409) endpointForm.hidden = true;
         message.textContent = typeof result.error === "string" ? result.error : "Could not save endpoint.";
       } catch {
+        endpointForm.hidden = true;
         message.textContent = "Could not confirm the save. Reload this page to check whether the endpoint was saved.";
       } finally {
         submit.disabled = false;
