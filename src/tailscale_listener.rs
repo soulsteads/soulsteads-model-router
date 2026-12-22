@@ -55,11 +55,13 @@ mod linux {
         Ok(())
     }
 
-    pub(super) fn host_socket() -> Result<TcpSocket, io::Error> {
+    pub(super) fn host_socket(device: &[u8]) -> Result<TcpSocket, io::Error> {
         let socket = TcpSocket::new_v4()?;
-        socket.bind_device(Some(b"tailscale0")).map_err(|_| {
+        socket.bind_device(Some(device)).map_err(|_| {
             io::Error::other("cannot bind Tailscale listener to the Linux tailscale0 interface")
         })?;
+        // Like Tokio's normal listener, allow rebinding while closed connections remain in TIME_WAIT.
+        socket.set_reuseaddr(true)?;
         Ok(socket)
     }
 
@@ -68,8 +70,48 @@ mod linux {
         use super::*;
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
-            net::UnixListener,
+            net::{TcpStream, UnixListener},
         };
+
+        #[tokio::test]
+        async fn device_bound_listener_restarts_after_serving_a_connection() {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let socket = host_socket(b"lo").unwrap();
+                socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                let listener = socket.listen(16).unwrap();
+                let address = listener.local_addr().unwrap();
+
+                let mut client = TcpStream::connect(address).await.unwrap();
+                client.write_all(b"request").await.unwrap();
+                let (mut connection, _) = listener.accept().await.unwrap();
+                let mut request = [0; 7];
+                connection.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request, b"request");
+                connection.write_all(b"response").await.unwrap();
+                // Close the server write side first so the accepted socket holds TIME_WAIT.
+                connection.shutdown().await.unwrap();
+                let mut response = Vec::new();
+                client.read_to_end(&mut response).await.unwrap();
+                assert_eq!(response, b"response");
+                client.shutdown().await.unwrap();
+                assert_eq!(connection.read(&mut request).await.unwrap(), 0);
+                drop(connection);
+                drop(listener);
+
+                let replacement = host_socket(b"lo").unwrap();
+                replacement.bind(address).expect("rebind after shutdown");
+                let listener = replacement.listen(16).unwrap();
+                let duplicate = host_socket(b"lo").unwrap();
+                assert_eq!(
+                    duplicate.bind(address).unwrap_err().kind(),
+                    io::ErrorKind::AddrInUse
+                );
+                let _client = TcpStream::connect(address).await.unwrap();
+                listener.accept().await.unwrap();
+            })
+            .await
+            .expect("listener lifecycle timed out");
+        }
 
         #[tokio::test]
         async fn validates_the_daemons_exact_address_over_its_unix_socket() {
@@ -134,7 +176,7 @@ pub(crate) async fn bind(address: SocketAddr) -> std::io::Result<TcpSocket> {
             address.ip(),
         )
         .await?;
-        let socket = linux::host_socket()?;
+        let socket = linux::host_socket(b"tailscale0")?;
         socket.bind(address).map_err(|_| {
             std::io::Error::other("cannot bind the configured Tailscale IPv4 address and port")
         })?;
