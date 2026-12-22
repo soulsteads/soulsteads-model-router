@@ -24,6 +24,7 @@ try {
 
   const panel = page.getByRole("region", { name: "Connect a model server" });
   if (phase === "save") {
+    await panel.getByText(/\/health.*health_path.*config\.yaml/).waitFor();
     const endpoint = fixture.endpoint;
     await panel.getByLabel("Model alias").fill(endpoint.alias);
     await panel.getByLabel("Server URL").fill(endpoint.base_url);

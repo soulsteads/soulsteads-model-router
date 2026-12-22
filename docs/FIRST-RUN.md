@@ -51,8 +51,14 @@ soulsteads-router setup add-endpoint "$state" local-chat http://127.0.0.1:8000/v
 ```
 
 Both paths support one text-chat route at a numeric loopback or Tailnet IPv4
-HTTP URL with an explicit port and `/v1`, without upstream credentials. To add
-more routes or configure credentials or tools, edit a
+HTTP URL with an explicit port and `/v1`, without upstream credentials.
+Router sends inference only after the server passes its health check. The
+default is `GET /health` on the same server, outside `/v1`. If your server uses
+a different readiness path (for example, `/ready`), save the endpoint first,
+then set `health_path` on its entry under `routes` in `config.yaml` before
+starting Router. The setup form and CLI do not probe the server.
+
+To add more routes or configure credentials or tools, edit a
 [normal Router config](SETUP.md#prerequisites).
 
 ## Apply and check

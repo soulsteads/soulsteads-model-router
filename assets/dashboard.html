@@ -96,6 +96,7 @@ input, select, textarea { color: var(--text); background: var(--surface); border
     <section id="first-endpoint" class="panel route-detail" aria-labelledby="first-endpoint-heading" hidden>
       <h2 id="first-endpoint-heading">Connect a model server</h2>
       <p class="section-note">Connect one model server you already run. This saves the route and its client key grant in config.yaml. Restart Router to activate the route. Setup supports text chat; it does not download models.</p>
+      <p class="section-note">Router expects the model server to answer <code>GET /health</code> successfully. If it uses a different health URL path, set the route’s <code>health_path</code> in <code>config.yaml</code> after saving and before restarting.</p>
       <form id="first-endpoint-form" hidden>
         <label class="filter-label" for="first-endpoint-alias">Model alias</label>
         <input id="first-endpoint-alias" name="alias" maxlength="64" required placeholder="local-chat">
