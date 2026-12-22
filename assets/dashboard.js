@@ -1496,28 +1496,45 @@
     const endpointForm = byId("first-endpoint-form");
     const message = byId("first-endpoint-status");
     const submit = byId("first-endpoint-submit");
-    const path = "/dashboard/first-endpoint";
+    const path = "/dashboard/setup/endpoints";
     const options = { credentials: "same-origin", cache: "no-store", redirect: "error" };
+    let revision = null;
     panel.hidden = false;
     message.textContent = "Checking endpoint setup…";
+    const restart = "Stop Router with Ctrl+C, then repeat your setup start command, or restart its user service.";
+    async function check() {
+      const response = await fetch(path, options);
+      if (!response.ok) throw new Error("Setup status unavailable");
+      const result = await response.json();
+      revision = result.revision;
+      const pending = result.saved_count - result.active_count;
+      message.textContent = pending > 0
+        ? `${result.saved_count} saved, ${result.active_count} active. ${restart}`
+        : result.saved_count > 0
+          ? `${result.active_count} active. Check route health below.`
+          : "Enter the address and exact model ID of your running server.";
+      endpointForm.hidden = false;
+    }
     endpointForm.addEventListener("submit", async (event) => {
       event.preventDefault();
-      if (submit.disabled) return;
+      if (submit.disabled || revision === null) return;
       submit.disabled = true;
       message.textContent = "Saving endpoint…";
-      const data = Object.fromEntries(new FormData(endpointForm));
-      data.context_limit = Number(data.context_limit);
+      const endpoint = Object.fromEntries(new FormData(endpointForm));
+      endpoint.context_limit = Number(endpoint.context_limit);
       try {
         const response = await fetch(path, {
           ...options, method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(data),
+          body: JSON.stringify({ expected_revision: revision, endpoint }),
         });
-        if (response.status === 201 || response.status === 409) {
-          endpointForm.hidden = true;
-          message.textContent = "Endpoint saved. Stop Router with Ctrl+C, then repeat your setup start command to activate it.";
+        if (response.status === 201) {
+          endpointForm.reset();
+          await check();
+          byId("first-endpoint-alias").focus();
           return;
         }
         const result = await response.json();
+        if (response.status === 409) await check();
         message.textContent = typeof result.error === "string" ? result.error : "Could not save endpoint.";
       } catch {
         message.textContent = "Could not confirm the save. Reload this page to check whether the endpoint was saved.";
@@ -1525,22 +1542,9 @@
         submit.disabled = false;
       }
     });
-    void (async () => {
-      try {
-        const response = await fetch(path, options);
-        if (!response.ok) throw new Error("Setup status unavailable");
-        const { saved, active } = await response.json();
-        if (saved) {
-          message.textContent = active ? "The endpoint is configured. Check route health below."
-            : "Endpoint saved. Stop Router with Ctrl+C, then repeat your setup start command to activate it.";
-        } else {
-          message.textContent = "Enter the address and exact model ID of your running server.";
-          endpointForm.hidden = false;
-        }
-      } catch {
-        message.textContent = "Could not check endpoint setup. Reload the page and sign in again if needed.";
-      }
-    })();
+    void check().catch(() => {
+      message.textContent = "Could not check endpoint setup. Reload the page and sign in again if needed.";
+    });
   }
 
   form.addEventListener("submit", (event) => {

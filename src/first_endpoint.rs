@@ -3,17 +3,19 @@ use crate::{config, dashboard_accounts::random_token};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
     net::Ipv4Addr,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::{fd::AsRawFd, unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt}},
     path::{Path, PathBuf},
 };
 
 pub(super) const DASHBOARD_PORT: u16 = 4012;
 const ROUTER_PORT: u16 = 4011;
 const POLICY: &str = "policy.json";
-const ENDPOINT: &str = "first-endpoint.json";
+const ENDPOINTS: &str = "endpoints.json";
+const MAX_ENDPOINTS: usize = 16;
 const KEY: &str = "client.key";
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -23,6 +25,13 @@ pub(super) struct FirstEndpoint {
     pub(super) base_url: String,
     pub(super) model: String,
     pub(super) context_limit: u32,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Registry {
+    revision: u32,
+    endpoints: Vec<FirstEndpoint>,
 }
 
 fn invalid(text: &'static str) -> io::Error {
@@ -88,7 +97,7 @@ fn persist_new(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-fn base_policy(dir: &Path, endpoint: Option<&FirstEndpoint>) -> io::Result<Value> {
+fn base_policy(dir: &Path, endpoints: &[FirstEndpoint]) -> io::Result<Value> {
     let key = dir.join(KEY);
     let key = key
         .to_str()
@@ -101,20 +110,35 @@ fn base_policy(dir: &Path, endpoint: Option<&FirstEndpoint>) -> io::Result<Value
         "routes": [],
         "aliases": {}
     });
-    if let Some(endpoint) = endpoint {
+    let mut names = HashSet::new();
+    let mut upstreams = HashSet::new();
+    let mut routes = Vec::with_capacity(endpoints.len());
+    let mut allowed_routes = Vec::with_capacity(endpoints.len());
+    let mut allowed_aliases = Vec::with_capacity(endpoints.len());
+    if endpoints.len() > MAX_ENDPOINTS {
+        return Err(invalid("Router setup has too many endpoints"));
+    }
+    for (index, endpoint) in endpoints.iter().enumerate() {
         validate(endpoint)?;
-        policy["credentials"][0]["aliases"] = json!([endpoint.alias]);
-        policy["credentials"][0]["allowed_routes"] = json!(["first-local"]);
-        policy["routes"] = json!([{
-            "name":"first-local","kind":"local","base_url":endpoint.base_url,
+        if !names.insert(&endpoint.alias) || !upstreams.insert(&endpoint.base_url) {
+            return Err(invalid("Duplicate model alias or server URL"));
+        }
+        let route = format!("setup-local-{}", index + 1);
+        routes.push(json!({
+            "name":route,"kind":"local","base_url":endpoint.base_url,
             "model":endpoint.model,"safe_concurrency":1,"context_limit":endpoint.context_limit,
             "adapter_version":"setup-local-text","capabilities":["text"],"streaming":false,"enabled":true
-        }]);
-        policy["aliases"][&endpoint.alias] = json!({
+        }));
+        policy["aliases"][endpoint.alias.as_str()] = json!({
             "context_limit":endpoint.context_limit,"capabilities":["text"],"streaming":false,
-            "routes":[{"route":"first-local","priority":10}]
+            "routes":[{"route":route,"priority":10}]
         });
+        allowed_routes.push(route);
+        allowed_aliases.push(endpoint.alias.as_str());
     }
+    policy["routes"] = json!(routes);
+    policy["credentials"][0]["allowed_routes"] = json!(allowed_routes);
+    policy["credentials"][0]["aliases"] = json!(allowed_aliases);
     Ok(policy)
 }
 
@@ -152,48 +176,98 @@ fn verify_base(dir: &Path) -> io::Result<()> {
     let data = read_private(&dir.join(POLICY), 4096)?;
     let actual: Value = serde_json::from_slice(&data)
         .map_err(|_| invalid("Router setup policy is not the generated policy"))?;
-    if actual != base_policy(dir, None)? {
+    if actual != base_policy(dir, &[])? {
         return Err(invalid("Router setup will not edit or replace a manually configured policy"));
     }
     let _key = read_private(&dir.join(KEY), 256)?;
     Ok(())
 }
 
-pub(super) fn status(dir: &Path) -> io::Result<bool> {
-    let dir = owned_directory(dir)?;
-    verify_base(&dir)?;
-    match read_private(&dir.join(ENDPOINT), 4096) {
+fn registry(dir: &Path) -> io::Result<Registry> {
+    match read_private(&dir.join(ENDPOINTS), 16 * 1024) {
         Ok(bytes) => {
-            let endpoint: FirstEndpoint =
-                serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid saved endpoint"))?;
-            validate(&endpoint)?;
-            Ok(true)
+            let state: Registry = serde_json::from_slice(&bytes)
+                .map_err(|_| invalid("Invalid saved endpoint registry"))?;
+            if state.revision as usize != state.endpoints.len() || state.endpoints.is_empty()
+                || state.endpoints.len() > MAX_ENDPOINTS
+            {
+                return Err(invalid("Invalid endpoint registry revision"));
+            }
+            Ok(state)
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Registry::default()),
         Err(e) => Err(e),
     }
 }
 
-pub(super) fn save(dir: &Path, endpoint: &FirstEndpoint) -> io::Result<()> {
+pub(super) fn status(dir: &Path) -> io::Result<(u32, usize)> {
     let dir = owned_directory(dir)?;
     verify_base(&dir)?;
-    let policy = base_policy(&dir, Some(endpoint))?;
-    // Run the established policy loader before publishing. Registration does
-    // not contact the upstream; serving and probes happen after restart.
+    let state = registry(&dir)?;
+    base_policy(&dir, &state.endpoints)?;
+    Ok((state.revision, state.endpoints.len()))
+}
+
+fn replace_registry(dir: &Path, bytes: &[u8]) -> io::Result<()> {
+    let temporary = dir.join(format!(".endpoints-{}", random_token()?));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    let result: io::Result<()> = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, dir.join(ENDPOINTS))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result?;
+    File::open(dir)?.sync_all()
+}
+
+pub(super) fn save(dir: &Path, endpoint: &FirstEndpoint, expected: Option<u32>) -> io::Result<u32> {
+    let dir = owned_directory(dir)?;
+    let lock = OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&dir)?;
+    // SAFETY: flock takes a live file descriptor and the documented lock flags.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Another setup change is in progress"));
+    }
+    verify_base(&dir)?;
+    let mut state = registry(&dir)?;
+    if expected.is_some_and(|revision| revision != state.revision)
+        || state.endpoints.iter().any(|current| current.alias == endpoint.alias || current.base_url == endpoint.base_url)
+    {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Endpoint alias or registry changed"));
+    }
+    validate(endpoint)?;
+    if state.endpoints.len() == MAX_ENDPOINTS {
+        return Err(invalid("This setup supports up to 16 endpoints"));
+    }
+    state.endpoints.push(endpoint.clone());
+    let policy = base_policy(&dir, &state.endpoints)?;
+    // Validate all registered routes and their scoped grant before publication.
+    // Registration has no upstream side effects; probes occur after restart.
     let parsed = serde_json::from_value(policy).map_err(io::Error::other)?;
     config::load_parsed(parsed).map_err(io::Error::other)?;
-    persist_new(&dir, ENDPOINT, &serde_json::to_vec_pretty(endpoint)?)
+    state.revision += 1;
+    let bytes = serde_json::to_vec_pretty(&state)?;
+    if state.revision == 1 {
+        persist_new(&dir, ENDPOINTS, &bytes)?;
+    } else {
+        replace_registry(&dir, &bytes)?;
+    }
+    Ok(state.revision)
 }
 
 pub(super) fn configuration(dir: &Path) -> io::Result<(PathBuf, config::Config)> {
     let dir = owned_directory(dir)?;
     verify_base(&dir)?;
-    let endpoint = match read_private(&dir.join(ENDPOINT), 4096) {
-        Ok(bytes) => Some(serde_json::from_slice::<FirstEndpoint>(&bytes)?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    let config = serde_json::from_value(base_policy(&dir, endpoint.as_ref())?)
+    let state = registry(&dir)?;
+    let config = serde_json::from_value(base_policy(&dir, &state.endpoints)?)
         .map_err(io::Error::other)?;
     Ok((dir, config))
 }
@@ -203,7 +277,7 @@ fn init(dir: &Path) -> io::Result<()> {
     let dir = owned_directory(dir)?;
     let key = format!("{}\n", random_token()?);
     persist_new(&dir, KEY, key.as_bytes())?;
-    let data = serde_json::to_vec_pretty(&base_policy(&dir, None)?)?;
+    let data = serde_json::to_vec_pretty(&base_policy(&dir, &[])?)?;
     persist_new(&dir, POLICY, &data)?;
     if let Some(parent) = dir.parent() {
         File::open(parent)?.sync_all()?;
@@ -229,7 +303,7 @@ pub(super) fn run(args: &[String]) -> io::Result<()> {
                 context_limit: context_limit.parse()
                     .map_err(|_| invalid("CONTEXT must be a positive tested context limit"))?,
             };
-            save(Path::new(dir), &endpoint)?;
+            save(Path::new(dir), &endpoint, None)?;
             println!("Endpoint saved. Restart with the same setup start command to activate.");
             Ok(())
         }
@@ -251,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_then_one_durable_endpoint_no_replacement() {
+    fn empty_then_two_durable_endpoints_no_replacement() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("router");
         init(&root).unwrap();
@@ -260,17 +334,24 @@ mod tests {
         let initial = config::load_parsed(initial).unwrap();
         assert!(initial.routes.is_empty() && initial.config.aliases.is_empty());
         assert!(initial.credentials[0].config.aliases.is_empty());
-        assert!(!status(&root).unwrap());
+        assert_eq!(status(&root).unwrap(), (0, 0));
         let before = fs::read(root.join(POLICY)).unwrap();
         let key = fs::read(root.join(KEY)).unwrap();
-        save(&root, &endpoint()).unwrap();
-        assert!(status(&root).unwrap());
-        assert!(save(&root, &endpoint()).is_err());
+        assert_eq!(save(&root, &endpoint(), Some(0)).unwrap(), 1);
+        assert_eq!(status(&root).unwrap(), (1, 1));
+        assert!(save(&root, &endpoint(), Some(1)).is_err());
+        let mut second = endpoint();
+        second.alias = "second-chat".into();
+        second.base_url = "http://127.0.0.1:8001/v1".into();
+        assert!(save(&root, &second, Some(0)).is_err());
+        assert_eq!(status(&root).unwrap(), (1, 1));
+        assert_eq!(save(&root, &second, Some(1)).unwrap(), 2);
         let (_, after) = configuration(&root).unwrap();
         let after = config::load_parsed(after).unwrap();
-        assert_eq!(after.config.routes.len(), 1);
+        assert_eq!(after.config.routes.len(), 2);
         assert!(after.config.aliases.contains_key("local-chat"));
-        assert_eq!(after.credentials[0].config.aliases, ["local-chat"]);
+        assert!(after.config.aliases.contains_key("second-chat"));
+        assert_eq!(after.credentials[0].config.aliases, ["local-chat", "second-chat"]);
         assert!(!after.credentials[0].config.operator);
         assert_eq!(before, fs::read(root.join(POLICY)).unwrap());
         assert_eq!(key, fs::read(root.join(KEY)).unwrap());
@@ -286,11 +367,11 @@ mod tests {
             "http://user@127.0.0.1:8000/v1", "http://127.0.0.1:8000/v1?x=1"] {
             let mut bad = endpoint();
             bad.base_url = url.into();
-            assert!(save(&root, &bad).is_err(), "{url}");
+            assert!(save(&root, &bad, Some(0)).is_err(), "{url}");
         }
-        assert!(!root.join(ENDPOINT).exists());
+        assert!(!root.join(ENDPOINTS).exists());
         fs::write(root.join(POLICY), b"{}").unwrap();
-        assert!(save(&root, &endpoint()).is_err());
-        assert!(!root.join(ENDPOINT).exists());
+        assert!(save(&root, &endpoint(), Some(0)).is_err());
+        assert!(!root.join(ENDPOINTS).exists());
     }
 }

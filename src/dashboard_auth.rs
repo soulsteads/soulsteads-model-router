@@ -452,18 +452,25 @@ async fn first_endpoint_status(State(console): State<Shared>, headers: HeaderMap
         return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.");
     }
     match tokio::task::spawn_blocking(move || crate::first_endpoint::status(&dir)).await {
-        Ok(Ok(saved)) => {
-            let active = !console.app.current().policy.config.routes.is_empty();
-            Json(json!({"saved": saved, "active": active})).into_response()
+        Ok(Ok((revision, saved_count))) => {
+            let active_count = console.app.current().policy.config.routes.len();
+            Json(json!({"revision": revision, "saved_count": saved_count, "active_count": active_count})).into_response()
         }
         _ => unavailable(),
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddSetupEndpoint {
+    expected_revision: u32,
+    endpoint: crate::first_endpoint::FirstEndpoint,
+}
+
 async fn save_first_endpoint(
     State(console): State<Shared>,
     headers: HeaderMap,
-    Json(endpoint): Json<crate::first_endpoint::FirstEndpoint>,
+    Json(change): Json<AddSetupEndpoint>,
 ) -> Response {
     let Some(dir) = console.first_endpoint_dir.clone() else {
         return problem(StatusCode::NOT_FOUND, "Endpoint setup is disabled.");
@@ -477,12 +484,13 @@ async fn save_first_endpoint(
         if !sessions.get(&session).is_some_and(|deadline| *deadline > Instant::now()) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Expired session"));
         }
-        crate::first_endpoint::save(&dir, &endpoint)
+        crate::first_endpoint::save(&dir, &change.endpoint, Some(change.expected_revision))
     }).await;
     match saved {
-        Ok(Ok(())) => (StatusCode::CREATED, Json(json!({"saved":true,"restart_required":true}))).into_response(),
+        Ok(Ok(revision)) => (StatusCode::CREATED,
+            Json(json!({"revision":revision,"restart_required":true}))).into_response(),
         Ok(Err(error)) if error.kind() == io::ErrorKind::AlreadyExists => problem(
-            StatusCode::CONFLICT, "The first endpoint is already saved; restart Router to load it.",
+            StatusCode::CONFLICT, "That alias or server URL is already registered, or the configuration changed. Refresh to review registered endpoints.",
         ),
         Ok(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => problem(
             StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.",
@@ -598,7 +606,7 @@ pub(super) async fn from_env(
         .route("/dashboard/login", post(login))
         .route("/dashboard/logout", post(logout))
         .route("/dashboard/status", get(router_status))
-        .route("/dashboard/first-endpoint", get(first_endpoint_status).post(save_first_endpoint))
+        .route("/dashboard/setup/endpoints", get(first_endpoint_status).post(save_first_endpoint))
         .route("/dashboard/routing/reload", post(reload::handle))
         .route("/favicon.svg", get(dashboard::favicon))
         .route("/favicon.png", get(dashboard::product_tile))

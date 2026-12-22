@@ -94,8 +94,8 @@ input, select, textarea { color: var(--text); background: var(--surface); border
     <p id="notice" class="notice" role="status" >The dashboard script must load before you can connect.</p>
 
     <section id="first-endpoint" class="panel route-detail" aria-labelledby="first-endpoint-heading" hidden>
-      <h2 id="first-endpoint-heading">Connect your first model server</h2>
-      <p class="section-note">Router starts with no endpoints. Connect a model server you already run. This first connection supports text chat; no model is downloaded.</p>
+      <h2 id="first-endpoint-heading">Connect a model server</h2>
+      <p class="section-note">Connect model servers you already run. Each alias you register is granted to the client key created during setup. Restart Router to activate saved endpoints. This setup supports text chat; it does not download models.</p>
       <form id="first-endpoint-form" hidden>
         <label class="filter-label" for="first-endpoint-alias">Model alias</label>
         <input id="first-endpoint-alias" name="alias" maxlength="64" required placeholder="local-chat">

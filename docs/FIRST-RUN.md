@@ -27,27 +27,29 @@ To create your operator account on first start, read the private
 the console. On later sign-ins use your chosen operator credential, not the
 setup code or inference key.
 
-## Register the first model server
+## Register a model server
 
 Start your own model server separately. Router does not download or run models.
 You can enter its URL, model ID, public alias, and tested context limit in
-**Connect your first model server** in the operator console, or use the local
+**Connect a model server** in the operator console, or use the local
 CLI:
 
 ```bash
 soulsteads-router setup add-endpoint "$state" local-chat http://127.0.0.1:8000/v1 YOUR_MODEL_ID 8192
 ```
 
-Use the actual model and limit for your server. This setup supports one text
-chat endpoint at a numeric loopback or Tailnet IPv4 HTTP address with an
-explicit port and `/v1`, without upstream credentials. It does not import or
-correct an existing deployment. For more routes or capabilities, use a
+Use the actual model and limit for your server. This setup supports up to 16
+distinct text chat aliases at numeric loopback or Tailnet IPv4 HTTP
+addresses with explicit ports and `/v1`, without upstream credentials. Repeat
+with a distinct alias and server URL to register another endpoint. Registration is
+append-only: it refuses duplicate aliases and URLs and does not edit other policies.
+For credentials, tools, or more advanced routing use a
 [reviewed policy](SETUP.md#prerequisites).
 
 Once saved, stop the foreground process with **Ctrl+C** and repeat
 `soulsteads-router setup start "$state"`. Check route health in the console,
 then point a client at `http://127.0.0.1:4011/v1` using the alias and
-`$state/client.key`. The client key grants only the registered alias and
+`$state/client.key`. The client key grants the aliases registered in this setup and
 cannot sign into the operator console. Registration validates configuration;
 it does not prove the server is reachable.
 
@@ -63,7 +65,7 @@ soulsteads-router service install --user --setup-dir "$state"
 
 On Linux, run `systemctl --user daemon-reload` and
 `systemctl --user enable --now soulsteads-router.service`. To apply the
-first endpoint while running as a user service, run
+saved endpoints while running as a user service, run
 `systemctl --user restart soulsteads-router.service`.
 On macOS, bootstrap `~/Library/LaunchAgents/org.soulsteads.router.plist`
 from your logged-in session using the [LaunchAgent instructions](SETUP.md#5-optional-background-service).

@@ -10,9 +10,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from dashboard_http import MODEL, fixture_backend
 
 ORIGIN = "http://127.0.0.1:4012"
-FORM = "/dashboard/first-endpoint"
+FORM = "/dashboard/setup/endpoints"
 
 
 def request(port, path, method="GET", data=None, headers=None):
@@ -75,10 +76,12 @@ def catalog(key):
     return [item["id"] for item in json.loads(data)["data"]]
 
 
-def run(binary, parent):
+def run(binary, parent, ports):
     state = parent / "browser-router"
-    endpoint = {"alias": "local-chat", "base_url": "http://127.0.0.1:19800/v1",
-                "model": "configured-model", "context_limit": 8192}
+    endpoint = {"alias": "local-chat", "base_url": f"http://127.0.0.1:{ports[0]}/v1",
+                "model": MODEL, "context_limit": 8192}
+    second = endpoint | {"alias": "second-chat", "base_url": f"http://127.0.0.1:{ports[1]}/v1"}
+    draft = {"expected_revision": 0, "endpoint": endpoint}
     account = {"username": "router-owner", "password": "test-only router owner password"}
     cli = lambda *args: subprocess.run([binary, "setup", *map(str, args)], check=True,
                                        capture_output=True, timeout=10)
@@ -88,12 +91,15 @@ def run(binary, parent):
     key = key_file.read_text().strip()
     assert key_file.stat().st_mode & 0o777 == 0o600
     assert state.stat().st_mode & 0o777 == 0o700
-    registration = state / "first-endpoint.json"
+    registration = state / "endpoints.json"
     with start(binary, state):
+        reload = subprocess.run([binary, "reload", str(state / "policy.json")],
+                                capture_output=True, timeout=10)
+        assert reload.returncode != 0, "managed setup must reject generic policy reload"
         assert catalog(key) == []
         assert request(4011, "/v1/models")[0] == 401
-        assert request(4011, FORM, "POST", endpoint)[0] == 404
-        assert manage(FORM, endpoint)[0] == 401
+        assert request(4011, FORM, "POST", draft)[0] == 404
+        assert manage(FORM, draft)[0] == 401
         assert not registration.exists()
         code = (state / "dashboard" / "setup-code").read_text().strip()
         status, headers, _ = manage("/dashboard/setup", account | {"code": code})
@@ -101,39 +107,61 @@ def run(binary, parent):
         cookie = headers["Set-Cookie"].split(";", 1)[0]
         h = {"Cookie": cookie}
         assert b"data-first-endpoint" in request(4012, "/dashboard", headers=h)[2]
-        assert json.loads(request(4012, FORM, headers=h)[2]) == {"saved": False, "active": False}
-        assert request(4012, FORM, "POST", endpoint, h | {"Origin": "https://other.invalid"})[0] == 403
-        assert request(4012, FORM, "POST", endpoint, {
+        assert json.loads(request(4012, FORM, headers=h)[2]) == {"revision": 0, "saved_count": 0, "active_count": 0}
+        assert request(4012, FORM, "POST", draft, h | {"Origin": "https://other.invalid"})[0] == 403
+        assert request(4012, FORM, "POST", draft, {
             "Origin": ORIGIN, "Authorization": f"Bearer {key}",
         })[0] == 401
-        assert manage(FORM, endpoint | {"base_url": "http://outside.example:8080/v1"}, cookie)[0] == 400
+        assert manage(FORM, draft | {"endpoint": endpoint | {"base_url": "http://outside.example:8080/v1"}}, cookie)[0] == 400
         assert not registration.exists()
-        result, _, reply = manage(FORM, endpoint, cookie)
-        assert result == 201 and json.loads(reply)["restart_required"] is True
-        assert manage(FORM, endpoint | {"alias": "different"}, cookie)[0] == 409
+        result, _, reply = manage(FORM, draft, cookie)
+        assert result == 201 and json.loads(reply) == {"revision": 1, "restart_required": True}
+        saved = registration.read_bytes()
+        assert manage(FORM, {"expected_revision": 0, "endpoint": second}, cookie)[0] == 409
+        assert registration.read_bytes() == saved
+        assert manage(FORM, {"expected_revision": 1, "endpoint": endpoint}, cookie)[0] == 409
+        assert registration.read_bytes() == saved
+        assert manage(FORM, {"expected_revision": 1, "endpoint": second}, cookie)[0] == 201
         assert catalog(key) == []
         assert registration.stat().st_mode & 0o777 == 0o600
     assert (state / "policy.json").read_bytes() == initial_policy
     with start(binary, state):
         assert not (state / "dashboard" / "setup-code").exists()
         assert key_file.read_text().strip() == key
-        assert catalog(key) == ["local-chat"]
+        assert catalog(key) == ["local-chat", "second-chat"]
+        for alias in ("local-chat", "second-chat"):
+            for _ in range(50):
+                status, _, body = request(4011, "/v1/chat/completions", "POST",
+                    {"model": alias, "max_tokens": 1, "messages":[{"role":"user","content":"Hi"}]},
+                    {"Authorization": f"Bearer {key}"})
+                if status == 200:
+                    break
+                assert status in (429, 503), (status, body)
+                time.sleep(0.1)
+            else:
+                raise AssertionError("registered route never became ready")
+            assert json.loads(body)["choices"][0]["message"]["content"] == "ok"
         status, headers, _ = manage("/dashboard/login", account)
         assert status == 204
         cookie = headers["Set-Cookie"].split(";", 1)[0]
         assert json.loads(request(4012, FORM, headers={"Cookie": cookie})[2]) == {
-            "saved": True, "active": True,
+            "revision": 2, "saved_count": 2, "active_count": 2,
         }
 
     state = parent / "cli-router"
     cli("init", state)
     cli("add-endpoint", state, "cli-chat", endpoint["base_url"], endpoint["model"], 8192)
+    cli("add-endpoint", state, "cli-second", second["base_url"], second["model"], 8192)
     with start(binary, state):
-        assert catalog((state / "client.key").read_text().strip()) == ["cli-chat"]
+        assert catalog((state / "client.key").read_text().strip()) == ["cli-chat", "cli-second"]
     print("PASS: zero-endpoint startup, owner-only registration, real restart, and CLI registration")
 
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/soulsteads-router").resolve())
-    with tempfile.TemporaryDirectory(prefix="router-first-endpoint-") as directory:
-        run(binary, Path(directory))
+    with (
+        tempfile.TemporaryDirectory(prefix="router-first-endpoint-") as directory,
+        fixture_backend(complete_chat=True) as first,
+        fixture_backend(complete_chat=True) as second,
+    ):
+        run(binary, Path(directory), (first, second))

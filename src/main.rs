@@ -99,7 +99,7 @@ fn publish_reload(app: &AppState, current: &Runtime, next: Arc<Runtime>) {
     *app.current.write().unwrap() = next;
 }
 
-async fn policy_control_loop(app: Arc<AppState>, listener: UnixListener) {
+async fn policy_control_loop(app: Arc<AppState>, listener: UnixListener, allow_reload: bool) {
     loop {
         match listener.accept().await {
             Ok((mut stream, _)) => {
@@ -116,7 +116,7 @@ async fn policy_control_loop(app: Arc<AppState>, listener: UnixListener) {
                         )
                         .await;
                     }
-                    Ok(Ok(_)) if command == *b"reload\n" => {
+                    Ok(Ok(_)) if allow_reload && command == *b"reload\n" => {
                         let success = match reload_policy(&app).await {
                             Ok(()) => true,
                             Err(error) => {
@@ -865,7 +865,9 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let (policy_control, policy_socket) =
         bind_policy_control(&path, policy_socket_store.as_deref().map(Path::new))?;
     let policy_control_guard = ControlSocketGuard::new(policy_socket)?;
-    tokio::spawn(policy_control_loop(app_state.clone(), policy_control));
+    tokio::spawn(policy_control_loop(
+        app_state.clone(), policy_control, setup_dir.is_none(),
+    ));
     tokio::spawn(refresh_loop(app_state.clone()));
     let app = Router::new()
         .merge(hindsight::routes())
