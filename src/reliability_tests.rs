@@ -656,6 +656,99 @@ async fn check_managed_chat_finish_reasons(reopened: bool) {
 }
 
 #[tokio::test]
+async fn managed_chat_tool_parse_failure_isolated_from_route_health() {
+    let error = json!({"error": {
+        "object": "error", "type": "malformed_tool_call", "code": 500,
+        "param": null, "message": "fixture diagnostic, not downstream content"
+    }});
+    let mut other_error = error.clone();
+    other_error["error"]["type"] = json!("internal_error");
+    let mut mixed_frame = error.clone();
+    mixed_frame["choices"] = json!([{ "delta": {"content":"not a valid chunk"} }]);
+    for (event, request_local) in [(error, true), (other_error, false), (mixed_frame, false)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let backend = {
+            let calls = calls.clone();
+            post(move || {
+                let call = calls.fetch_add(1, Ordering::Relaxed);
+                let event = event.clone();
+                async move {
+                    let first = json!({"model":"fixture","choices":[{
+                        "index":0,"delta":{"content":"prefix"},"finish_reason":null
+                    }]});
+                    let last = if call == 0 {
+                        event
+                    } else {
+                        json!({"model":"fixture","choices":[{
+                            "index":0,"delta":{"content":"recovered"},"finish_reason":"stop"
+                        }]})
+                    };
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        format!("data: {first}\n\ndata: {last}\n\ndata: [DONE]\n\n"),
+                    )
+                }
+            })
+        };
+        let app = axum::Router::new().route("/v1/chat/completions", backend);
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let routes = [MockRoute {
+            address,
+            task,
+            calls,
+        }];
+        let (_dir, runtime, headers) = fixture(&routes, "chat");
+        let streaming = json!({"stream":true});
+        let first = invoke(runtime.clone(), headers.clone(), "chat", streaming.clone()).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let mut body = first.into_body().into_data_stream();
+        assert!(
+            body.next()
+                .await
+                .unwrap()
+                .unwrap()
+                .windows(6)
+                .any(|w| w == b"prefix")
+        );
+        assert!(
+            body.next().await.unwrap().is_err(),
+            "failed request must not produce a terminal success frame"
+        );
+        assert!(body.next().await.is_none());
+        assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1, "no replay");
+        assert_eq!(runtime.upstream_errors.load(Ordering::Relaxed), 1);
+        assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 0);
+        // The physical slot stays held until the upstream drain observes EOF.
+        let permit = tokio::time::timeout(Duration::from_secs(1), runtime.semaphores[0].acquire())
+            .await
+            .expect("upstream response was not drained")
+            .unwrap();
+        drop(permit);
+        let next = invoke(runtime.clone(), headers, "chat", streaming).await;
+        if request_local {
+            assert_eq!(
+                next.status(),
+                StatusCode::OK,
+                "a malformed tool call must not cool the route"
+            );
+            let body = axum::body::to_bytes(next.into_body(), 4096).await.unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            assert!(body.contains("recovered") && body.contains("[DONE]"));
+            assert_eq!(runtime.route_completions[0].load(Ordering::Relaxed), 1);
+            assert_eq!(routes[0].calls.load(Ordering::Relaxed), 2);
+        } else {
+            assert_eq!(next.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(next.into_body(), 4096).await.unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["code"], "no_serving_capacity");
+            assert_eq!(routes[0].calls.load(Ordering::Relaxed), 1);
+        }
+    }
+}
+
+#[tokio::test]
 async fn remediation_terminal_only_fails() {
     let routes = vec![
         mock_http(

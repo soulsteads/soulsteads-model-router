@@ -19,6 +19,7 @@ pub(super) enum StreamFailure {
     FirstOutput,
     Idle,
     Deadline,
+    MalformedToolCall,
     Invalid(&'static str),
     Transport,
 }
@@ -28,12 +29,19 @@ impl StreamFailure {
             Self::FirstOutput => "first_output_timeout",
             Self::Idle => "stream_idle_timeout",
             Self::Deadline => "deadline_exceeded",
+            Self::MalformedToolCall => "malformed_tool_call",
             Self::Invalid(_) => "stream_validation",
             Self::Transport => "stream_transport",
         }
     }
-    fn local_timeout(self) -> bool {
-        matches!(self, Self::FirstOutput | Self::Idle | Self::Deadline)
+    fn affects_route_health(self) -> bool {
+        matches!(self, Self::Invalid(_) | Self::Transport)
+    }
+}
+
+impl From<&'static str> for StreamFailure {
+    fn from(reason: &'static str) -> Self {
+        Self::Invalid(reason)
     }
 }
 
@@ -628,36 +636,50 @@ fn normalize_event(
     needs_tail: bool,
     response_state: &mut ResponseStreamState,
     tools: &mut ChatToolFragments,
-) -> Result<(Vec<u8>, bool, bool, bool), &'static str> {
+) -> Result<(Vec<u8>, bool, bool, bool), StreamFailure> {
     if matches!(
         event.event.as_deref(),
         Some("error" | "response.error" | "response.failed")
     ) {
-        return Err("Upstream SSE error");
+        return Err("Upstream SSE error".into());
     }
     let Some(data) = event.data.as_ref() else {
         return Ok((event.encode(None), false, false, false));
     };
     if data == b"[DONE]" {
         if responses {
-            return Err("Responses terminal missing");
+            return Err("Responses terminal missing".into());
         }
         if !tools.complete(model) {
-            return Err("Incomplete tool calls");
+            return Err("Incomplete tool calls".into());
         }
         if !tools.choices_complete() {
-            return Err("Missing choice finish reason");
+            return Err("Missing choice finish reason".into());
         }
         return Ok((event.encode(Some(b"[DONE]")), true, false, false));
     }
     let mut value: Value = serde_json::from_slice(data).map_err(|_| "Invalid SSE data")?;
+    // SGLang emits a data-only error after rejecting a generated tool call.
+    // Fail this request without accepting the event or cooling the route.
+    if !responses
+        && event.event.is_none()
+        && let Some(envelope) = value.as_object()
+        && envelope.len() == 1
+        && let Some(error) = envelope.get("error").and_then(Value::as_object)
+        && error.get("object").and_then(Value::as_str) == Some("error")
+        && error.get("type").and_then(Value::as_str) == Some("malformed_tool_call")
+        && error.get("code").and_then(Value::as_u64) == Some(500)
+        && error.get("message").is_some_and(Value::is_string)
+    {
+        return Err(StreamFailure::MalformedToolCall);
+    }
     if !valid_envelope(&value, model, false) {
-        return Err("Invalid SSE envelope");
+        return Err("Invalid SSE envelope".into());
     }
     let mut terminal = false;
     if responses {
         if super::upstream::responses_semantic_error(&value) {
-            return Err("Responses semantic error");
+            return Err("Responses semantic error".into());
         }
         let kind = value
             .get("type")
@@ -668,14 +690,14 @@ fn normalize_event(
             || matches!(kind.as_str(), "response.failed" | "response.error")
             || event.event.as_ref().is_some_and(|name| name != &kind)
         {
-            return Err("Upstream Responses event failed");
+            return Err("Upstream Responses event failed".into());
         }
         // Track response envelope IDs, not item or tool call IDs. Omitting an
         // ID does not reset the identity established by an earlier event.
         if let Some(id) = value.get("response").and_then(|r| r.get("id")) {
             let id = id.as_str().ok_or("Invalid Responses ID")?;
             match response_state.id.as_deref() {
-                Some(previous) if previous != id => return Err("Responses ID changed"),
+                Some(previous) if previous != id => return Err("Responses ID changed".into()),
                 Some(_) => {}
                 None => response_state.id = Some(id.to_owned()),
             }
@@ -686,7 +708,7 @@ fn normalize_event(
                 .and_then(Value::as_object)
                 .is_some_and(|object| object.get("error").is_some_and(|e| !e.is_null()))
             {
-                return Err("Responses semantic error");
+                return Err("Responses semantic error".into());
             }
         }
         let completed = matches!(kind.as_str(), "response.completed" | "response.incomplete");
@@ -709,11 +731,11 @@ fn normalize_event(
                         })
             };
             if !valid_terminal {
-                return Err("Invalid terminal Responses object");
+                return Err("Invalid terminal Responses object".into());
             }
             if kind == "response.done" {
                 if !needs_tail || !response_state.saw_completed {
-                    return Err("Responses tail out of order");
+                    return Err("Responses tail out of order".into());
                 }
                 terminal = true;
             } else {
@@ -725,18 +747,18 @@ fn normalize_event(
             if !valid_envelope(response, model, true)
                 || response.get("object").and_then(Value::as_str) != Some("response")
             {
-                return Err("Invalid Responses object");
+                return Err("Invalid Responses object".into());
             }
             response["model"] = Value::String(alias.to_owned());
         }
         if value.get("delta").is_some_and(|delta| !delta.is_string()) {
-            return Err("Invalid Responses delta");
+            return Err("Invalid Responses delta".into());
         }
         response_state.text.observe(&kind, &value)?;
         response_state.arguments.observe(&kind, &value)?;
     } else {
         if !valid_chat_chunk(&value, model) {
-            return Err("Invalid chat chunk");
+            return Err("Invalid chat chunk".into());
         }
         tools.absorb(&value)?;
     }
@@ -859,7 +881,7 @@ pub(super) fn validated_sse_with_tools(
                         yield Ok(Bytes::from(bytes));
                         if let Some(clock) = &mut clock { clock.pause(suspended.elapsed()); }
                     }
-                    Err(error) => break 'upstream StreamFailure::Invalid(error),
+                    Err(failure) => break 'upstream failure,
                 }
             }
         };
@@ -867,7 +889,7 @@ pub(super) fn validated_sse_with_tools(
         drop(permits.take());
         runtime.upstream_errors.fetch_add(1, Ordering::Relaxed);
         crate::audit::backend("failed");
-        if !failure.local_timeout() { mark_failure(&runtime, route_idx); }
+        if failure.affects_route_health() { mark_failure(&runtime, route_idx); }
         // Only static validator reasons, never response bytes or tool arguments.
         let validation_reason = match failure { StreamFailure::Invalid(reason) => Some(reason), _ => None };
         warn!(route=%runtime.policy.routes[route_idx].config.name,error_category=failure.category(),validation_reason, "upstream stream failed");
