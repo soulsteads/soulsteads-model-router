@@ -1,7 +1,10 @@
 """Exercise the exact artifact manifest code with local files and read-only stubs."""
 from hashlib import sha256
+import os
 from pathlib import Path
 import runpy
+import shutil
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -98,6 +101,42 @@ class ReleaseAssets(unittest.TestCase):
         payload["digest"] = "sha256:" + "f"*64
         with self.assertRaisesRegex(ValueError, "must cover"):
             self.verify(assets, manifest)
+
+    @unittest.skipUnless(shutil.which("openssl") and shutil.which("jq"), "requires native release build tools")
+    def test_release_smoke_uses_relative_path_in_private_fixture(self):
+        # Execute the actual smoke block with a controlled binary and an
+        # intentionally long runner directory. Native package jobs use the
+        # real Router binary in the same block.
+        scratch = self.root.resolve() / ("runner-" + "x" * 120)
+        scratch.mkdir(mode=0o700)
+        bundle_name = "fixture-bundle"
+        bundle = scratch / bundle_name
+        bundle.mkdir(mode=0o700)
+        binary = bundle / "soulsteads-router"
+        binary.write_text("""#!/usr/bin/env python3
+import os
+from pathlib import Path
+import stat
+import sys
+
+root = Path.cwd()
+assert sys.argv[1:] == ["--check-config", "./smoke.yaml"]
+assert root.parent == Path(os.environ["RUNNER_TEMP"])
+assert root.name.startswith("soulsteads-router-smoke.")
+assert root.stat().st_uid == os.geteuid()
+assert stat.S_IMODE(root.stat().st_mode) == 0o700
+assert len(os.fsencode(root / "smoke.yaml.policy.sock")) > 107
+assert (root / "smoke.yaml").is_file()
+assert stat.S_IMODE((root / "smoke.key").stat().st_mode) == 0o600
+""")
+        binary.chmod(0o700)
+        builder = (ROOT / "scripts/build-release-bundle.sh").read_text()
+        block = builder.split("# Validate a disposable configuration without starting the service.\n", 1)[1]
+        block = block.split("\ncargo +1.100.0 metadata", 1)[0]
+        subprocess.run(["bash", "-c", "set -euo pipefail\n" + block],
+                       env=dict(os.environ, RUNNER_TEMP=str(scratch), bundle=bundle_name),
+                       check=True, capture_output=True, timeout=15)
+        self.assertEqual(list(scratch.iterdir()), [bundle])
 
     def test_actions_only_packages_before_release(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
