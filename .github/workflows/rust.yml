@@ -29,8 +29,10 @@ jobs:
         save-if: ${{ ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
     - run: cargo build --locked
     - run: cargo test --locked
+    - run: python3 -B tests/test_release_bootstrap.py
     - run: python3 -B tests/service_install_validation.py --binary target/debug/soulsteads-router
     - run: python3 -B tests/dashboard_http.py
+    - run: python3 -B tests/first_endpoint_setup.py
     - run: python3 -B tests/operator_key_onboarding.py target/debug/soulsteads-router
     - run: python3 -B tests/audio_http.py
 
@@ -52,6 +54,16 @@ jobs:
         save-if: ${{ ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
     - name: Build
       run: cargo build --locked --verbose
+    - name: Check the README bootstrap download failure
+      run: python3 -B tests/test_release_bootstrap.py
+    - name: Install the published release with the product script
+      shell: bash
+      run: |
+        qa_home=$(mktemp -d "$RUNNER_TEMP/model-router-release-install.XXXXXXXX")
+        trap 'rm -rf -- "$qa_home"' EXIT
+        cat scripts/install-release.sh | env HOME="$qa_home" TMPDIR="$qa_home" XDG_CONFIG_HOME="$qa_home/.config" XDG_DATA_HOME="$qa_home/.local/share" SOULSTEADS_BIN_DIR="$qa_home/.local/bin" bash
+        test -x "$qa_home/.local/bin/soulsteads-router"
+        "$qa_home/.local/bin/soulsteads-router" --version | grep -F '0.4.0'
     - name: Verify standalone Bash quickstart
       run: |
         python3 -B tests/test_quickstart_startup.py -v
@@ -70,6 +82,7 @@ jobs:
         node "$browser_dir/node_modules/playwright/cli.js" install --with-deps --only-shell chromium
         python3 -B tests/dashboard_http.py --browser
         python3 -B tests/operator_key_onboarding.py target/debug/soulsteads-router --browser
+        python3 -B tests/first_endpoint_setup.py --browser
     - name: Audio HTTP integration
       run: python3 -B tests/audio_http.py
     - name: Run tests
