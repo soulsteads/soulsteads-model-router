@@ -50,8 +50,9 @@ try {
   await livePolicy.getByText("Detailed selection order", {exact: true}).click();
   const selectionMap = live.getByRole("list", { name: "Selection order for smart-chat" });
   const liveFlow = live.getByRole("region", { name: "Routing flow for smart-chat" });
-  assert.match(await liveFlow.innerText(), /Incoming request[\s\S]*smart-chat[\s\S]*Rule 1[\s\S]*large-tools[\s\S]*smart-large[\s\S]*local \(serving\)/);
-  assert.match(await liveFlow.innerText(), /Local decision model[\s\S]*Decision candidates[\s\S]*fixture-cloud/);
+  // Chromium includes the flow labels' CSS text-transform in innerText.
+  assert.match(await liveFlow.innerText(), /Incoming request[\s\S]*smart-chat[\s\S]*Rule 1[\s\S]*large-tools[\s\S]*smart-large[\s\S]*local \(serving\)/i);
+  assert.match(await liveFlow.innerText(), /Local decision model[\s\S]*Decision candidates[\s\S]*fixture-cloud/i);
   assert.match(await liveFlow.innerText(), /Unused default[\s\S]*Not a fallback after a judge failure/);
   assert.equal(await liveFlow.getByRole("button").count(), 0, "observational graph is read-only");
   assert.equal(await liveFlow.locator('[aria-current="step"]').count(), 0);
@@ -266,7 +267,7 @@ try {
   assert.doesNotMatch(routingText, /fixture-credential|other-credential|fixture-policy-sha/);
   assert.doesNotMatch(routingText, /0123456789abcdef0123456789abcdef/);
   const shadowFlow = page.getByRole("region", { name: "Routing flow for fixture-shadow" });
-  assert.match(await shadowFlow.innerText(), /Shadow baseline[\s\S]*All requests use this target[\s\S]*Advisory rule 1[\s\S]*Never changes serving target/);
+  assert.match(await shadowFlow.innerText(), /Shadow baseline[\s\S]*All requests use this target[\s\S]*Advisory rule 1[\s\S]*Never changes serving target/i);
   const stackedPath = shadowFlow.locator(".flow-path").first();
   const [firstTop, lastTop] = await stackedPath.locator(".flow-condition, .flow-destination").evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().top));
   assert.ok(firstTop < lastTop, "flow branches stack at phone width");
@@ -359,7 +360,8 @@ try {
   assert.doesNotMatch(await shadow.innerText(), /alpha-healthy|decision model/);
   await page.getByLabel(/Image for fixture-shadow simulation/i).check();
   assert.match(await shadow.innerText(), /Configured shadow default: target-small[\s\S]*Advisory match indeterminate: text-first → target-large/);
-  assert.match(await shadowCard.locator('[aria-current="step"]').innerText(), /Default target[\s\S]*target-small/);
+  assert.match(await shadowMap.locator('[aria-current="step"]').innerText(), /Default target[\s\S]*target-small/);
+  assert.match(await shadowFlow.locator('[aria-current="step"]').innerText(), /Shadow baseline[\s\S]*target-small/);
   assert.equal(await page.locator("#route-result-count").getAttribute("aria-live"), "polite");
   assert.equal(await page.getByLabel("Eligibility").getAttribute("id"), "route-eligibility-filter");
   await page.locator("#route-filter").focus();

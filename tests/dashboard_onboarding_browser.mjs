@@ -108,13 +108,16 @@ try {
   await visual.getByLabel("Visual target for rule 2").selectOption("smart-small");
   assert.equal(await second.getByLabel("Target", { exact: true }).inputValue(), "smart-small");
   await visual.getByRole("group", { name: "Visual rule 2 controls" }).getByRole("button", { name: "Earlier" }).click();
-  assert.match(await visual.innerText(), /Rule 1[\s\S]*simple[\s\S]*smart-small[\s\S]*Rule 2[\s\S]*tools[\s\S]*smart-large/);
+  assert.match(await visual.innerText(), /Rule 1[\s\S]*simple[\s\S]*smart-small[\s\S]*Rule 2[\s\S]*tools[\s\S]*smart-large/i);
   assert.equal(await draft.getByRole("group", { name: "Rule 1", exact: true }).getByLabel("Rule ID").inputValue(), "simple");
   // Add/remove controls change the same draft, without a separate policy writer.
   await visual.getByRole("button", { name: "Add route rule" }).click();
-  await draft.getByRole("group", { name: "Rule 3", exact: true }).getByLabel("Rule ID").fill("temporary");
+  const thirdRule = draft.getByRole("group", { name: "Rule 3", exact: true });
+  const thirdId = thirdRule.getByLabel("Rule ID");
+  await thirdId.fill("temporary");
+  assert.equal(await thirdId.evaluate(node => node === document.activeElement), true);
   await visual.getByRole("group", { name: "Visual rule 3 controls" }).getByRole("button", { name: "Remove rule" }).click();
-  assert.equal(await draft.getByRole("group", { name: "Rule 3", exact: true }).count(), 0);
+  assert.equal(await thirdRule.count(), 0, "the first click after editing the rule removes it");
   await draft.getByLabel("Use local decision model").check();
   const judge = draft.getByLabel("Decision model", { exact: true });
   assert.equal(await judge.getByRole("option", { name: /fixture-cloud/ }).count(), 0, "the judge cannot be a cloud alias");

@@ -999,8 +999,13 @@
       initialPolicy.rules.forEach(rule => addRule(rule));
     }
     syncJudge();
-    editor.addEventListener("input", event => { if (!draftFlow.contains(event.target)) invalidateEdit(); });
-    editor.addEventListener("change", event => { if (!draftFlow.contains(event.target)) { syncJudge(); invalidateEdit(); } });
+    editor.addEventListener("input", event => {
+      if (draftFlow.contains(event.target)) return;
+      // A text field's change event fires on blur, during a pointer click.
+      // Redrawing then would replace the flow control before it receives the click.
+      syncJudge();
+      invalidateEdit();
+    });
     redrawFlow();
     editor.addEventListener("submit", async (event) => {
       event.preventDefault();
