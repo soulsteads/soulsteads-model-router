@@ -1551,7 +1551,7 @@ async fn policy_control_status_stays_within_cli_read_limit_after_receipt() {
     let runtime = app.current();
     let (listener, socket) = bind_policy_control(&path, None).unwrap();
     let _guard = ControlSocketGuard::new(socket.clone()).unwrap();
-    let server = tokio::spawn(policy_control_loop(app, listener));
+    let server = tokio::spawn(policy_control_loop(app, listener, true));
     let read_status = || async {
         let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
         stream.write_all(b"status\n").await.unwrap();
