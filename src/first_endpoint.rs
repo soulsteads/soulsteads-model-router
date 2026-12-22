@@ -283,6 +283,8 @@ fn init(path: &Path) -> io::Result<()> {
         .file_name()
         .ok_or_else(|| invalid("Supply a new Router setup directory"))?;
     let dir_path = root.join(name);
+    // The documented startup/service command uses the absolute config path.
+    crate::auth_control::validate_control_paths(&dir_path.join("config.yaml"), None)?;
     let bytes = policy(&dir_path, None)?;
     let key = format!("{}\n", random_token()?);
     let name = CString::new(name.as_bytes()).map_err(io::Error::other)?;
