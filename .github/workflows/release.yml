@@ -31,6 +31,7 @@ on:
       - tests/test_debian_package.py
       - 'tests/test_release_*.py'
       - tests/release_request_logging.py
+      - tests/first_endpoint_setup.py
       - tests/service_install_validation.py
       - Cargo.toml
       - Cargo.lock
@@ -127,6 +128,9 @@ jobs:
           test -s "$scratch/installed/$bundle/dependency-notices/INDEX.tsv"
           python3 -B tests/service_install_validation.py --binary "$binary"
           python3 -B tests/release_request_logging.py --binary "$binary"
+          # Qualify the exact unpacked release binary, not just target/debug.
+          "$binary" setup --help | grep -F 'setup init DIR'
+          python3 -B tests/first_endpoint_setup.py "$binary"
           if [[ "$PLATFORM" == linux-* ]]; then
             deb=$(python3 -B scripts/package-deb.py "$scratch/$bundle" dist)
             [[ "$(dpkg-deb -f "$deb" Architecture)" == "$DEBIAN_ARCH" ]]

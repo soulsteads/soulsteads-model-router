@@ -83,7 +83,8 @@ fn open_child(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
             dir.as_raw_fd(),
             name.as_ptr(),
             flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::mode_t,
+            // openat is variadic: Darwin's 16-bit mode_t must be promoted.
+            0o600 as libc::c_uint,
         )
     };
     if fd < 0 {
@@ -308,6 +309,11 @@ fn init(path: &Path) -> io::Result<()> {
 
 pub(super) fn run(args: &[String]) -> io::Result<()> {
     match args {
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("Usage: soulsteads-router setup init DIR | setup add-endpoint DIR ALIAS BASE_URL MODEL CONTEXT");
+            println!("Initialize an empty private Router config, then connect a running model server when ready.");
+            Ok(())
+        }
         [command, dir] if command == "init" => init(Path::new(dir)),
         [command, dir, alias, base_url, model, context_limit] if command == "add-endpoint" => {
             save(
