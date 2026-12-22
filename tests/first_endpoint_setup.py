@@ -1,5 +1,6 @@
 """Exercise durable setup, owner registration, and unchanged inference auth."""
 
+import argparse
 import contextlib
 import http.client
 import json
@@ -157,11 +158,45 @@ def run(binary, parent, ports):
     print("PASS: zero-endpoint startup, owner-only registration, real restart, and CLI registration")
 
 
+def run_browser(binary, parent, port):
+    state = parent / "chromium-router"
+    subprocess.run([binary, "setup", "init", str(state)], check=True, capture_output=True, timeout=10)
+    browser_tmp = parent / "t"
+    browser_tmp.mkdir(mode=0o700)
+    env = dict(os.environ, TMPDIR="/proc/self/cwd/t" if sys.platform == "linux" else str(browser_tmp))
+    if module := env.get("SOULSTEADS_PLAYWRIGHT_MODULE"):
+        env["SOULSTEADS_PLAYWRIGHT_MODULE"] = str(Path(module).resolve())
+    driver = Path(__file__).resolve().with_name("first_endpoint_browser.mjs")
+    endpoint = {"alias": "browser-chat", "base_url": f"http://127.0.0.1:{port}/v1",
+                "model": MODEL, "context_limit": 8192}
+    account = {"username": "fixture-owner", "password": "fixture-only-browser-passphrase"}
+
+    def browser(phase, payload):
+        subprocess.run(["node", str(driver), ORIGIN, phase], input=json.dumps(payload),
+                       text=True, env=env, cwd=parent, check=True, timeout=40)
+
+    key = (state / "client.key").read_text().strip()
+    with start(binary, state):
+        code = (state / "dashboard" / "setup-code").read_text().strip()
+        browser("save", account | {"code": code, "endpoint": endpoint})
+        assert catalog(key) == []
+    with start(binary, state):
+        browser("active", account)
+        assert catalog(key) == [endpoint["alias"]]
+    print("PASS: Chromium saved an endpoint, showed restart required, and showed it active after restart")
+
+
 if __name__ == "__main__":
-    binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/soulsteads-router").resolve())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", nargs="?", default="target/debug/soulsteads-router")
+    parser.add_argument("--browser", action="store_true", help="also run the first-run Chromium form")
+    args = parser.parse_args()
+    binary = str(Path(args.binary).resolve())
     with (
         tempfile.TemporaryDirectory(prefix="router-first-endpoint-") as directory,
         fixture_backend(complete_chat=True) as first,
         fixture_backend(complete_chat=True) as second,
     ):
         run(binary, Path(directory), (first, second))
+        if args.browser:
+            run_browser(binary, Path(directory), first)
