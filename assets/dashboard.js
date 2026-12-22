@@ -626,7 +626,7 @@
     if (projection.default_target != null && !targetExists(projection.default_target)) return null;
     if (projection.decision_model != null) {
       if (!targetExists(projection.decision_model) || catalog[projection.decision_model] !== "local"
-        || projection.mode === "shadow" || !Array.isArray(projection.decision_targets)
+        || !Array.isArray(projection.decision_targets)
         || !projection.decision_targets.every(targetExists)
         || JSON.stringify(Object.keys(catalog).filter(key => projection.decision_targets.includes(key))) !== JSON.stringify(projection.decision_targets)
         || !Number.isSafeInteger(projection.decision_timeout_seconds)
@@ -698,13 +698,13 @@
     const mode = options(draftField(basics, "Mode", "select"), [["active", "Active · serves selected target"], ["shadow", "Shadow · serves default only"]]);
     const version = draftField(basics, "Version (optional)", "input", { maxLength: 64 });
     const fallback = fillTargets(draftField(basics, "Default target", "select"), "No default", false);
-    editor.append(element("p", "Rules run top to bottom. When a judge is enabled, a rule miss goes to the judge, not the default. A failed decision never escalates or falls back. Shadow mode never calls the judge.", "section-note"));
+    editor.append(element("p", "In Active mode, a rule miss goes to the configured judge, not the default. A failed decision never escalates or falls back. Shadow mode keeps the judge settings but never calls the judge.", "section-note"));
     const rows = element("div", undefined, "draft-rules");
     const rules = [];
     const add = draftButton("Add rule", () => addRule());
     editor.append(rows, add);
 
-    const useJudge = draftField(editor, "Use local decision model", "input", { type: "checkbox" });
+    const useJudge = draftField(editor, "Configure local decision model", "input", { type: "checkbox" });
     useJudge.parentElement.classList.add("draft-checkbox");
     const judgeFields = element("fieldset", undefined, "draft-grid");
     judgeFields.append(element("legend", "Decision settings"));
@@ -764,10 +764,9 @@
       redrawFlow();
     }
     function syncJudge() {
-      const shadow = mode.value === "shadow";
-      useJudge.disabled = shadow || (!useJudge.checked && !Object.values(catalog).includes("local"));
-      judgeFields.disabled = judgeFields.hidden = useJudge.disabled || !useJudge.checked;
-      fallback.required = shadow;
+      useJudge.disabled = !useJudge.checked && !Object.values(catalog).includes("local");
+      judgeFields.disabled = judgeFields.hidden = !useJudge.checked;
+      fallback.required = mode.value === "shadow";
     }
     function syncRows() {
       rules.forEach((row, index) => {
@@ -857,7 +856,7 @@
       const policy = { mode: mode.value, rules: rules.map((row) => row.toPolicy()) };
       if (version.value) policy.version = version.value;
       if (fallback.value) policy.default_target = fallback.value;
-      if (!judgeFields.disabled) {
+      if (useJudge.checked) {
         policy.decision_model = judge.value;
         policy.decision_targets = [...candidates.selectedOptions].map((option) => option.value);
         policy.decision_timeout_seconds = timeout.valueAsNumber;

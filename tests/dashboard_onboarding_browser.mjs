@@ -39,6 +39,36 @@ try {
   assert.equal(await replacement.getByRole("group", {name: "Rule 1", exact: true}).count(), 0);
   await replacement.getByRole("button", {name: "Discard draft"}).click();
 
+  // A mode-only edit must round-trip the real policy through the validator.
+  const readValidatedPolicy = async (editor, alias) => {
+    await editor.getByRole("button", { name: "Validate draft" }).click();
+    await editor.getByText("Draft validated. Nothing was applied.").waitFor();
+    const exported = await editor.getByLabel("Validated config fragment").inputValue();
+    return JSON.parse(exported).routing_policies[alias];
+  };
+  const openCopy = async (alias) => {
+    const card = page.locator(".routing-policy").filter({ has: page.getByRole("heading", { name: alias, exact: true }) });
+    await card.getByRole("button", { name: "Edit visual draft" }).click();
+    return page.getByRole("region", { name: "Routing policy draft" });
+  };
+  const expectedJudge = { decision_model: "local-chat", decision_targets: ["smart-small"], decision_timeout_seconds: 7 };
+  const modeDraft = await openCopy("copyable-chat");
+  const active = await readValidatedPolicy(modeDraft, "copyable-chat");
+  assert.deepEqual(active, { mode: "active", default_target: "local-chat", rules: [], ...expectedJudge });
+  await modeDraft.getByLabel("Visual routing mode", { exact: true }).selectOption("shadow");
+  const shadow = await readValidatedPolicy(modeDraft, "copyable-chat");
+  assert.deepEqual(shadow, { ...active, mode: "shadow" }, "changing mode must not remove the judge");
+  await modeDraft.getByRole("button", { name: "Discard draft" }).click();
+
+  const shadowDraft = await openCopy("copyable-shadow");
+  const shadowExport = await readValidatedPolicy(shadowDraft, "copyable-shadow");
+  assert.deepEqual(shadowExport, shadow, "reopening a configured shadow policy retains its judge");
+  await shadowDraft.getByLabel("Configure local decision model").uncheck();
+  assert.deepEqual(await readValidatedPolicy(shadowDraft, "copyable-shadow"), {
+    mode: "shadow", default_target: "local-chat", rules: [],
+  }, "explicitly removing the judge clears its settings");
+  await shadowDraft.getByRole("button", { name: "Discard draft" }).click();
+
   // Exercise lossless hydration using a synthetic observational status
   // response. Leave the real server policy intact and never validate this
   // synthetic projection against production data.
@@ -118,7 +148,7 @@ try {
   assert.equal(await thirdId.evaluate(node => node === document.activeElement), true);
   await visual.getByRole("group", { name: "Visual rule 3 controls" }).getByRole("button", { name: "Remove rule" }).click();
   assert.equal(await thirdRule.count(), 0, "the first click after editing the rule removes it");
-  await draft.getByLabel("Use local decision model").check();
+  await draft.getByLabel("Configure local decision model").check();
   const judge = draft.getByLabel("Decision model", { exact: true });
   assert.equal(await judge.getByRole("option", { name: /fixture-cloud/ }).count(), 0, "the judge cannot be a cloud alias");
   await judge.selectOption("local-chat");
@@ -185,7 +215,7 @@ try {
   await page.getByRole("button", { name: "Refresh" }).click();
   await confirmProviders.waitFor({ state: "visible" });
   await confirmProviders.click();
-  await draft.getByLabel("Use local decision model").uncheck();
+  await draft.getByLabel("Configure local decision model").uncheck();
   assert.equal(await draft.getByLabel("Validated config fragment").isVisible(), false);
   await draft.getByRole("button", { name: "Validate draft" }).click();
   await draft.getByText("Draft validated. Nothing was applied.", { exact: true }).waitFor();
