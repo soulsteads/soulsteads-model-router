@@ -122,7 +122,27 @@ pub(super) fn bind_policy_control(
     bind_control_socket(policy_control_path(policy, store))
 }
 
+/// Validate the actual pathname without binding, connecting, or creating files.
+pub(super) fn validate_control_path(socket: &Path) -> io::Result<()> {
+    std::os::unix::net::SocketAddr::from_pathname(socket).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Router control socket path is too long or invalid; choose a shorter private configuration or key store path",
+        )
+    })?;
+    Ok(())
+}
+
+pub(super) fn validate_control_paths(policy: &Path, store: Option<&Path>) -> io::Result<()> {
+    validate_control_path(&policy_control_path(policy, store))?;
+    if let Some(store) = store {
+        validate_control_path(&key_manager::control_socket_path(store))?;
+    }
+    Ok(())
+}
+
 pub(super) fn bind_control_socket(socket: PathBuf) -> io::Result<(UnixListener, PathBuf)> {
+    validate_control_path(&socket)?;
     let parent = socket
         .parent()
         .ok_or_else(|| io::Error::other("control socket needs a parent"))?;

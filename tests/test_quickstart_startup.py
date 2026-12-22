@@ -15,7 +15,7 @@ INSTALLER = Path(__file__).resolve().parents[1] / "install.sh"
 
 class QuickstartStartupTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix="router-startup-")
+        directory = tempfile.TemporaryDirectory(prefix="rs-", dir="/tmp")
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.state = self.root / "state"
@@ -42,6 +42,17 @@ class QuickstartStartupTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.state.exists(), "occupied port must be refused before writing state")
         self.assertIn("Router port is unavailable", result.stderr)
+
+    def test_long_socket_path_is_refused_before_writing_state(self):
+        self.state = self.root / ("nested-" + "x" * 100)
+        self.make_child("exit 1\n")
+        with socket.socket() as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            port = reserve.getsockname()[1]
+        result = subprocess.run(self.command(port), capture_output=True, text=True, timeout=8)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.state.exists(), "long path must be refused before writing state")
+        self.assertIn("Router control socket path is too long", result.stderr)
 
     def test_interrupt_before_verified_completion_fails_and_reaps_child(self):
         self.make_child("printf '%s\\n' \"$$\" > child.started\nexec sleep 30\n")

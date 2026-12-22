@@ -87,6 +87,11 @@ def run(binary, parent, port):
     account = {"username": "router-owner", "password": "test-only router owner password"}
     cli = lambda *args: subprocess.run([binary, "setup", *map(str, args)], check=True,
                                        capture_output=True, timeout=10)
+    long_state = parent / ("nested-" + "x" * 110)
+    refusal = subprocess.run([binary, "setup", "init", str(long_state)],
+                             capture_output=True, text=True, timeout=10)
+    assert refusal.returncode != 0 and "control socket path is too long" in refusal.stderr
+    assert not long_state.exists(), "setup must reject a long path before creating credentials"
     cli("init", state)
     config = state / "config.yaml"
     assert config.is_file(), "setup init must generate the normal config.yaml"
@@ -100,6 +105,15 @@ def run(binary, parent, port):
                               capture_output=True, timeout=10)
 
     assert check("--check-config").returncode == 0
+    # A manually prepared policy must get the same diagnostic before startup.
+    long_config = state / ("policy-" + "x" * 110 + ".yaml")
+    long_config.write_bytes(initial_policy)
+    for command in (["--check-config"], []):
+        refusal = subprocess.run([binary, *command, str(long_config)],
+                                 capture_output=True, text=True, timeout=10)
+        assert refusal.returncode != 0 and "control socket path is too long" in refusal.stderr
+        assert "policy activated" not in refusal.stdout
+    assert long_config.read_bytes() == initial_policy
     with start(binary, state, onboarding=False):
         assert manage(FORM, endpoint)[0] == 404
     with start(binary, state):
@@ -223,10 +237,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
     with (
-        tempfile.TemporaryDirectory(prefix="router-first-endpoint-") as directory,
+        tempfile.TemporaryDirectory(prefix="rfe-", dir="/tmp") as directory,
         fixture_backend(complete_chat=True) as first,
 
     ):
-        run(binary, Path(directory), first)
+        parent = Path(directory).resolve()
+        run(binary, parent, first)
         if args.browser:
-            run_browser(binary, Path(directory), first)
+            run_browser(binary, parent, first)

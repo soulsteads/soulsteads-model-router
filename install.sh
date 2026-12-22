@@ -60,6 +60,13 @@ if not binary:
 state = args.state.absolute()
 if state.exists() or state.is_symlink():
     parser.error("--state already exists; use a new directory or restart its existing policy directly")
+# Router uses a pathname Unix socket at policy.yaml.policy.sock. Check the
+# exact absolute path passed to the binary before downloading or writing keys.
+# sun_path includes the terminating NUL: Linux 108 bytes, Darwin 104 bytes.
+socket_path = state / "policy.yaml.policy.sock"
+socket_limit = 103 if platform.system() == "Darwin" else 107
+if len(os.fsencode(socket_path)) > socket_limit:
+    parser.error("Router control socket path is too long; choose a shorter private --state directory (path limit includes policy.yaml.policy.sock)")
 try:
     with socket.socket() as reservation:
         reservation.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
