@@ -57,7 +57,11 @@ routes:
 aliases:
   fixture: {context_limit: 2000, capabilities: [text], routes: [{route: fixture, priority: 10}]}
 YAML
-  "$RUNNER_TEMP/$bundle/soulsteads-router" --check-config "$smoke/smoke.yaml" >&2
+  # The private smoke directory is already canonical and owned by this runner.
+  # Use a relative config pathname so its derived Unix socket name is short,
+  # regardless of the CI runner's absolute scratch-directory length.
+  cd -- "$smoke"
+  "$RUNNER_TEMP/$bundle/soulsteads-router" --check-config ./smoke.yaml >&2
 )
 cargo +1.100.0 metadata --format-version 1 --locked --filter-platform "$target" > "$RUNNER_TEMP/cargo-metadata.json"
 python3 - "$RUNNER_TEMP/cargo-metadata.json" "$RUNNER_TEMP/$bundle" <<'PY'
