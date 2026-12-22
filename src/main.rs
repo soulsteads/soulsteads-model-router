@@ -816,7 +816,8 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("usage: soulsteads-router [--check-config|reload] CONFIG.yaml | status [CONFIG.yaml] [--json] | keys ...".into()),
     };
     if check {
-        config::load(&path)?;
+        let policy = config::load(&path)?;
+        validate_control_paths(&path, policy.config.key_store.as_deref().map(Path::new))?;
         println!("soulsteads-router configuration valid");
         return Ok(());
     }
@@ -829,6 +830,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| format!("cannot acquire key store lock: {error}"))?;
     let policy = config::load_parsed(parsed)?;
     let policy_socket_store = policy.config.key_store.clone();
+    validate_control_paths(&path, policy_socket_store.as_deref().map(Path::new))?;
     let app_state = Arc::new(AppState::new(path.clone(), policy)?);
     let runtime = app_state.current();
     info!(build_source_sha256=audit_identity::BUILD, build_source_revision=env!("SOULSTEADS_ROUTER_SOURCE_REVISION"), build_source_state=env!("SOULSTEADS_ROUTER_SOURCE_STATE"), policy_sha256=%runtime.policy_digest, policy_generation=runtime.policy_generation, "policy activated");

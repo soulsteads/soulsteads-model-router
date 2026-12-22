@@ -164,6 +164,17 @@ def main(browser: bool) -> None:
                     "    decision_model: local-chat",
                     "    decision_targets: [smart-large, smart-small, fixture-cloud]",
                     "    decision_prompt: classify the request",
+                    "  copyable-chat:",
+                    "    default_target: local-chat",
+                    "    decision_model: local-chat",
+                    "    decision_targets: [smart-small]",
+                    "    decision_timeout_seconds: 7",
+                    "  copyable-shadow:",
+                    "    mode: shadow",
+                    "    default_target: local-chat",
+                    "    decision_model: local-chat",
+                    "    decision_targets: [smart-small]",
+                    "    decision_timeout_seconds: 7",
                     "",
                 ]
             )
@@ -240,7 +251,7 @@ def main(browser: bool) -> None:
             assert (metrics["status"], metrics["slots_total"], metrics["requests_running"]) == ("partial", 3, 1), metrics
             assert set(("routes", "requests_total", "rejects_total", "upstream_errors_total")) <= set(payload)
             policies = payload["routing_policies"]
-            assert set(policies) == {"smart-chat"}, policies
+            assert set(policies) == {"smart-chat", "copyable-chat", "copyable-shadow"}, policies
             smart = policies["smart-chat"]
             assert smart["projection"] == {
                 "mode": "active",

@@ -321,3 +321,42 @@ body:has(#operator-form) [hidden] {
   letter-spacing: .12em;
   text-transform: uppercase;
 }
+
+/* Configured routing topology and keyboard-accessible visual draft controls. */
+.routing-flow { container-type: inline-size; min-width: 0; margin-block: .8rem; padding: clamp(.6rem, 2vw, 1rem); background: #f3f7f9; border: 1px solid #cddae3; border-radius: .85rem; }
+.flow-source { display: grid; gap: .15rem; max-width: 100%; width: fit-content; padding: .65rem 1rem; background: #132131; color: #fff; border-radius: .6rem; overflow-wrap: anywhere; }
+.flow-source .flow-kicker { color: #9bd8c8; }
+.flow-source .flow-caption { color: #d4e0e9; margin: 0; }
+.flow-source strong { font-size: 1.05rem; }
+.flow-kicker { display: block; font-size: .68rem; font-weight: 750; letter-spacing: .055em; text-transform: uppercase; color: var(--muted); }
+.flow-branches { display: grid; gap: .65rem; position: relative; padding: .85rem 0 0 1.1rem; min-width: 0; }
+.flow-branches::before { content: ""; position: absolute; inset: 0 auto 0 .45rem; border-left: 2px solid #b6c9d1; }
+.flow-path { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 1.35rem minmax(0, 1fr); align-items: stretch; gap: .35rem; min-width: 0; }
+.flow-path::before { content: ""; position: absolute; left: -.65rem; top: 1.35rem; width: .65rem; border-top: 2px solid #b6c9d1; }
+.flow-condition, .flow-destination { display: grid; align-content: start; gap: .35rem; min-width: 0; padding: .65rem; background: #fff; border: 1px solid #c9d5dc; border-radius: .55rem; overflow-wrap: anywhere; }
+.flow-condition strong { color: var(--navy); }
+.flow-destination { background: #edf6f3; border-color: #b9d5cb; }
+.flow-arrow { align-self: center; color: #547c78; font-size: 1.25rem; text-align: center; font-weight: 700; }
+.flow-caption { font-size: .82rem; line-height: 1.35; color: var(--muted); margin: 0; overflow-wrap: anywhere; }
+.flow-predicates { display: flex; flex-wrap: wrap; gap: .25rem; min-width: 0; }
+.flow-candidates { display: grid; gap: .4rem; border-top: 1px solid #c2d9d0; padding-top: .45rem; min-width: 0; }
+.flow-advisory .flow-condition, .flow-advisory .flow-destination, .flow-inactive .flow-condition, .flow-inactive .flow-destination { border-style: dashed; background: #f8f7f3; }
+.flow-preview-match .flow-condition, .flow-preview-match .flow-destination { box-shadow: inset 0 0 0 2px #146254; }
+.flow-preview-match .flow-condition::after { content: "Request preview"; color: #155a4b; font-size: .71rem; font-weight: 750; }
+.flow-footnote { font-size: .78rem; color: var(--muted); margin: .7rem 0 0; }
+.draft-flow-host { min-width: 0; margin-bottom: 1rem; }
+.draft-flow-host h4 { margin-block: .75rem .2rem; }
+.flow-edit-controls { display: flex; flex-wrap: wrap; gap: .3rem; min-width: 0; }
+.flow-edit-controls button, .routing-flow .secondary { padding: .3rem .5rem; font-size: .8rem; min-height: 2.2rem; white-space: normal; }
+.flow-target-editor { display: grid; gap: .3rem; font-size: .76rem; font-weight: 650; min-width: 0; }
+.flow-target-editor select { width: 100%; min-width: 0; font-size: .85rem; }
+@container (max-width: 37rem) {
+  .flow-path { grid-template-columns: minmax(0, 1fr); gap: .25rem; }
+  .flow-arrow { justify-self: start; transform: rotate(90deg); margin-inline-start: .55rem; line-height: 1; }
+  .flow-branches { padding-inline-start: .8rem; }
+  .flow-branches::before { left: .25rem; }
+  .flow-path::before { left: -.55rem; width: .55rem; }
+}
+
+.flow-source .flow-target-editor { color: #d4e0e9; }
+.flow-source .flow-target-editor select { color: #152333; }
