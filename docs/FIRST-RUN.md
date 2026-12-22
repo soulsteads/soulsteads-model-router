@@ -1,0 +1,81 @@
+# Connect your first model server
+
+This guide requires a build with `soulsteads-router setup`. For v0.4.0, use the
+[release quickstart](SETUP.md#quickstart-with-a-release-binary) instead. Router
+does not download or run models; start your model server separately.
+
+## Create a normal Router config
+
+The [installer](../README.md#install-model-router) installs the binary only.
+With a build that supports `setup`, run:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+state="$config_home/soulsteads-router"
+mkdir -p -- "$config_home"
+soulsteads-router setup init "$state"
+```
+
+This creates a new private directory with an ordinary `config.yaml` and a
+private `client.key`. It refuses to replace an existing directory. Don't run
+`setup init` again on restart. The initial model catalog is empty.
+
+## Use the web console
+
+Start the Router with its ordinary config command and opt into first-endpoint
+onboarding on the local console:
+
+```bash
+export SOULSTEADS_ROUTER_DASHBOARD_PORT=4012
+export SOULSTEADS_ROUTER_DASHBOARD_STATE_DIR="$state/dashboard"
+SOULSTEADS_ROUTER_FIRST_ENDPOINT=1 soulsteads-router "$state/config.yaml"
+```
+
+Open [the local console](http://127.0.0.1:4012/dashboard). Read
+`$state/dashboard/setup-code` from a second terminal and use it to create your
+operator account. On later sign-ins use your operator credential, not that
+code or the inference key.
+
+In **Connect a model server**, enter its URL, exact model ID, public alias,
+and tested context limit. The form writes the one route and its scoped client
+grant to `config.yaml` only if that file still matches the original generated
+config. It does not restart Router or contact the upstream. The form is only
+available on the local console for initial setup, not behind an HTTPS proxy,
+with Manager launch, or with browser routing reload enabled.
+
+## Or use the local CLI
+
+```bash
+soulsteads-router setup add-endpoint "$state" local-chat http://127.0.0.1:8000/v1 YOUR_MODEL_ID 8192
+```
+
+Both paths support one text-chat route at a numeric loopback or Tailnet IPv4
+HTTP URL with an explicit port and `/v1`, without upstream credentials.
+Router sends inference only after the server passes its health check. The
+default is `GET /health` on the same server, outside `/v1`. If your server uses
+a different readiness path (for example, `/ready`), save the endpoint first,
+then set `health_path` on its entry under `routes` in `config.yaml` before
+starting Router. The setup form and CLI do not probe the server.
+
+To add more routes or configure credentials or tools, edit a
+[normal Router config](SETUP.md#prerequisites).
+
+## Apply and check
+
+Stop any foreground Router with **Ctrl+C**. Validate and start the same file:
+
+```bash
+soulsteads-router --check-config "$state/config.yaml"
+soulsteads-router "$state/config.yaml"
+```
+
+If you exported the console settings above, the console now shows normal route
+health instead of the setup form. Point your client at `http://127.0.0.1:4011/v1`,
+select the alias you configured, and use `$state/client.key`. The key grants
+only that route and cannot sign into the operator console.
+
+To run in the background, stop the foreground process and follow the existing
+[Linux or macOS user service instructions](SETUP.md#5-optional-background-service).
+The installer uses the same `config.yaml` at the configured XDG location. Back up
+the private directory, including the console state if you initialized it.

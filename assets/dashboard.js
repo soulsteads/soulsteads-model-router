@@ -1491,6 +1491,59 @@
     }
   }
 
+  function setupFirstEndpoint() {
+    const panel = byId("first-endpoint");
+    const endpointForm = byId("first-endpoint-form");
+    const message = byId("first-endpoint-status");
+    const submit = byId("first-endpoint-submit");
+    const path = "/dashboard/setup/endpoints";
+    const options = { credentials: "same-origin", cache: "no-store", redirect: "error" };
+    panel.hidden = false;
+    message.textContent = "Checking endpoint setup…";
+    const restart = "Stop Router with Ctrl+C, then start it again with the same config.yaml.";
+    async function check() {
+      const response = await fetch(path, options);
+      if (!response.ok) throw new Error("Setup status unavailable");
+      const result = await response.json();
+      endpointForm.hidden = result.can_save !== true;
+      message.textContent = endpointForm.hidden
+        ? `The configuration changed on disk. Review config.yaml before restarting. ${restart}`
+        : "Enter the address and exact model ID of your running server.";
+    }
+    endpointForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (submit.disabled || endpointForm.hidden) return;
+      submit.disabled = true;
+      message.textContent = "Saving endpoint…";
+      const endpoint = Object.fromEntries(new FormData(endpointForm));
+      endpoint.context_limit = Number(endpoint.context_limit);
+      try {
+        const response = await fetch(path, {
+          ...options, method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(endpoint),
+        });
+        if (response.status === 201) {
+          endpointForm.reset();
+          endpointForm.hidden = true;
+          message.textContent = `Endpoint saved — restart to activate. ${restart}`;
+          message.focus();
+          return;
+        }
+        const result = await response.json();
+        if (response.status === 409) endpointForm.hidden = true;
+        message.textContent = typeof result.error === "string" ? result.error : "Could not save endpoint.";
+      } catch {
+        endpointForm.hidden = true;
+        message.textContent = "Could not confirm the save. Reload this page to check whether the endpoint was saved.";
+      } finally {
+        submit.disabled = false;
+      }
+    });
+    void check().catch(() => {
+      message.textContent = "Could not check endpoint setup. Reload the page and sign in again if needed.";
+    });
+  }
+
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     const candidate = keyInput.value;
@@ -1550,6 +1603,7 @@
     byId("access-heading").nextElementSibling.textContent = "Signed in to the local operator console.";
     signoutButton.disabled = false;
     void loadStatus();
+    if (document.body.hasAttribute("data-first-endpoint")) setupFirstEndpoint();
     window.addEventListener("pageshow", (event) => {
       if (event.persisted) window.location.reload();
     });

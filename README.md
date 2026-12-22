@@ -40,11 +40,21 @@ A shared endpoint can still give different apps different access. For example, g
 
 Start with an existing model server and use the [setup guide](docs/SETUP.md) on a trusted network or loopback. Do not expose the router directly to the internet.
 
-## Try it
+<a name="try-it"></a>
+
+## Install Model Router
+
+```bash
+(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-model-router/main/scripts/install-release.sh | bash)
+```
+
+This installs just the published Router package, without a checkout or Rust.
+Keep using your own model server and [configure your first real route](docs/SETUP.md).
+[Homebrew and other packages](https://github.com/soulsteads/soulsteads/blob/main/docs/HOMEBREW.md) are also available.
 
 <a name="ask-your-agent"></a><a name="set-it-up-yourself"></a>
 
-[Connect one model server and send a first request](docs/SETUP.md), or [choose a setup path](docs/OPERATOR-QUICKSTART.md#try-it).
+Builds with the new `setup` command can [connect a first model server from the console or CLI](docs/FIRST-RUN.md). This feature is not in v0.4.0.
 
 ## Guides
 

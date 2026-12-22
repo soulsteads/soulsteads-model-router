@@ -15,6 +15,7 @@ mod dashboard_accounts;
 mod dashboard_auth;
 mod dashboard_onboard;
 mod embedding_audio;
+mod first_endpoint;
 mod key_manager;
 mod status;
 mod status_cli;
@@ -711,6 +712,8 @@ const CLI_HELP: &str = "Route OpenAI-compatible requests across your own inferen
   soulsteads-router reload CONFIG.yaml
   soulsteads-router status [CONFIG.yaml] [--json]
   soulsteads-router dashboard onboard PORT SETUP_CODE_FILE NEW_KEY_FILE
+  soulsteads-router setup init DIR
+  soulsteads-router setup add-endpoint DIR ALIAS BASE_URL MODEL CONTEXT
   soulsteads-router <keys|routing|service|hindsight|codex|copilot> ...
   soulsteads-router --help
   soulsteads-router --version";
@@ -729,6 +732,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             _ => {}
         }
+    }
+    if args.first().is_some_and(|arg| arg == "setup") {
+        return first_endpoint::run(&args[1..]).map_err(Into::into);
     }
     if args.first().is_some_and(|arg| arg == "service") {
         return service::run(&args[1..]);
