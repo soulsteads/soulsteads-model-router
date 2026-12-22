@@ -903,7 +903,7 @@ mod manager_launch_tests {
         let path = std::path::PathBuf::from(std::env::var_os("ROUTER_FIXTURE_POLICY").unwrap());
         let policy = crate::config::load(&path).unwrap();
         let app = std::sync::Arc::new(crate::AppState::new(path, policy).unwrap());
-        let dashboard = super::from_env(app).await.unwrap().unwrap();
+        let dashboard = super::from_env(app, None).await.unwrap().unwrap();
         dashboard.serve(std::future::pending).await.unwrap();
     }
 
