@@ -45,7 +45,7 @@ Start with an existing model server and use the [setup guide](docs/SETUP.md) on 
 ## Install Model Router
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-model-router/main/scripts/install-release.sh | bash
+(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-model-router/main/scripts/install-release.sh | bash)
 ```
 
 This installs just the published Router package, without a checkout or Rust.
