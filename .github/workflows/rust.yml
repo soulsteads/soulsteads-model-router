@@ -81,19 +81,46 @@ jobs:
         export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/router-browsers"
         export SOULSTEADS_PLAYWRIGHT_MODULE="$browser_dir/node_modules/playwright/index.mjs"
         node "$browser_dir/node_modules/playwright/cli.js" install --with-deps --only-shell chromium
+        python3 -B tests/dashboard_http.py --browser
+        python3 -B tests/operator_key_onboarding.py target/debug/soulsteads-router --browser
+        python3 -B tests/first_endpoint_setup.py --browser
+    - name: Audio HTTP integration
+      run: python3 -B tests/audio_http.py
+    - name: Run tests
+      run: cargo test --locked --verbose
+
+  owner-auth-browser:
+    # A supported runner for explicit sandbox-enabled Chromium auth QA.
+    # The existing main Linux job and its full tests are retained.
+    runs-on: ubuntu-22.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        prefix-key: router-owner-auth-v1
+        cache-bin: 'false'
+    - run: cargo build --locked
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Real owner enrollment and sign-in screenshots
+      run: |
+        set -euo pipefail
+        browser_dir="$RUNNER_TEMP/router-browser"
+        npm install --prefix "$browser_dir" --no-save --ignore-scripts --no-audit --no-fund 'playwright@1.63.0'
+        export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/router-browsers"
+        export SOULSTEADS_PLAYWRIGHT_MODULE="$browser_dir/node_modules/playwright/index.mjs"
+        node "$browser_dir/node_modules/playwright/cli.js" install --with-deps --only-shell chromium
         export SOULSTEADS_AUTH_SCREENSHOT_DIR="$RUNNER_TEMP/router-auth-qa"
         mkdir -p "$SOULSTEADS_AUTH_SCREENSHOT_DIR"
         export SOULSTEADS_CHROMIUM_SANDBOX=1
         python3 -B tests/dashboard_http.py --browser
-        python3 -B tests/operator_key_onboarding.py target/debug/soulsteads-router --browser
-        python3 -B tests/first_endpoint_setup.py --browser
     - name: Publish disposable owner enrollment screenshots
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: router-auth-qa
         path: ${{ runner.temp }}/router-auth-qa/*.png
         if-no-files-found: error
-    - name: Audio HTTP integration
-      run: python3 -B tests/audio_http.py
-    - name: Run tests
-      run: cargo test --locked --verbose
