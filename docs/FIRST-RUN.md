@@ -33,7 +33,7 @@ SOULSTEADS_ROUTER_FIRST_ENDPOINT=1 soulsteads-router "$state/config.yaml"
 ```
 
 Open [the local console](http://127.0.0.1:4012/dashboard). Read
-`$state/dashboard/setup-code` from a second terminal and use it to create your
+`$state/dashboard/setup-code` from a second terminal and enter it as the **One-time enrollment code** to create your
 operator account. On later sign-ins use your operator credential, not that
 code or the inference key.
 
