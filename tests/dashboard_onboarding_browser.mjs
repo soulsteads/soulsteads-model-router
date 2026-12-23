@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { join } from "node:path";
 
 const [origin] = process.argv.slice(2);
 const fixture = JSON.parse(readFileSync(0, "utf8"));
@@ -18,8 +19,14 @@ try {
   assert.equal(await page.locator('#setup-code').evaluate(code => !!(code.compareDocumentPosition(document.querySelector('#username')) & Node.DOCUMENT_POSITION_FOLLOWING)), true);
   await page.getByText("Where to find the enrollment code", {exact:true}).click();
   await page.getByText("The code is not an inference API key.", {exact:false}).waitFor();
-  await page.getByLabel("One-time enrollment code").fill(fixture.code);
+  await page.getByText("Where to find the enrollment code", {exact:true}).click();
   await page.getByLabel("Sign-in method").selectOption("password");
+  if (process.env.SOULSTEADS_AUTH_SCREENSHOT_DIR) {
+    assert.equal(await page.getByLabel("One-time enrollment code").inputValue(), "");
+    assert.equal(await page.getByLabel("Password", {exact:true}).inputValue(), "");
+    await page.screenshot({path:join(process.env.SOULSTEADS_AUTH_SCREENSHOT_DIR,"router-enrollment.png"),fullPage:true});
+  }
+  await page.getByLabel("One-time enrollment code").fill(fixture.code);
   await page.getByLabel("Username").fill(fixture.username);
   await page.getByLabel("Password", { exact: true }).fill(fixture.password);
   await page.getByRole("button", { name: "Create account" }).click();
@@ -273,6 +280,10 @@ try {
   assert.equal(await page.getByLabel("One-time enrollment code").isVisible(), false);
   assert.equal((await context.cookies(`${origin}/dashboard`)).length, 0);
   await page.getByLabel("Sign-in method").selectOption("password");
+  if (process.env.SOULSTEADS_AUTH_SCREENSHOT_DIR) {
+    assert.equal(await page.getByLabel("Password", {exact:true}).inputValue(), "");
+    await page.screenshot({path:join(process.env.SOULSTEADS_AUTH_SCREENSHOT_DIR,"router-sign-in.png"),fullPage:true});
+  }
   await page.getByLabel("Username").fill(fixture.username);
   await page.getByLabel("Password", { exact: true }).fill(fixture.password);
   await page.getByRole("button", { name: "Sign in" }).click();
