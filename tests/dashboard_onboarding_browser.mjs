@@ -14,16 +14,24 @@ try {
   const page = await context.newPage();
   const errors = [];
   page.on("pageerror", (error) => errors.push(String(error)));
+  await page.route(`${origin}/dashboard/auth-options`, (route) => route.fulfill({ status: 503 }), { times: 1 });
   await page.goto(`${origin}/dashboard`);
+  await page.getByText("Could not load the sign-in options. Reload to try again.", {exact: true}).waitFor();
+  assert.equal(await page.locator("#operator-fields").isDisabled(), true);
+  await page.reload();
   await page.getByRole("heading", { name: "Create the first owner account" }).waitFor();
   assert.equal(await page.locator('#setup-code').evaluate(code => !!(code.compareDocumentPosition(document.querySelector('#username')) & Node.DOCUMENT_POSITION_FOLLOWING)), true);
   await page.getByText("Where to find the enrollment code", {exact:true}).click();
   await page.getByText("The code is not an inference API key.", {exact:false}).waitFor();
   await page.getByText("Where to find the enrollment code", {exact:true}).click();
   await page.getByLabel("Sign-in method").selectOption("password");
+  assert.equal(await page.locator("#operator-notice").textContent(), "");
+  assert.equal(await page.locator("#operator-fields").isEnabled(), true);
+  assert.equal(await page.getByRole("button", {name: "Create account"}).isEnabled(), true);
+  assert.equal(await page.getByLabel("One-time enrollment code").inputValue(), "");
+  assert.equal(await page.getByLabel("Username").inputValue(), "");
+  assert.equal(await page.getByLabel("Password", {exact:true}).inputValue(), "");
   if (process.env.SOULSTEADS_AUTH_SCREENSHOT_DIR) {
-    assert.equal(await page.getByLabel("One-time enrollment code").inputValue(), "");
-    assert.equal(await page.getByLabel("Password", {exact:true}).inputValue(), "");
     await page.screenshot({path:join(process.env.SOULSTEADS_AUTH_SCREENSHOT_DIR,"router-enrollment.png"),fullPage:true});
   }
   await page.getByLabel("One-time enrollment code").fill(fixture.code);
@@ -280,8 +288,12 @@ try {
   assert.equal(await page.getByLabel("One-time enrollment code").isVisible(), false);
   assert.equal((await context.cookies(`${origin}/dashboard`)).length, 0);
   await page.getByLabel("Sign-in method").selectOption("password");
+  assert.equal(await page.locator("#operator-notice").textContent(), "");
+  assert.equal(await page.locator("#operator-fields").isEnabled(), true);
+  assert.equal(await page.getByRole("button", {name: "Sign in"}).isEnabled(), true);
+  assert.equal(await page.getByLabel("Username").inputValue(), "");
+  assert.equal(await page.getByLabel("Password", {exact:true}).inputValue(), "");
   if (process.env.SOULSTEADS_AUTH_SCREENSHOT_DIR) {
-    assert.equal(await page.getByLabel("Password", {exact:true}).inputValue(), "");
     await page.screenshot({path:join(process.env.SOULSTEADS_AUTH_SCREENSHOT_DIR,"router-sign-in.png"),fullPage:true});
   }
   await page.getByLabel("Username").fill(fixture.username);
