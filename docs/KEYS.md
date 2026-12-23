@@ -79,8 +79,29 @@ not been granted to this client. The verifier store must already be
 configured; see [setup](SETUP.md#2-prepare-a-private-policy-and-credential)
 if the listener currently uses file-backed credentials.
 
+Before choosing a class or concurrency limit, inspect the active store locally:
+
+```sh
+STORE="${XDG_CONFIG_HOME:-$HOME/.config}/soulsteads-router/keys.sqlite3"
+soulsteads-router keys list "$STORE"
+```
+
+The JSON rows contain `id`, `enabled`, `policy.class`, and
+`policy.max_in_flight`, among other non-secret fields. One credential can
+appear in several rows if it has multiple key versions. Keep this output
+on the router host; never read or print the raw key files to discover limits.
+
+All active credentials sharing a class must use the **same** `max_in_flight`
+limit. If the class already exists, match its current limit; it is a shared
+class budget, not an additional per-key grant. Otherwise choose a new class
+name with a deliberately bounded budget appropriate for the workload. If
+historical rows or your deployment policy leave the active limit unclear,
+resolve that locally before issuing. Do not increase another credential's
+scope or capacity just to provision this client.
+
 Save this as `report-summarizer.json` in a private working directory. Choose
-a unique credential ID and a class appropriate for the workload.
+a unique credential ID and a class appropriate for the workload; the numeric
+limits below are illustrative, not a default for existing classes.
 
 ```json
 {
@@ -106,9 +127,17 @@ STORE="${XDG_CONFIG_HOME:-$HOME/.config}/soulsteads-router/keys.sqlite3"
 (umask 077; set -C; soulsteads-router keys issue "$STORE" report-summarizer.json > report-summarizer.key)
 ```
 
-Check that issuance succeeded before using the file. If the command failed
-after submitting an operation or lost its acknowledgement, inspect
-`keys list` and service state before attempting again.
+Check that issuance succeeded before using the file. The running listener
+rejects a policy whose class has an inconsistent in-flight limit without
+creating a credential or changing existing grants. A failed command may
+leave an empty, newly created output file; check the exit status and
+`keys list`, and do not treat the file as a usable key.
+
+If the command failed after submitting an operation or lost its
+acknowledgement, inspect `keys list` and service state before attempting
+again; this is distinct from a confirmed policy rejection. When issuing
+against a stopped store, the offline shape check does not replace validation
+against the active routing policy when the listener starts.
 
 In an OpenAI-compatible client set the base URL to your router's trusted
 endpoint including `/v1`, set the model to the alias, and supply the key via
