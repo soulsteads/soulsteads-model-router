@@ -7,7 +7,7 @@ const [origin] = process.argv.slice(2);
 const code = readFileSync(0, "utf8").trim();
 const modulePath = process.env.SOULSTEADS_PLAYWRIGHT_MODULE;
 const { chromium } = await import(modulePath ? pathToFileURL(modulePath) : "playwright");
-const browser = await chromium.launch({ headless: true });
+const browser = await chromium.launch({ headless: true, executablePath: process.env.SOULSTEADS_CHROMIUM, chromiumSandbox: process.env.SOULSTEADS_CHROMIUM_SANDBOX === "1" });
 try {
   const page = await browser.newPage();
   const errors = [];
@@ -15,7 +15,8 @@ try {
   await page.goto(`${origin}/dashboard`);
   const reveal = page.getByLabel("Generated operator key");
   const prepare = async () => {
-    await page.getByLabel("One-time setup code").fill(code);
+    assert.equal(await page.locator('#setup-code').evaluate(code => !!(code.compareDocumentPosition(document.querySelector('#operator-method')) & Node.DOCUMENT_POSITION_FOLLOWING)), true);
+    await page.getByLabel("One-time enrollment code").fill(code);
     assert.equal(await page.getByLabel("Username", { exact: true }).isVisible(), false);
     await page.getByRole("button", { name: "Complete setup" }).click();
     await reveal.waitFor();
@@ -65,6 +66,19 @@ try {
   assert.equal(status, 204, "browser key login failed");
   await page.getByRole("button", { name: "Sign out" }).waitFor();
   assert.equal(await page.evaluate(async () => (await fetch('/dashboard/status')).status), 200);
+  await page.getByRole("button", { name: "Sign out", exact: true }).click();
+  await page.getByRole("heading", { name: "Sign in", exact: true }).waitFor();
+  assert.equal(await page.getByLabel("One-time enrollment code").isVisible(), false);
+  assert.equal(await page.evaluate(async () => (await fetch('/dashboard/status')).status), 401);
+  await page.getByLabel("Operator key", { exact: true }).fill(key);
+  await page.waitForTimeout(500);
+  status = await login();
+  if (status === 429) {
+    await page.waitForTimeout(500);
+    status = await login();
+  }
+  assert.equal(status, 204);
+  await page.getByRole("button", { name: "Sign out" }).waitFor();
   assert.equal(errors.length, 0);
   process.stdout.write(key);
 } finally {

@@ -30,6 +30,19 @@ successful check. To reuse your private policy, run the printed executable
 with its policy path. Use the full setup below for operator access or
 Tailnet deployments.
 
+## Sign in to the optional web dashboard
+
+The [operator console](OPERATOR-CONSOLE.md) is separate from inference and
+can be enabled with `SOULSTEADS_ROUTER_DASHBOARD_PORT` and
+`SOULSTEADS_ROUTER_DASHBOARD_STATE_DIR` together. Choose a new nonexistent
+state directory in a trusted private location. Open the console's loopback
+address at `/dashboard`, enter the **One-time enrollment code** from the
+`setup-code` file in that directory, then create the supported operator sign-in
+credentials. After enrollment, sign in normally. Existing inference API keys
+are not dashboard credentials. Follow the [operator console guide](OPERATOR-CONSOLE.md)
+for host-local setup, supported sign-in methods and recovery; this UI flow
+does not require replacing an existing policy.
+
 ## Prerequisites
 
 - Linux with Rust/Cargo supporting edition 2024 and a C toolchain for bundled

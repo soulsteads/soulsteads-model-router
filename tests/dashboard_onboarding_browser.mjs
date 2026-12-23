@@ -1,22 +1,41 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { join } from "node:path";
 
 const [origin] = process.argv.slice(2);
 const fixture = JSON.parse(readFileSync(0, "utf8"));
 const playwrightModule = process.env.SOULSTEADS_PLAYWRIGHT_MODULE;
 const { chromium } = await import(playwrightModule ? pathToFileURL(playwrightModule).href : "playwright");
-const browser = await chromium.launch({ executablePath: process.env.SOULSTEADS_CHROMIUM });
+const browser = await chromium.launch({ executablePath: process.env.SOULSTEADS_CHROMIUM, chromiumSandbox: process.env.SOULSTEADS_CHROMIUM_SANDBOX === "1" });
 
 try {
   const context = await browser.newContext({ viewport: { width: 375, height: 800 } });
   const page = await context.newPage();
   const errors = [];
   page.on("pageerror", (error) => errors.push(String(error)));
+  await page.route(`${origin}/dashboard/auth-options`, (route) => route.fulfill({ status: 503 }), { times: 1 });
   await page.goto(`${origin}/dashboard`);
-  await page.getByRole("heading", { name: "Create the operator account" }).waitFor();
-  await page.getByLabel("One-time setup code").fill(fixture.code);
+  await page.getByText("Could not load the sign-in options. Reload to try again.", {exact: true}).waitFor();
+  assert.equal(await page.locator("#operator-fields").evaluate((fieldset) => fieldset.disabled), true);
+  assert.equal(await page.locator("#operator-submit").isDisabled(), true);
+  await page.reload();
+  await page.getByRole("heading", { name: "Create the first owner account" }).waitFor();
+  assert.equal(await page.locator('#setup-code').evaluate(code => !!(code.compareDocumentPosition(document.querySelector('#username')) & Node.DOCUMENT_POSITION_FOLLOWING)), true);
+  await page.getByText("Where to find the enrollment code", {exact:true}).click();
+  await page.getByText("The code is not an inference API key.", {exact:false}).waitFor();
+  await page.getByText("Where to find the enrollment code", {exact:true}).click();
   await page.getByLabel("Sign-in method").selectOption("password");
+  assert.equal(await page.locator("#operator-notice").textContent(), "");
+  assert.equal(await page.locator("#operator-fields").evaluate((fieldset) => fieldset.disabled), false);
+  assert.equal(await page.getByRole("button", {name: "Create account"}).isEnabled(), true);
+  assert.equal(await page.getByLabel("One-time enrollment code").inputValue(), "");
+  assert.equal(await page.getByLabel("Username").inputValue(), "");
+  assert.equal(await page.getByLabel("Password", {exact:true}).inputValue(), "");
+  if (process.env.SOULSTEADS_AUTH_SCREENSHOT_DIR) {
+    await page.screenshot({path:join(process.env.SOULSTEADS_AUTH_SCREENSHOT_DIR,"router-enrollment.png"),fullPage:true});
+  }
+  await page.getByLabel("One-time enrollment code").fill(fixture.code);
   await page.getByLabel("Username").fill(fixture.username);
   await page.getByLabel("Password", { exact: true }).fill(fixture.password);
   await page.getByRole("button", { name: "Create account" }).click();
@@ -267,9 +286,17 @@ try {
   await page.getByText("Connected", { exact: true }).waitFor();
   await page.getByRole("button", { name: "Sign out" }).click();
   await page.getByRole("heading", { name: "Sign in" }).waitFor();
-  assert.equal(await page.getByLabel("One-time setup code").isVisible(), false);
+  assert.equal(await page.getByLabel("One-time enrollment code").isVisible(), false);
   assert.equal((await context.cookies(`${origin}/dashboard`)).length, 0);
   await page.getByLabel("Sign-in method").selectOption("password");
+  assert.equal(await page.locator("#operator-notice").textContent(), "");
+  assert.equal(await page.locator("#operator-fields").evaluate((fieldset) => fieldset.disabled), false);
+  assert.equal(await page.getByRole("button", {name: "Sign in"}).isEnabled(), true);
+  assert.equal(await page.getByLabel("Username").inputValue(), "");
+  assert.equal(await page.getByLabel("Password", {exact:true}).inputValue(), "");
+  if (process.env.SOULSTEADS_AUTH_SCREENSHOT_DIR) {
+    await page.screenshot({path:join(process.env.SOULSTEADS_AUTH_SCREENSHOT_DIR,"router-sign-in.png"),fullPage:true});
+  }
   await page.getByLabel("Username").fill(fixture.username);
   await page.getByLabel("Password", { exact: true }).fill(fixture.password);
   await page.getByRole("button", { name: "Sign in" }).click();

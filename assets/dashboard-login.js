@@ -31,8 +31,8 @@
     byId("operator-key-input").hidden = setup || passwordMode;
   };
   let pending;
-  byId("operator-heading").textContent = setup ? "Create the operator account" : "Sign in";
-  byId("operator-description").textContent = setup ? "Enter the one-time setup code to configure your sign-in." : "Sign in to view operator status.";
+  byId("operator-heading").textContent = setup ? "Create the first owner account" : "Sign in";
+  byId("operator-description").textContent = setup ? "Enter the one-time enrollment code from the Router host to configure your sign-in." : "Sign in to view operator status. Inference API keys are separate.";
   byId("operator-submit").textContent = setup ? "Complete setup" : "Sign in";
   password.autocomplete = setup ? "new-password" : "current-password";
   try {
@@ -47,6 +47,7 @@
     method.value = modes.key ? "key" : "password";
     update();
     fields.disabled = false;
+    notice.textContent = "";
   } catch {
     notice.textContent = "Could not load the sign-in options. Reload to try again.";
     return;
@@ -67,7 +68,7 @@
       const response = await submit("/dashboard/setup/key", pending);
       if (response.status === 429) throw new Error("Wait a moment and try again.");
       if (response.status === 409) throw new Error("Setup is already complete. Reload and try signing in with your saved key.");
-      if (response.status !== 201) throw new Error("Setup was rejected. Reload and check the setup code and account details.");
+      if (response.status !== 201) throw new Error("Setup was rejected. Reload and check the enrollment code and account details.");
       pending = undefined;
       revealKey.value = "";
       window.location.replace("/dashboard");

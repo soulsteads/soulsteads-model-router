@@ -15,7 +15,7 @@ try {
   page.on("pageerror", (error) => errors.push(String(error)));
   await page.goto(`${origin}/dashboard`);
   if (phase === "save") {
-    await page.getByLabel("One-time setup code").fill(fixture.code);
+    await page.getByLabel("One-time enrollment code").fill(fixture.code);
   }
   await page.getByLabel("Sign-in method").selectOption("password");
   await page.getByLabel("Username").fill(fixture.username);
