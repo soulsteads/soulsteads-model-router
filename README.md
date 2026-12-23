@@ -36,6 +36,14 @@ Router forwards requests to model servers you already run. It does not download 
 
 A shared endpoint can still give different apps different access. For example, give a general chat client only your everyday model, and give a coding client access to a separate coding model. If you want to test a routing rule before using it, [shadow mode](docs/ROUTING.md#shadow-mode) records what the rule would have chosen without sending the request to that alternative.
 
+## See your routing policy before applying it
+
+The visual editor makes it easy to see which requests go to which models, reorder rules, change targets, and preview the selection order. Validate a draft before exporting it; validating does not change the running router.
+
+![Visual routing editor showing ordered rules, their target models, and a local decision model](docs/images/routing-editor.png)
+
+*Actual Router dashboard from current source (`3924f68`), using disposable example aliases. The visual editor is not included in the published v0.4.0 package.* [See the routing flow preview](docs/images/routing-flow.png) · [Routing guide](docs/ROUTING.md)
+
 ## Before you start
 
 Start with an existing model server and use the [setup guide](docs/SETUP.md) on a trusted network or loopback. Do not expose the router directly to the internet.

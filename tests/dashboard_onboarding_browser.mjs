@@ -176,16 +176,6 @@ try {
   assert.deepEqual([...exported.decision_targets].sort(), ["fixture-cloud", "smart-small"]);
   assert.equal(exported.decision_prompt, "Prefer local for straightforward tasks.\nPreserve line breaks.");
   assert.deepEqual(exported.rules.map(({ id, when, target }) => [id, when.tools, target]), [["simple", false, "smart-small"], ["tools", true, "smart-large"]]);
-  // Optional documentation capture of the real validated draft. No response interception.
-  if (process.env.ROUTER_CAPTURE_DIR) {
-    await page.setViewportSize({ width: 1440, height: 900 });
-    await page.evaluate(() => document.fonts.ready);
-    await visual.screenshot({ path: process.env.ROUTER_CAPTURE_DIR + "/routing-editor.png", animations: "disabled" });
-    await draftMap.screenshot({ path: process.env.ROUTER_CAPTURE_DIR + "/routing-flow.png", animations: "disabled" });
-    await visual.scrollIntoViewIfNeeded();
-    await page.screenshot({ path: process.env.ROUTER_CAPTURE_DIR + "/routing-desktop.png", animations: "disabled" });
-    await page.setViewportSize({ width: 375, height: 800 });
-  }
   const download = page.waitForEvent("download");
   await draft.getByRole("button", { name: "Download YAML" }).click();
   await (await download).saveAs("verified-draft.yaml");
