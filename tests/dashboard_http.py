@@ -374,6 +374,13 @@ def main(browser: bool) -> None:
                 if module:
                     browser_env["SOULSTEADS_PLAYWRIGHT_MODULE"] = str(Path(module).resolve())
                 subprocess.run(
+                    ["node", str(ROOT / "tests" / "dashboard_login_layout.mjs")],
+                    cwd=directory,
+                    env=browser_env,
+                    check=True,
+                    timeout=60,
+                )
+                subprocess.run(
                     ["node", str(ROOT / "tests" / "dashboard_browser.mjs"), base, KEY, CLIENT_KEY],
                     cwd=directory,
                     env=browser_env,

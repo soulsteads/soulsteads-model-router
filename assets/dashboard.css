@@ -259,6 +259,10 @@ body { display: grid; grid-template-columns: 14.625rem minmax(0, 1fr); min-heigh
   .nav-label { grid-column: 1 / -1; }
   .nav-group a { min-height: 2.4rem; font-size: .85rem; }
 }
+.operator-auth-page {
+  display: block;
+}
+
 .operator-auth {
   min-height: 100dvh;
   display: grid;

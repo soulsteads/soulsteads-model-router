@@ -38,7 +38,7 @@ input, select, textarea { color: var(--text); background: var(--surface); border
 @media (max-width: 640px) { body { overflow-wrap: anywhere; } main { width: auto; max-width: 100%; } table { display: block; max-width: 100%; overflow-x: auto; } button, input[type="submit"] { max-width: 100%; } }
 </style>
 </head>
-<body>
+<body class="operator-auth-page">
   <main class="operator-auth">
     <section class="panel operator-card" aria-labelledby="operator-heading">
       <p class="eyebrow operator-brand"><img src="/favicon.png" width="32" height="32" alt=""> Soulsteads Model Router</p>
@@ -77,7 +77,8 @@ input, select, textarea { color: var(--text); background: var(--surface); border
       <button id="operator-continue" type="button">I saved my key</button>
       <p id="operator-reveal-notice" role="status" aria-live="polite"></p>
     </section>
-      <p id="operator-notice" role="status">JavaScript is required to sign in.</p>
+      <p id="operator-notice" role="status"></p>
+      <noscript><p>JavaScript is required to sign in.</p></noscript>
     </section>
   </main>
 </body>
