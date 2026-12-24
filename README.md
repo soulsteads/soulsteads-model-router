@@ -12,29 +12,19 @@
   <img src="https://img.shields.io/badge/status-early%20release-yellow" alt="Status: early release" />
 </p>
 
-**Share your team's model infrastructure without reconfiguring every agent.**
+**One address for all your compatible models.**
 
-Set up a stable model name once. Model Router can send a request to a configured backend that supports what the app is asking for and has capacity. Move or add a backend without changing every client.
+Model Router gives OpenAI-compatible clients a stable endpoint and model names your team can share. Move a model to a new server without reconfiguring every app; route requests to configured backends based on their capabilities and available capacity. Operators can manage access and check where requests go. Router forwards requests; it does not run models.
 
-Model Router is a self-hosted routing layer for OpenAI-compatible clients. A team can keep one stable address and model alias while operators manage backend capacity, eligibility and client access centrally. It routes requests; it is not an inference server or agent runtime.
+**[Install Model Router](#install-model-router) · [See the routing editor](#see-your-routing-policy-before-applying-it)**
 
-*Part of [Soulsteads team agent infrastructure](https://github.com/soulsteads/soulsteads). Use it on its own with compatible applications.*
+## See your routing policy before applying it
 
-## Supported routes
+The visual editor in current source (not the published v0.4.0 package) lets you see which requests go to which models, reorder rules, change targets, and preview the selection order. Validate a draft before exporting it; validating does not change the running router.
 
-- **Multimodal LLMs:** route text and image inputs to compatible vision models through Chat Completions (`/v1/chat/completions`).
-- **Embeddings:** route embedding requests to dedicated model aliases through `/v1/embeddings`.
-- **Speech-to-text (STT):** transcribe audio through `/v1/audio/transcriptions`.
-- **Text-to-speech (TTS):** generate spoken audio through `/v1/audio/speech`.
-- **Decision models:** use a configured model to choose among authorized routing targets when no rule matches.
+![Visual routing editor showing ordered rules, their target models, and a local decision model](docs/images/routing-editor.png)
 
-See the [compatibility guide](docs/COMPATIBILITY.md), [audio API guide](docs/AUDIO-API.md), and [routing guide](docs/ROUTING.md) for setup and limits.
-
-## Where it helps
-
-- **Move a model without chasing down every app.** Your chat app and coding assistant both use `team-chat`. When you move that model to a bigger machine, update the route instead of changing settings in each app.
-- **Share two machines without treating them as identical.** Say one server handles text and the other can also read images. With compatible backends configured, a screenshot request can go to a server that accepts images instead of failing on the text-only server. If more than one server qualifies, Router can account for available capacity.
-- **Find out why the team’s chat feels slow.** Open the operator console to check whether a backend is unhealthy or its request slots are full. That gives you a place to start before changing clients or guessing at model settings.
+*Actual Router dashboard from current source (`3924f68`), using disposable example aliases. The visual editor is not included in the published v0.4.0 package.* [See the routing flow preview](docs/images/routing-flow.png) · [Routing guide](docs/ROUTING.md)
 
 ## What you can do
 
@@ -46,17 +36,27 @@ See the [compatibility guide](docs/COMPATIBILITY.md), [audio API guide](docs/AUD
 
 Router forwards requests to model servers you already run. It does not download or run models, and compatibility depends on your backend and request. [Agent Gateway](https://github.com/soulsteads/soulsteads-agent-gateway) has a different job: controlling access to outside service actions.
 
+## Where it helps
+
+- **Move a model without chasing down every app.** Your chat app and coding assistant both use `team-chat`. When you move that model to a bigger machine, update the route instead of changing settings in each app.
+- **Share two machines without treating them as identical.** Say one server handles text and the other can also read images. With compatible backends configured, a screenshot request can go to a server that accepts images instead of failing on the text-only server. If more than one server qualifies, Router can account for available capacity.
+- **Find out why the team’s chat feels slow.** Open the operator console to check whether a backend is unhealthy or its request slots are full. That gives you a place to start before changing clients or guessing at model settings.
+
 ## One address doesn’t mean one policy
 
 A shared endpoint can still give different apps different access. For example, give a general chat client only your everyday model, and give a coding client access to a separate coding model. If you want to test a routing rule before using it, [shadow mode](docs/ROUTING.md#shadow-mode) records what the rule would have chosen without sending the request to that alternative.
 
-## See your routing policy before applying it
+## Supported routes
 
-The visual editor makes it easy to see which requests go to which models, reorder rules, change targets, and preview the selection order. Validate a draft before exporting it; validating does not change the running router.
+- **Multimodal LLMs:** route text and image inputs to compatible vision models through Chat Completions (`/v1/chat/completions`).
+- **Embeddings:** route embedding requests to dedicated model aliases through `/v1/embeddings`.
+- **Speech-to-text (STT):** transcribe audio through `/v1/audio/transcriptions`.
+- **Text-to-speech (TTS):** generate spoken audio through `/v1/audio/speech`.
+- **Decision models:** use a configured model to choose among authorized routing targets when no rule matches.
 
-![Visual routing editor showing ordered rules, their target models, and a local decision model](docs/images/routing-editor.png)
+See the [compatibility guide](docs/COMPATIBILITY.md), [audio API guide](docs/AUDIO-API.md), and [routing guide](docs/ROUTING.md) for setup and limits.
 
-*Actual Router dashboard from current source (`3924f68`), using disposable example aliases. The visual editor is not included in the published v0.4.0 package.* [See the routing flow preview](docs/images/routing-flow.png) · [Routing guide](docs/ROUTING.md)
+*Part of [Soulsteads team agent infrastructure](https://github.com/soulsteads/soulsteads). Use it on its own with compatible applications.*
 
 ## Before you start
 
