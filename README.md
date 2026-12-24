@@ -16,6 +16,16 @@
 
 Set up a stable model name once. Model Router can send a request to a configured backend that supports what the app is asking for and has capacity. Move or add a backend without changing every client.
 
+## Supported routes
+
+- **Multimodal LLMs:** route text and image inputs to compatible vision models through Chat Completions (`/v1/chat/completions`).
+- **Embeddings:** route embedding requests to dedicated model aliases through `/v1/embeddings`.
+- **Speech-to-text (STT):** transcribe audio through `/v1/audio/transcriptions`.
+- **Text-to-speech (TTS):** generate spoken audio through `/v1/audio/speech`.
+- **Decision models:** use a configured model to choose among authorized routing targets when no rule matches.
+
+See the [compatibility guide](docs/COMPATIBILITY.md), [audio API guide](docs/AUDIO-API.md), and [routing guide](docs/ROUTING.md) for setup and limits.
+
 ## Where it helps
 
 - **Move a model without chasing down every app.** Your chat app and coding assistant both use `team-chat`. When you move that model to a bigger machine, update the route instead of changing settings in each app.
