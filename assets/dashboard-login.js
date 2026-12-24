@@ -11,6 +11,7 @@
   const key = byId("operator-key");
   const method = byId("operator-method");
   const notice = byId("operator-notice");
+  byId("operator-startup-notice").hidden = true;
   const configureField = (input, enabled) => {
     input.required = enabled;
     input.disabled = !enabled;
