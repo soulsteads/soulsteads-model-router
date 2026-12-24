@@ -12,9 +12,13 @@
   <img src="https://img.shields.io/badge/status-early%20release-yellow" alt="Status: early release" />
 </p>
 
-**Point your apps at one address, even when your models run on different servers.**
+**Share your team's model infrastructure without reconfiguring every agent.**
 
 Set up a stable model name once. Model Router can send a request to a configured backend that supports what the app is asking for and has capacity. Move or add a backend without changing every client.
+
+Model Router is a self-hosted routing layer for OpenAI-compatible clients. A team can keep one stable address and model alias while operators manage backend capacity, eligibility and client access centrally. It routes requests; it is not an inference server or agent runtime.
+
+*Part of [Soulsteads team agent infrastructure](https://github.com/soulsteads/soulsteads). Use it on its own with compatible applications.*
 
 ## Supported routes
 
