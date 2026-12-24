@@ -4,6 +4,7 @@ import contextlib
 import http.client
 import json
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -83,6 +84,10 @@ def check_onboarding(binary, directory, inference_port, dashboard_port, operator
     reload_path = "/dashboard/routing/reload"
     preview = {"action": "preview"}
 
+    scoped = source.replace("[local-chat, smart-chat, smart-large], class: test}",
+                            "[local-chat, smart-chat, smart-large], allowed_routes: [local], class: test}")
+    assert scoped != source
+    path.write_text(scoped)
     with running():
         _, _, login_page = call("/dashboard")
         assert b"data-first-run" in login_page
@@ -153,6 +158,76 @@ def check_onboarding(binary, directory, inference_port, dashboard_port, operator
         draft_path = "/dashboard/routing/validate"
         original_policy = (directory / "policy.yaml").read_bytes()
         original_status = json.loads(body)
+        catalog_path = "/dashboard/catalog/validate"
+        catalog_base = {"policy_sha256": original_status["audit"]["policy_sha256"],
+                        "generation": original_status["audit"]["policy_generation"]}
+        add_backend = {"op": "add_backend", "route": {
+            "name": "draft-local", "kind": "local", "base_url": "http://127.0.0.1:1/v1",
+            "model": "draft-model", "context_limit": 2048, "safe_concurrency": 1,
+            "adapter_version": "v1", "health_path": "/health", "capabilities": ["text"],
+            "streaming": True, "enabled": True,
+        }}
+        add_mapping = {"op": "add_mapping", "alias": "local-chat", "mapping": {
+            "route": "draft-local", "priority": 10, "fallback_only": True, "enabled": True,
+        }}
+        catalog = catalog_base | {"changes": [add_backend, add_mapping]}
+        # The validator must work with no policy or legacy key files at their
+        # configured locations and must not contact the draft backend.
+        with socket.socket() as witness, contextlib.ExitStack() as restore:
+            witness.bind(("127.0.0.1", 0))
+            witness.listen()
+            witness.setblocking(False)
+            add_backend["route"]["base_url"] = f"http://127.0.0.1:{witness.getsockname()[1]}/v1"
+            for original in (path, directory / "client.key", directory / "operator.key"):
+                hidden = original.with_suffix(".hidden")
+                original.rename(hidden)
+                restore.callback(hidden.rename, original)
+            result, headers, validated = post(catalog_path, catalog, cookie)
+            try:
+                connection, _ = witness.accept()
+            except BlockingIOError:
+                pass
+            else:
+                connection.close()
+                raise AssertionError("catalog validation contacted the draft backend")
+        assert result == 200 and headers["Cache-Control"] == "no-store", (result, validated)
+        assert json.loads(validated) == catalog_base | {"valid": True}
+        assert post(catalog_path, catalog)[0] == 401
+        assert call(catalog_path, method="POST", data=catalog,
+                    headers=bearer | {"Origin": origin})[0] == 401
+        assert call(catalog_path, method="POST", data=catalog, headers={"Cookie": cookie})[0] == 403
+        assert call(catalog_path, method="POST", data=catalog, port=inference_port)[0] == 404
+        assert post(catalog_path, catalog | {"generation": catalog_base["generation"] + 1}, cookie)[0] == 409
+        assert post(catalog_path, catalog | {"policy_sha256": "0" * 64}, cookie)[0] == 409
+        remove_backend = {"op": "remove_backend", "name": "draft-local"}
+        remove_mapping = {"op": "remove_mapping", "alias": "local-chat", "route": "draft-local"}
+        rollback = catalog_base | {"changes": [add_backend, add_mapping, remove_mapping, remove_backend]}
+        assert post(catalog_path, rollback, cookie)[0] == 200
+        assert post(catalog_path, catalog_base | {"changes": [remove_backend]}, cookie)[0] == 422
+        assert post(catalog_path, catalog_base | {"changes": [remove_backend | {"name": "local"}]}, cookie)[0] == 422
+        assert post(catalog_path, catalog_base | {"changes": [remove_mapping | {"route": "local"}]}, cookie)[0] == 422
+        # Keep the alias valid but make it unreachable to the route-scoped
+        # client. This is rejected by the credential graph, not alias shape.
+        replace_mapping = [add_backend, add_mapping, remove_mapping | {"route": "local"}]
+        result, _, rejected = post(catalog_path, catalog_base | {"changes": replace_mapping}, cookie)
+        assert result == 422 and b"configured credential" in rejected, (result, rejected)
+        replace_mapping[1] = add_mapping | {"alias": "unassigned-chat"}
+        replace_mapping[2] = remove_mapping | {"alias": "unassigned-chat", "route": "local"}
+        assert post(catalog_path, catalog_base | {"changes": replace_mapping}, cookie)[0] == 200
+        assert post(catalog_path, catalog | {"changes": [add_backend, add_mapping | {"alias": "new-chat"}]}, cookie)[0] == 422
+        secret_field = add_backend | {"route": add_backend["route"] | {"credential_file": "/must-not-read"}}
+        result, _, rejected = post(catalog_path, catalog | {"changes": [secret_field]}, cookie)
+        assert result == 422 and b"/must-not-read" not in rejected, (result, rejected)
+        assert post(catalog_path, catalog | {"changes": [add_backend] * 33}, cookie)[0] == 422
+        oversized = add_backend | {"route": add_backend["route"] | {"model": "x" * (32 * 1024)}}
+        assert post(catalog_path, catalog | {"changes": [oversized]}, cookie)[0] == 413
+        catalog_status = json.loads(call(status_path, headers={"Cookie": cookie})[2])
+        assert catalog_status["audit"]["policy_sha256"] == catalog_base["policy_sha256"]
+        assert catalog_status["audit"]["policy_generation"] == catalog_base["generation"]
+        assert catalog_status["alias_catalog"] == original_status["alias_catalog"]
+        assert catalog_status["routes"].keys() == original_status["routes"].keys()
+        assert path.read_bytes() == original_policy
+        print("catalog draft validation passed: session boundary, add/remove, stale and no mutation")
         draft = {"intent": "create", "alias": "draft-policy", "policy": {"default_target": "local-chat"}}
         result, _, _ = post(draft_path, draft)
         assert result == 401, f"draft validation requires a browser session, got {result}"
@@ -196,6 +271,7 @@ def check_onboarding(binary, directory, inference_port, dashboard_port, operator
         assert result == 204
         cookie = headers["Set-Cookie"].split(";", 1)[0]
 
+    path.write_text(source)
     database = state / "operator.sqlite3"
     assert database.stat().st_mode & 0o777 == 0o600
     with contextlib.closing(sqlite3.connect(database)) as conn:

@@ -55,6 +55,12 @@ A previously serving route appears as **stale** when its latest health check or 
 
 In **Inspect route**, expand **Why this model?** to see the latest routed managed request that ended on that route in the past five minutes. The receipt shows the actual route decision, health at dispatch, terminal result, timings and reported tokens when available. The configured first hop describes the router's immediate connection. A relay can place the physical backend elsewhere. Use the request ID to correlate the receipt with the request audit. Refresh to read the current snapshot. Receipts are operator-only, held in memory for the active policy generation and omitted from redacted diagnostics.
 
+## Draft changes to backends and model mappings
+
+In a signed-in console, open **Model aliases & endpoints** and choose **Draft model route changes**. Queue an addition or removal, then **Validate route draft** to check the changes together. You can add a basic local chat or embedding backend, attach it to an existing alias, or remove mappings and backend connections. To replace a backend, queue the replacement and its mappings before removing the old ones. The draft does not edit credentials, create aliases, or remove dependencies automatically. Resolve dependencies the validator reports before trying again.
+
+Copy **Validated route changes** and follow the ordered edits on a private copy of your configuration. Run `soulsteads-router --check-config CONFIG.yaml` on the resulting file. Review which backends existing client grants can reach after the change. Use the host's normal activation process: backend changes require a controlled restart; eligible mapping-only changes can use local reload. Draft validation neither contacts the proposed model server nor writes the service configuration. Changing the active policy invalidates the draft; closing the page discards it.
+
 ## Visualize and draft routing policies
 
 Open **Routing policies** to compare rules in order, with separate columns for each rule, its match conditions, and its target. Active policies show ordered rules, local judging (if enabled), and the default. Shadow policies serve the default and show rule matches only as advice. Local and cloud decision candidates appear in separate groups. These are configuration paths, not evidence that an individual credential can use a target or that a particular request ran there.
@@ -101,6 +107,8 @@ For a private TLS reverse proxy, set `SOULSTEADS_ROUTER_DASHBOARD_ORIGIN` to its
 Restrict access at the proxy to the intended private network. Preserve the configured `Host` and forward the **client's** `Origin` unchanged; do not synthesize it from the proxy configuration. Forward only the console routes (`/`, `/dashboard`, `/dashboard/auth-options`, `/dashboard/setup`, `/dashboard/setup/key`, `/dashboard/login`, `/dashboard/login/key`, `/dashboard/logout`, `/dashboard/status`, `/dashboard/routing/validate`) and its dashboard CSS, JavaScript, and favicon. Do not proxy inference routes to the console or leave alternate static versions of its login assets in front of it. Disable caching and do not log credential headers, bodies, or setup responses. The inference listener and the legacy inference registry are not changed by these settings.
 
 **Optional routing reload:** Only if `SOULSTEADS_ROUTER_DASHBOARD_ROUTING_RELOAD=1` is enabled and remote activation is intended, also forward exactly `POST /dashboard/routing/reload` for both review and activation. Preserve the session cookie, `Host` and original `Origin` as above. Do not log request or response bodies, retry activation automatically, or allow a wildcard under `/dashboard/routing/`. Otherwise keep this endpoint blocked.
+
+**Model route drafts:** To allow validation through the proxy, forward exactly `POST /dashboard/catalog/validate` with the session cookie, `Host` and original `Origin`. It does not stage or activate changes. Do not log draft request or response bodies.
 
 Without a private HTTPS proxy, leave the origin unset and use SSH local port forwarding instead:
 

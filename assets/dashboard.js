@@ -25,6 +25,9 @@
   const routingFilter = byId("routing-policy-filter");
   const draftMount = byId("routing-draft");
   const newDraft = byId("new-routing-draft");
+  const catalogMount = byId("catalog-draft");
+  const catalogButton = byId("new-catalog-draft");
+  const catalogLink = byId("route-draft-link");
   const navigation = [...byId("operator-nav").querySelectorAll("a[href]")];
 
   function syncNavigation() {
@@ -41,6 +44,9 @@
   let payload = null;
   let selectedRoute = null;
   let refreshDraft = null;
+  let refreshCatalogDraft = null;
+  let catalogValidation = null;
+  let signingOut = false;
   const routingPreviews = new Map();
   const routingDisclosures = new Map();
 
@@ -92,7 +98,7 @@
 
   function setActions(connected) {
     refreshButton.disabled = !connected;
-    signoutButton.disabled = !sessionMode && !connected;
+    signoutButton.disabled = signingOut || (!sessionMode && !connected);
     filter.disabled = !connected || !payload;
     eligibilityFilter.disabled = !connected || !payload;
     downloadButton.disabled = !connected || !payload;
@@ -112,6 +118,8 @@
     routingPreviews.clear();
     routingDisclosures.clear();
     closeRoutingDraft();
+    closeCatalogDraft();
+    catalogButton.hidden = catalogLink.hidden = true;
     newDraft.hidden = true;
     empty(summary, "No router status loaded.");
     empty(routesNode, "No route data loaded.");
@@ -608,6 +616,198 @@
   function options(control, entries) {
     for (const [key, label] of entries) control.add(new Option(label, key));
     return control;
+  }
+
+  function closeCatalogDraft() {
+    catalogValidation?.abort();
+    catalogValidation = null;
+    clear(catalogMount);
+    refreshCatalogDraft = null;
+  }
+
+  function catalogIdentity(data) {
+    return {policy_sha256: data?.audit?.policy_sha256, generation: data?.audit?.policy_generation};
+  }
+
+  function catalogDraftAvailable(data) {
+    const identity = catalogIdentity(data);
+    return Boolean(!signingOut && draftTargets(data) && data.routes && data.alias_catalog
+      && /^[a-f0-9]{64}$/.test(identity.policy_sha256) && Number.isSafeInteger(identity.generation));
+  }
+
+  function catalogEdit(change) {
+    switch (change.op) {
+      case "add_backend": return [`Append ${change.route.name} to routes`, change.route];
+      case "remove_backend": return [`Remove ${change.name} from routes`];
+      case "add_mapping": return [`Append ${change.mapping.route} to aliases.${change.alias}.routes`, change.mapping];
+      case "remove_mapping": return [`Remove ${change.route} from aliases.${change.alias}.routes`];
+    }
+  }
+
+  function openCatalogDraft() {
+    if (!catalogDraftAvailable(payload)) return;
+    if (catalogMount.firstElementChild) { byId("catalog-draft-title").focus(); return; }
+    const data = payload;
+    const identity = catalogIdentity(data);
+    const matches = (other) => identity.policy_sha256 === other.policy_sha256 && identity.generation === other.generation;
+    const changes = [];
+    let stale = false;
+    let busy = false;
+    const panel = element("section", undefined, "route-detail draft-form");
+    const heading = Object.assign(element("h3", "Model route draft"), {id: "catalog-draft-title", tabIndex: -1});
+    panel.setAttribute("aria-labelledby", heading.id);
+    const editor = element("form");
+    const fields = element("fieldset");
+    const op = options(draftField(fields, "Change type", "select"), [
+      ["add_backend", "Add backend"], ["remove_backend", "Remove backend"],
+      ["add_mapping", "Add model mapping"], ["remove_mapping", "Remove model mapping"],
+    ]);
+    const inputs = element("div", undefined, "draft-grid");
+    const queue = Object.assign(element("button", "Queue change"), {type: "submit"});
+    fields.append(inputs, queue);
+    editor.append(fields);
+    const list = element("ol");
+    list.setAttribute("aria-label", "Queued route changes");
+    const feedback = element("p", "", "section-note");
+    feedback.setAttribute("role", "status");
+    const exported = draftField(panel, "Validated route changes", "textarea", {readOnly: true, rows: 12});
+    const output = exported.parentElement;
+    const undo = draftButton("Undo last queued change", () => { changes.pop(); refreshQueue(); });
+    const discard = draftButton("Discard route draft", () => { closeCatalogDraft(); catalogButton.focus(); });
+    const validate = draftButton("Validate route draft", async () => {
+      if (validate.disabled) return;
+      busy = true;
+      setControls();
+      hideExport();
+      feedback.textContent = "Validating the queued route changes…";
+      const controller = new AbortController();
+      catalogValidation = controller;
+      try {
+        const response = await fetch("/dashboard/catalog/validate", {
+          method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error",
+          signal: controller.signal,
+          headers: {"Content-Type": "application/json"}, body: JSON.stringify({...identity, changes}),
+        });
+        if (!catalogMount.contains(panel) || stale) return;
+        if (response.status === 401) { closeCatalogDraft(); window.location.replace("/dashboard"); return; }
+        if (response.status === 409) { markStale(); return; }
+        const result = await response.json();
+        if (!catalogMount.contains(panel) || stale) return;
+        if (!response.ok || result.valid !== true) {
+          feedback.textContent = typeof result.error === "string" ? result.error : "Route draft validation was not available.";
+          return;
+        }
+        if (!matches(result)) { markStale(); return; }
+        const activation = changes.some(change => change.op.endsWith("_backend"))
+          ? "Backend changes require a controlled restart." : "Use local reload only if the configuration qualifies; otherwise restart safely.";
+        exported.value = `Edit a private copy of config.yaml in this order. The JSON values can be used in YAML. Run soulsteads-router --check-config CONFIG.yaml before activation. ${activation}\n\n`
+          + changes.map((change, index) => {
+            const [label, entry] = catalogEdit(change);
+            return `${index + 1}. ${label}${entry ? `:\n${JSON.stringify(entry, null, 2)}` : "."}`;
+          }).join("\n\n");
+        output.hidden = false;
+        feedback.textContent = "Route draft validated. Nothing was applied.";
+      } catch {
+        if (catalogMount.contains(panel) && !stale) feedback.textContent = "Could not validate the route draft. No configuration was changed.";
+      } finally {
+        if (catalogValidation === controller) catalogValidation = null;
+        busy = false;
+        setControls();
+      }
+    });
+    const actions = element("div", undefined, "draft-actions");
+    actions.append(validate, undo, discard);
+    panel.replaceChildren(heading, element("p", "Queue changes, then validate them together. The draft does not contact model servers, edit config.yaml, or change client grants. Apply validated edits on the router host.", "section-note"), editor, list, actions, feedback, output);
+    catalogMount.append(panel);
+
+    function hideExport() { output.hidden = true; exported.value = ""; }
+    function setControls() {
+      fields.disabled = stale || busy;
+      queue.disabled = changes.length >= 32;
+      undo.disabled = validate.disabled = stale || busy || !changes.length;
+    }
+    function markStale() {
+      stale = true;
+      hideExport();
+      feedback.textContent = "Router configuration changed. Refresh status and start a new route draft.";
+      setControls();
+    }
+    refreshCatalogDraft = (snapshot) => { if (!matches(catalogIdentity(snapshot))) markStale(); };
+
+    let readChange;
+    function renderFields() {
+      clear(inputs);
+      const action = op.value;
+      const input = (label, properties) => draftField(inputs, label, "input", {required: true, ...properties});
+      const integer = (label, min, max, value = "") => input(label, {type: "number", min, max, value});
+      const checkbox = (label) => {
+        const box = input(label, {type: "checkbox", required: false});
+        box.parentElement.classList.add("draft-checkbox");
+        return box;
+      };
+      if (action === "add_backend") {
+        const name = input("Backend name", {maxLength: 64, pattern: "[a-z0-9][a-z0-9_\\-]{0,63}"});
+        const kind = options(draftField(inputs, "Backend type", "select"), [["local", "Local chat"], ["embedding", "Embeddings"]]);
+        const url = input("Server URL", {type: "url", maxLength: 256, placeholder: "http://127.0.0.1:8000/v1"});
+        const model = input("Exact model ID", {maxLength: 128});
+        const context = integer("Tested context limit", 1, 2000000);
+        const concurrency = integer("Safe concurrency", 1, 64, "1");
+        const adapter = input("Adapter version", {maxLength: 64, value: "openai-compatible"});
+        const health = input("Health path", {maxLength: 100, value: "/health"});
+        const streaming = checkbox("Supports streaming");
+        kind.addEventListener("change", () => { streaming.disabled = kind.value === "embedding"; });
+        readChange = () => ({op: action, route: {name: name.value, kind: kind.value, base_url: url.value, model: model.value,
+          context_limit: context.valueAsNumber, safe_concurrency: concurrency.valueAsNumber, adapter_version: adapter.value,
+          health_path: health.value, capabilities: ["text"], streaming: kind.value === "local" && streaming.checked, enabled: true}});
+        return;
+      }
+      const alias = action === "remove_backend" ? null : draftField(inputs, "Model alias", "select", {required: true});
+      const backend = draftField(inputs, "Backend route", "select", {required: true});
+      const selectNames = (control, hint, names) => {
+        control.replaceChildren();
+        options(control, [["", hint], ...[...names].sort().map(name => [name, name])]);
+      };
+      if (alias) selectNames(alias, "Select an existing alias", Object.keys(data.alias_catalog));
+      function fillBackends() {
+        const names = new Set(action === "remove_mapping"
+          ? (namedEntry(data.alias_catalog, alias.value)?.routes ?? []).map(route => route.name) : Object.keys(data.routes));
+        for (const change of changes) {
+          if (action === "remove_mapping") {
+            if (change.alias !== alias.value) continue;
+            if (change.op === "add_mapping") names.add(change.mapping.route);
+            if (change.op === "remove_mapping") names.delete(change.route);
+          } else if (change.op === "add_backend") names.add(change.route.name);
+          else if (change.op === "remove_backend") names.delete(change.name);
+        }
+        selectNames(backend, "Select a backend", names);
+      }
+      alias?.addEventListener("change", fillBackends);
+      fillBackends();
+      if (action === "add_mapping") {
+        const priority = integer("Priority (lower wins ties)", 0, 4294967295, "1");
+        const fallback = checkbox("Fallback only");
+        readChange = () => ({op: action, alias: alias.value, mapping: {route: backend.value,
+          priority: priority.valueAsNumber, fallback_only: fallback.checked, enabled: true}});
+      } else if (alias) readChange = () => ({op: action, alias: alias.value, route: backend.value});
+      else readChange = () => ({op: action, name: backend.value});
+    }
+
+    function refreshQueue() {
+      list.replaceChildren(...changes.map(change => element("li", catalogEdit(change)[0])));
+      hideExport();
+      feedback.textContent = changes.length ? `${changes.length} change(s) queued.` : "No changes queued.";
+      renderFields();
+      setControls();
+    }
+    editor.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (fields.disabled || queue.disabled) return;
+      changes.push(readChange());
+      refreshQueue();
+    });
+    op.addEventListener("change", renderFields);
+    refreshQueue();
+    heading.focus();
   }
 
   // The observable projection intentionally omits text matchers and guidance.
@@ -1672,6 +1872,9 @@
     renderRoutingPolicies(data);
     renderReload(data);
     renderAliasCatalog(data);
+    catalogButton.hidden = catalogLink.hidden = !catalogDraftAvailable(data);
+    if (catalogButton.hidden) closeCatalogDraft();
+    else refreshCatalogDraft?.(data);
   }
 
   function signOut(message) {
@@ -1815,10 +2018,14 @@
   });
   refreshButton.addEventListener("click", loadStatus);
   signoutButton.addEventListener("click", async () => {
+    if (signingOut) return;
     if (!sessionMode) {
       signOut();
       return;
     }
+    signingOut = true;
+    closeCatalogDraft();
+    catalogButton.hidden = catalogLink.hidden = true;
     signoutButton.disabled = true;
     try {
       const response = await fetch("/dashboard/logout", {
@@ -1827,6 +2034,8 @@
       if (response.status !== 204) throw new Error("Sign-out failed");
       window.location.replace("/dashboard");
     } catch {
+      signingOut = false;
+      catalogButton.hidden = catalogLink.hidden = !catalogDraftAvailable(payload);
       signoutButton.disabled = false;
       byId("notice").textContent = "Could not sign out. Try again.";
     }
@@ -1847,6 +2056,7 @@
   aliasFilter.addEventListener("input", () => { if (payload) renderAliasCatalog(payload); });
   routingFilter.addEventListener("input", () => { if (payload) renderRoutingPolicies(payload); });
   newDraft.addEventListener("click", () => openRoutingDraft("", newDraft));
+  catalogButton.addEventListener("click", openCatalogDraft);
   clearData();
   keyInput.disabled = false;
   byId("connect-button").disabled = false;

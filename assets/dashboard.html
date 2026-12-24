@@ -137,6 +137,7 @@ input, select, textarea { color: var(--text); background: var(--surface); border
         </div>
       </div>
       <p class="section-note" id="route-triage-note">Eligibility is estimated from this status snapshot; it does not reserve capacity or guarantee the next selection. Attempts are route selection attempts, not unique client requests.</p>
+      <p><a id="route-draft-link" href="#alias-heading" hidden>Draft a backend or model mapping change</a></p>
       <p id="safe-diagnostics-note" class="section-note">The download uses an explicit redacted projection. It omits route names, models, endpoints, aliases, credential details, policy identities, and backend metrics.</p>
       <p id="route-result-count" class="result-count" role="status" aria-live="polite" aria-atomic="true">No route status loaded.</p>
       <div id="routes" class="route-grid" aria-live="polite"></div>
@@ -174,6 +175,8 @@ input, select, textarea { color: var(--text); background: var(--surface); border
         </label>
       </div>
       <p class="section-note">See which configured route, upstream model ID, and physical endpoint sit behind each local alias. Proxy addresses are listed separately. These mappings do not grant access or show which endpoint served a request.</p>
+      <button id="new-catalog-draft" type="button" hidden>Draft model route changes</button>
+      <div id="catalog-draft"></div>
       <div id="alias-catalog" class="list" aria-live="polite"></div>
     </section>
 

@@ -33,6 +33,8 @@ const SESSION_TTL: Duration = Duration::from_secs(8 * 60 * 60);
 const SESSION_LIMIT: usize = 32;
 const ATTEMPT_INTERVAL: Duration = Duration::from_millis(400);
 
+#[path = "dashboard_catalog.rs"]
+mod catalog;
 #[path = "dashboard_reload.rs"]
 mod reload;
 
@@ -619,6 +621,10 @@ pub(super) async fn from_env(
         .route(
             "/dashboard/routing/validate",
             post(validate_routing_draft).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
+            "/dashboard/catalog/validate",
+            post(catalog::handle).layer(DefaultBodyLimit::max(catalog::BODY_LIMIT)),
         )
         .layer(middleware::from_fn_with_state(
             console.clone(),

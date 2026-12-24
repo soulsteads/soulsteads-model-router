@@ -787,7 +787,7 @@ pub struct Route {
 fn default_true() -> bool {
     true
 }
-fn default_timeout() -> u64 {
+pub(crate) fn default_timeout() -> u64 {
     120
 }
 fn default_health_path() -> String {
@@ -1138,54 +1138,7 @@ pub fn key_credentials_from_snapshot(
     credentials.sort_by(|a, b| a.name.cmp(&b.name));
     let mut class_limits = HashMap::new();
     for credential in &credentials {
-        if credential.aliases.iter().any(|alias| {
-            !config.aliases.contains_key(alias)
-                && !config.routing_policies.contains_key(alias)
-                && config.codex.alias.as_deref() != Some(alias.as_str())
-                && !config
-                    .copilot
-                    .models
-                    .iter()
-                    .any(|model| model.alias == *alias)
-        }) {
-            return Err(format!("unknown authorized alias for {}", credential.name));
-        }
-        if !credential.allowed_routes.is_empty() {
-            let allowed: HashSet<_> = credential.allowed_routes.iter().collect();
-            if allowed.len() != credential.allowed_routes.len()
-                || credential.allowed_routes.iter().any(|name| {
-                    name != "codex"
-                        && name != "copilot"
-                        && !config.routes.iter().any(|route| &route.name == name)
-                })
-                || credential.aliases.iter().any(|name| {
-                    if config.codex.alias.as_ref() == Some(name) {
-                        return !allowed.contains(&"codex".to_string());
-                    }
-                    if config
-                        .copilot
-                        .models
-                        .iter()
-                        .any(|model| model.alias == *name)
-                    {
-                        return !allowed.contains(&"copilot".to_string());
-                    }
-                    if config.routing_policies.contains_key(name) {
-                        return false;
-                    }
-                    !config.aliases[name].routes.iter().any(|entry| {
-                        entry.enabled
-                            && allowed.contains(&entry.route)
-                            && config
-                                .routes
-                                .iter()
-                                .any(|route| route.name == entry.route && route.enabled)
-                    })
-                })
-            {
-                return Err(format!("invalid allowed_routes for {}", credential.name));
-            }
-        }
+        validate_credential_catalog(config, credential)?;
         if let Some(limit) = class_limits.insert(&credential.class, credential.max_in_flight)
             && limit != credential.max_in_flight
         {
@@ -1415,47 +1368,7 @@ pub(crate) fn read(path: &Path) -> Result<Config, String> {
     serde_yaml::from_str(&text).map_err(|e| format!("config parse: {e}"))
 }
 
-pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
-    validate_provider_identity(&config)?;
-    let key_snapshot = if let Some(path) = config.key_store_path()? {
-        let keys =
-            key_manager::snapshot(path).map_err(|e| format!("key store unavailable: {e}"))?;
-        if keys.is_empty() {
-            return Err("key store has no active credentials".into());
-        }
-        config.credentials = key_credentials_from_snapshot(&config, &keys)?;
-        Some(Arc::new(keys))
-    } else {
-        None
-    };
-    if config.retry_policy.max_attempts == 0
-        || config.retry_policy.max_attempts > 16
-        || config.retry_policy.total_seconds == 0
-        || config.retry_policy.total_seconds > 1800
-    {
-        return Err("invalid retry policy (max_attempts 1..16; total_seconds 1..1800)".into());
-    }
-    for (class, budget) in &config.class_timeout_budgets {
-        budget.validate()?;
-        if !config
-            .credentials
-            .iter()
-            .any(|credential| &credential.class == class)
-        {
-            return Err(format!(
-                "timeout budget for unknown credential class {class}"
-            ));
-        }
-    }
-    if config.port == 4001
-        || config.refresh_seconds < 30
-        || config.refresh_seconds > 3600
-        || config.affinity_lease_seconds == 0
-        || config.affinity_lease_seconds > 3600
-    {
-        return Err("port 4001 is reserved for incumbent; refresh_seconds must be 30..3600 and affinity_lease_seconds 1..3600".into());
-    }
-    validate_listener(&config)?;
+pub(crate) fn validate_catalog(config: &Config) -> Result<(), String> {
     let route_name_re = Regex::new("^[a-z0-9][a-z0-9_-]{0,63}$").unwrap();
     let mut route_names = HashSet::new();
     for route in &config.routes {
@@ -1716,7 +1629,102 @@ pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
             ));
         }
     }
-    validate_routing_policies(&config, &alias_name_re)?;
+    validate_routing_policies(config, &alias_name_re)
+}
+
+pub(crate) fn validate_credential_catalog(
+    config: &Config,
+    credential: &Credential,
+) -> Result<(), String> {
+    if credential.aliases.iter().any(|a| {
+        !config.aliases.contains_key(a)
+            && !config.routing_policies.contains_key(a)
+            && config.codex.alias.as_ref() != Some(a)
+            && !config.copilot.models.iter().any(|model| &model.alias == a)
+    }) {
+        return Err(format!("unknown authorized alias for {}", credential.name));
+    }
+    if !credential.allowed_routes.is_empty() {
+        let allowed: HashSet<_> = credential.allowed_routes.iter().collect();
+        if allowed.len() != credential.allowed_routes.len()
+            || credential.allowed_routes.iter().any(|name| {
+                name != "codex"
+                    && name != "copilot"
+                    && !config.routes.iter().any(|route| &route.name == name)
+            })
+            || credential.aliases.iter().any(|name| {
+                if config.codex.alias.as_ref() == Some(name) {
+                    return !allowed.contains(&"codex".to_string());
+                }
+                if config
+                    .copilot
+                    .models
+                    .iter()
+                    .any(|model| model.alias == *name)
+                {
+                    return !allowed.contains(&"copilot".to_string());
+                }
+                if config.routing_policies.contains_key(name) {
+                    return false;
+                }
+                !config.aliases[name].routes.iter().any(|entry| {
+                    entry.enabled
+                        && allowed.contains(&entry.route)
+                        && config
+                            .routes
+                            .iter()
+                            .any(|route| route.name == entry.route && route.enabled)
+                })
+            })
+        {
+            return Err(format!("invalid allowed_routes for {}", credential.name));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
+    validate_provider_identity(&config)?;
+    let key_snapshot = if let Some(path) = config.key_store_path()? {
+        let keys =
+            key_manager::snapshot(path).map_err(|e| format!("key store unavailable: {e}"))?;
+        if keys.is_empty() {
+            return Err("key store has no active credentials".into());
+        }
+        config.credentials = key_credentials_from_snapshot(&config, &keys)?;
+        Some(Arc::new(keys))
+    } else {
+        None
+    };
+    if config.retry_policy.max_attempts == 0
+        || config.retry_policy.max_attempts > 16
+        || config.retry_policy.total_seconds == 0
+        || config.retry_policy.total_seconds > 1800
+    {
+        return Err("invalid retry policy (max_attempts 1..16; total_seconds 1..1800)".into());
+    }
+    for (class, budget) in &config.class_timeout_budgets {
+        budget.validate()?;
+        if !config
+            .credentials
+            .iter()
+            .any(|credential| &credential.class == class)
+        {
+            return Err(format!(
+                "timeout budget for unknown credential class {class}"
+            ));
+        }
+    }
+    if config.port == 4001
+        || config.refresh_seconds < 30
+        || config.refresh_seconds > 3600
+        || config.affinity_lease_seconds == 0
+        || config.affinity_lease_seconds > 3600
+    {
+        return Err("port 4001 is reserved for incumbent; refresh_seconds must be 30..3600 and affinity_lease_seconds 1..3600".into());
+    }
+    validate_listener(&config)?;
+    validate_catalog(&config)?;
     let mut tokenizers = HashMap::new();
     let mut tokenizer_cache: HashMap<String, Arc<Tokenizer>> = HashMap::new();
     for (name, alias) in &config.aliases {
@@ -1748,50 +1756,7 @@ pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
         {
             return Err("invalid credential".into());
         }
-        if credential.aliases.iter().any(|a| {
-            !config.aliases.contains_key(a)
-                && !config.routing_policies.contains_key(a)
-                && config.codex.alias.as_ref() != Some(a)
-                && !config.copilot.models.iter().any(|model| &model.alias == a)
-        }) {
-            return Err(format!("unknown authorized alias for {}", credential.name));
-        }
-        if !credential.allowed_routes.is_empty() {
-            let allowed: HashSet<_> = credential.allowed_routes.iter().collect();
-            if allowed.len() != credential.allowed_routes.len()
-                || credential.allowed_routes.iter().any(|name| {
-                    name != "codex"
-                        && name != "copilot"
-                        && !config.routes.iter().any(|route| &route.name == name)
-                })
-                || credential.aliases.iter().any(|name| {
-                    if config.codex.alias.as_ref() == Some(name) {
-                        return !allowed.contains(&"codex".to_string());
-                    }
-                    if config
-                        .copilot
-                        .models
-                        .iter()
-                        .any(|model| model.alias == *name)
-                    {
-                        return !allowed.contains(&"copilot".to_string());
-                    }
-                    if config.routing_policies.contains_key(name) {
-                        return false;
-                    }
-                    !config.aliases[name].routes.iter().any(|entry| {
-                        entry.enabled
-                            && allowed.contains(&entry.route)
-                            && config
-                                .routes
-                                .iter()
-                                .any(|route| route.name == entry.route && route.enabled)
-                    })
-                })
-            {
-                return Err(format!("invalid allowed_routes for {}", credential.name));
-            }
-        }
+        validate_credential_catalog(&config, credential)?;
         if let Some(limit) = class_limits.insert(credential.class.clone(), credential.max_in_flight)
             && limit != credential.max_in_flight
         {

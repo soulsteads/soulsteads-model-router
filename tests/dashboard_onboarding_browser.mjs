@@ -47,6 +47,51 @@ try {
   assert.equal(await page.evaluate(() => document.cookie.includes("soulsteads_router_dashboard")), false);
 
   const status = `${origin}/dashboard/status`;
+  const catalog = page.getByRole("region", {name: "Model route draft"});
+  const catalogButton = page.getByRole("button", {name: "Draft model route changes"});
+  await catalogButton.click();
+  const operation = catalog.getByRole("combobox", {name: "Change type", exact: true});
+  const queue = catalog.getByRole("button", {name: "Queue change", exact: true});
+  const validateCatalog = catalog.getByRole("button", {name: "Validate route draft", exact: true});
+  const exportCatalog = catalog.getByLabel("Validated route changes", {exact: true});
+  const check = await page.request.get(status);
+  const originalCatalog = await check.json();
+  await catalog.getByLabel("Backend name", {exact: true}).fill("extra-backend");
+  await catalog.getByLabel("Server URL", {exact: true}).fill("http://127.0.0.1:1/v1");
+  await catalog.getByLabel("Exact model ID", {exact: true}).fill("fixture-model");
+  await catalog.getByLabel("Tested context limit", {exact: true}).fill("4096");
+  await catalog.getByLabel("Supports streaming", {exact: true}).check();
+  await queue.click();
+  await operation.selectOption("add_mapping");
+  await catalog.getByRole("combobox", {name: "Model alias", exact: true}).selectOption("local-chat");
+  await catalog.getByRole("combobox", {name: "Backend route", exact: true}).selectOption("extra-backend");
+  await queue.click();
+  await validateCatalog.click();
+  await catalog.getByText("Route draft validated. Nothing was applied.", {exact: true}).waitFor();
+  assert.match(await exportCatalog.inputValue(), /extra-backend/);
+
+  await operation.selectOption("remove_backend");
+  await catalog.getByRole("combobox", {name: "Backend route", exact: true}).selectOption("extra-backend");
+  await queue.click();
+  assert.equal(await exportCatalog.isVisible(), false);
+  await validateCatalog.click();
+  await catalog.getByText(/unknown route in alias/i).waitFor();
+  await catalog.getByRole("button", {name: "Undo last queued change"}).click();
+  await operation.selectOption("remove_mapping");
+  await catalog.getByRole("combobox", {name: "Model alias", exact: true}).selectOption("local-chat");
+  await catalog.getByRole("combobox", {name: "Backend route", exact: true}).selectOption("extra-backend");
+  await queue.click();
+  await operation.selectOption("remove_backend");
+  await catalog.getByRole("combobox", {name: "Backend route", exact: true}).selectOption("extra-backend");
+  await queue.click();
+  await validateCatalog.click();
+  await catalog.getByText("Route draft validated. Nothing was applied.", {exact: true}).waitFor();
+  const currentCatalog = await (await page.request.get(status)).json();
+  assert.deepEqual(currentCatalog.alias_catalog, originalCatalog.alias_catalog);
+  assert.deepEqual(Object.keys(currentCatalog.routes), Object.keys(originalCatalog.routes));
+  assert.equal(currentCatalog.audit.policy_generation, originalCatalog.audit.policy_generation);
+  await catalog.getByRole("button", {name: "Discard route draft"}).click();
+
   const activePolicyCard = page.locator(".routing-policy").filter({has: page.getByRole("heading", {name: "smart-chat", exact: true})});
   await activePolicyCard.getByText("Detailed selection order", {exact: true}).click();
   const map = page.getByRole("list", { name: "Selection order for smart-chat" });
@@ -284,7 +329,71 @@ try {
   await page.getByText("Connected", { exact: true }).waitFor();
   await page.reload();
   await page.getByText("Connected", { exact: true }).waitFor();
-  await page.getByRole("button", { name: "Sign out" }).click();
+  // Hold genuine response delivery so the old document remains mounted after
+  // logout. A delayed validation must not be able to restore draft data there.
+  function barrier() {
+    let release;
+    const wait = new Promise(resolve => { release = resolve; });
+    return {wait, release};
+  }
+  const validationReady = barrier(), releaseValidation = barrier(), validationDone = barrier();
+  const logoutReady = barrier(), releaseLogout = barrier(), logoutDone = barrier();
+  const refreshReady = barrier(), releaseRefresh = barrier(), refreshDone = barrier();
+  const heldRefresh = async route => {
+    try {
+      const reply = await route.fetch();
+      refreshReady.release(reply.status());
+      await releaseRefresh.wait;
+      await route.fulfill({response: reply});
+    } finally { refreshDone.release(); }
+  };
+  await page.route(status, heldRefresh);
+  await page.route(`${origin}/dashboard/catalog/validate`, async route => {
+    try {
+      const reply = await route.fetch();
+      validationReady.release(reply.status());
+      await releaseValidation.wait;
+      await route.fulfill({response: reply});
+    } finally { validationDone.release(); }
+  });
+  await page.route(`${origin}/dashboard/logout`, async route => {
+    try {
+      const reply = await route.fetch();
+      logoutReady.release(reply.status());
+      await releaseLogout.wait;
+      await route.fulfill({response: reply});
+    } finally { logoutDone.release(); }
+  });
+  await catalogButton.click();
+  await catalog.getByLabel("Backend name", {exact: true}).fill("logout-fixture");
+  await catalog.getByLabel("Server URL", {exact: true}).fill("http://127.0.0.1:1/v1");
+  await catalog.getByLabel("Exact model ID", {exact: true}).fill("fixture-model");
+  await catalog.getByLabel("Tested context limit", {exact: true}).fill("4096");
+  await queue.click();
+  await validateCatalog.click();
+  try {
+    assert.equal(await validationReady.wait, 200);
+    await page.getByRole("button", { name: "Refresh" }).click();
+    assert.equal(await refreshReady.wait, 200);
+    const signOutButton = page.getByRole("button", { name: "Sign out" });
+    await signOutButton.click();
+    assert.equal(await logoutReady.wait, 204);
+    releaseRefresh.release();
+    await refreshDone.wait;
+    await page.getByText("Connected", {exact: true}).waitFor();
+    assert.equal(await signOutButton.isDisabled(), true, "An older status reply must not reopen sign-out admission");
+    assert.equal(await catalog.count(), 0, "Logout must retire the draft before navigation");
+    assert.equal(await catalogButton.isVisible(), false);
+    releaseValidation.release();
+    await validationDone.wait;
+    assert.equal(await exportCatalog.count(), 0, "Delayed validation must not restore the draft export");
+  } finally {
+    releaseRefresh.release();
+    releaseValidation.release();
+    releaseLogout.release();
+  }
+  await logoutDone.wait;
+  await page.unroute(status, heldRefresh);
   await page.getByRole("heading", { name: "Sign in" }).waitFor();
   assert.equal(await page.getByLabel("One-time enrollment code").isVisible(), false);
   assert.equal((await context.cookies(`${origin}/dashboard`)).length, 0);
