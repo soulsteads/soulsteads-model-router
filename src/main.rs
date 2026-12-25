@@ -751,10 +751,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         adaptive::run_cli(&args[1..])?;
         return Ok(());
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run(args))
+        .block_on(run(args));
+    otel::shutdown();
+    result
 }
 async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     if args.first().is_some_and(|arg| arg == "hindsight") {

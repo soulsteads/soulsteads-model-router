@@ -78,7 +78,7 @@ input, select, textarea { color: var(--text); background: var(--surface); border
     <section class="access-panel" aria-labelledby="access-heading">
       <div>
         <h2 id="access-heading">Operator access</h2>
-        <p>Create the first owner account with the one-time enrollment code and a generated operator key, like the other Soulsteads projects, or sign in with your saved key/password. Enter an operator bearer key to read the current router status. The key stays only in this tab’s memory.</p>
+        <p>Enter an operator bearer key to read the current router status. The key stays only in this tab’s memory.</p>
       </div>
       <form id="access-form" class="access-form">
         <label for="operator-key">Bearer key</label>
@@ -96,7 +96,7 @@ input, select, textarea { color: var(--text); background: var(--surface); border
     <section id="first-endpoint" class="panel route-detail" aria-labelledby="first-endpoint-heading" hidden>
       <h2 id="first-endpoint-heading">Model endpoints</h2>
       <p class="section-note">Add, inspect, and remove local model servers or an OpenAI cloud endpoint. Router checks which models are live before you save. Changes are written to the managed setup config; restart Router to activate them.</p>
-      <p class="section-note">Local discovery checks <code>GET /health</code> and <code>GET /v1/models</code>. OpenAI discovery uses your key only for the OpenAI <code>GET /v1/models</code> list and capability probes you run; on save the key is stored in a private key file on the Router host, never in config or status. Cloud use is billed by OpenAI and only credentials with cloud access can route to it.</p>
+      <p class="section-note">Local discovery checks <code>GET /health</code> and <code>GET /v1/models</code>. OpenAI discovery uses your key only for the OpenAI <code>GET /v1/models</code> list and capability probes you run; on save the key is stored in a private key file on the Router host, never in config or status. Cloud use is billed by OpenAI. Only credentials with cloud access that list the cloud route in <code>allowed_routes</code> can route to it, and the <code>auto</code> alias never includes it. “Probe capabilities” sends four small test requests, which OpenAI bills.</p>
       <form id="first-endpoint-form" hidden>
         <label class="filter-label" for="first-endpoint-provider">Provider</label>
         <select id="first-endpoint-provider" name="provider">
@@ -129,50 +129,6 @@ input, select, textarea { color: var(--text); background: var(--surface); border
       <h2 id="telemetry-heading">Live request telemetry</h2>
       <p class="section-note">Newest lifecycle events first. Repetition events flag the same 8-word output sequence repeating at least 3 times; no prompt or response text is stored.</p>
       <div id="realtime-telemetry"><p class="empty">No telemetry loaded.</p></div>
-    </section>
-    <section class="panel" aria-labelledby="advanced-heading">
-      <h2 id="advanced-heading">Advanced configuration</h2>
-      <p class="section-note">Current runtime values are shown below. Edit the fields to generate the environment settings to apply on restart; nothing changes live.</p>
-      <div id="advanced-current"><p class="empty">No advanced settings loaded.</p></div>
-      <form id="advanced-form">
-        <label>Capacity queue wait (ms) <input id="advanced-queue-wait" type="number" min="0" max="120000" step="500" value="3000"></label>
-        <label>OpenTelemetry OTLP endpoint <input id="advanced-otel" type="url" placeholder="Collector URL, port 4317"></label>
-        <label><input id="advanced-auto-enabled" type="checkbox"> Enable auto alias (routes to whatever models are available from registered endpoints, with fallback; newly registered endpoints join after restart)</label>
-        <label>Auto alias name <input id="advanced-auto-name" value="auto"></label>
-        <label>Auto alias context limit <input id="advanced-auto-context" type="number" min="1024" step="1024" value="32768"></label>
-        <label>Circuit breaker failures in 60s <input id="advanced-breaker" type="number" min="1" max="20" value="3"></label>
-        <label>Repetition guard <select id="advanced-repetition"><option value="detect">Detect only (current)</option><option value="cooldown">Detect + cooldown (planned)</option></select></label>
-        <button type="submit">Generate restart settings</button>
-      </form>
-      <pre id="advanced-output" aria-live="polite"></pre>
-    </section>
-    <section class="panel" aria-labelledby="routing-builder-heading">
-      <h2 id="routing-builder-heading">Visual alias routing</h2>
-      <p class="section-note">Build a dynamic alias routing to multiple routes. Choose routes, set priority (lower wins), mark fallback-only routes, then generate the policy YAML to apply through reload. Nothing changes live.</p>
-      <label>Alias name <input id="routing-alias" placeholder="my-alias"></label>
-      <label>Context limit <input id="routing-context" type="number" min="1024" step="1024" value="32768"></label>
-      <div id="routing-builder"><p class="empty">No routes loaded.</p></div>
-      <button id="routing-generate" type="button">Generate routing YAML</button>
-      <pre id="routing-output" aria-live="polite"></pre>
-    </section>
-    <section class="panel" aria-labelledby="routing-rules-heading">
-      <h2 id="routing-rules-heading">Custom routing rules</h2>
-      <p class="section-note">Build a routing policy visually: match on keywords, streaming, tools, image, or input size, and send matching requests to a target alias. Shadow mode logs decisions without changing routing.</p>
-      <label>Policy name <input id="rules-policy" placeholder="my-policy"></label>
-      <label>Mode <select id="rules-mode"><option value="active">Active</option><option value="shadow">Shadow (log only)</option></select></label>
-      <label>Default target alias <input id="rules-default" placeholder="auto"></label>
-      <div id="rules-rows"></div>
-      <button id="rules-add" type="button">Add rule</button>
-      <button id="rules-generate" type="button">Generate routing policy YAML</button>
-      <pre id="rules-output" aria-live="polite"></pre>
-    </section>
-    <section class="panel" aria-labelledby="routing-yaml-heading">
-      <h2 id="routing-yaml-heading">Stored routing definitions (YAML)</h2>
-      <p class="section-note">Manually edit and store routing definitions. Allowed top-level keys: <code>aliases</code>, <code>routing_policies</code>, <code>auto_alias</code>. Saving keeps a draft on the Router host. Router does not read it: copy the definitions into <code>config.yaml</code>, then reload.</p>
-      <textarea id="routing-yaml" rows="16" spellcheck="false" placeholder="auto_alias:&#10;  enabled: true&#10;  name: auto&#10;  context_limit: 32768"></textarea>
-      <button id="routing-yaml-load" type="button">Load stored YAML</button>
-      <button id="routing-yaml-save" type="button">Save YAML</button>
-      <p id="routing-yaml-status" role="status"></p>
     </section>
     <section id="summary" class="summary-grid" aria-label="Router summary"></section>
 

@@ -272,6 +272,17 @@ pub(super) fn route_ineligibility(
 
 // Inputs remain explicit to preserve the established route-selection call contract.
 #[allow(clippy::too_many_arguments)]
+/// Cloud routes bill per request and `cloud_allowed` also gates Codex, so a
+/// credential must opt in and name the cloud route explicitly. An empty
+/// `allowed_routes` list (every route) never reaches a cloud route.
+pub(super) fn cloud_route_permitted(
+    kind: config::RouteKind,
+    cloud_allowed: bool,
+    allowed_routes: &[String],
+) -> bool {
+    kind != config::RouteKind::Cloud || (cloud_allowed && !allowed_routes.is_empty())
+}
+
 pub(super) fn select_route(
     runtime: &Runtime,
     alias_name: &str,
@@ -328,7 +339,11 @@ pub(super) fn select_route(
                 record_skip(runtime, alias_name, idx, "credential_route");
                 return None;
             }
-            if runtime.policy.routes[idx].config.kind == config::RouteKind::Cloud && !cloud_allowed {
+            if !cloud_route_permitted(
+                runtime.policy.routes[idx].config.kind,
+                cloud_allowed,
+                allowed_routes,
+            ) {
                 audit.capture(runtime, idx, entry, preferred, Eligibility::CloudNotAllowed);
                 record_skip(runtime, alias_name, idx, "cloud_not_allowed");
                 return None;
@@ -484,4 +499,37 @@ pub(super) fn select_route(
         SelectionReason::NoEligible,
     );
     None
+}
+
+#[cfg(test)]
+mod cloud_permission_tests {
+    use super::*;
+
+    #[test]
+    fn a_cloud_route_needs_the_opt_in_and_an_explicit_route_list() {
+        let named = vec!["openai-chat".to_string()];
+        let cloud = config::RouteKind::Cloud;
+        assert!(cloud_route_permitted(cloud, true, &named));
+        assert!(
+            !cloud_route_permitted(cloud, false, &named),
+            "no cloud_allowed"
+        );
+        assert!(
+            !cloud_route_permitted(cloud, true, &[]),
+            "empty allowed_routes means every route"
+        );
+        assert!(!cloud_route_permitted(cloud, false, &[]));
+    }
+
+    #[test]
+    fn other_routes_ignore_the_cloud_grant() {
+        for kind in [
+            config::RouteKind::Local,
+            config::RouteKind::Headroom,
+            config::RouteKind::Embedding,
+        ] {
+            assert!(cloud_route_permitted(kind, false, &[]));
+            assert!(cloud_route_permitted(kind, true, &["x".to_string()]));
+        }
+    }
 }

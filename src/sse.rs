@@ -211,11 +211,11 @@ impl ChatToolFragments {
         }
         Ok(())
     }
-    fn complete(&self, model: &str) -> bool {
+    fn complete(&self, model: ExpectedModel<'_>) -> bool {
         self.calls.iter().all(|((choice_index, _), call)| {
             valid_chat(
                 &json!({
-                    "model": model,
+                    "model": model.name,
                     "choices": [{
                         "index": choice_index,
                         "message": {"role": "assistant", "tool_calls": [call]}
@@ -345,7 +345,8 @@ impl SseEvent {
     }
 }
 
-fn valid_chat_chunk(payload: &Value, model: &str) -> bool {
+fn valid_chat_chunk<'a>(payload: &Value, model: impl Into<ExpectedModel<'a>>) -> bool {
+    let model = model.into();
     valid_envelope(payload, model, false)
         && payload
             .get("usage")
@@ -628,15 +629,16 @@ impl ResponsesArguments {
     }
 }
 
-fn normalize_event(
+fn normalize_event<'a>(
     event: SseEvent,
     alias: &str,
-    model: &str,
+    model: impl Into<ExpectedModel<'a>>,
     responses: bool,
     needs_tail: bool,
     response_state: &mut ResponseStreamState,
     tools: &mut ChatToolFragments,
 ) -> Result<(Vec<u8>, bool, bool, bool), StreamFailure> {
+    let model = model.into();
     if matches!(
         event.event.as_deref(),
         Some("error" | "response.error" | "response.failed")
@@ -822,6 +824,7 @@ pub(super) fn validated_sse_with_tools(
     projection: Option<crate::responses_tools::ToolProjection>,
 ) -> Body {
     let model = runtime.policy.routes[route_idx].config.model.clone();
+    let model_kind = runtime.policy.routes[route_idx].config.kind;
     let needs_tail = responses && runtime.policy.routes[route_idx].config.responses_done_tail;
     let stream = async_stream::stream! {
         let mut permits = Some((route_permit, class_permit));
@@ -855,7 +858,7 @@ pub(super) fn validated_sse_with_tools(
                     Ok(None) => break,
                     Err(error) => break 'upstream StreamFailure::Invalid(error),
                 };
-                match normalize_event(event, &alias, &model, responses, needs_tail, &mut response_state, &mut tools) {
+                match normalize_event(event, &alias, ExpectedModel::new(&model, model_kind), responses, needs_tail, &mut response_state, &mut tools) {
                     Ok((bytes, terminal, choice_bearing, progress)) => {
                         let bytes = match projection.as_mut().map(|p| p.restore(bytes.clone())) {
                             Some(Ok(bytes)) => bytes,

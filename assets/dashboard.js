@@ -1675,7 +1675,7 @@
   }
 
   function render(data) {
-    renderSummary(data); renderTelemetry(data); renderAdvanced(data); renderRoutingBuilder(data);
+    renderSummary(data); renderTelemetry(data);
     renderRoutes(data);
     renderRouteDetail(data);
     renderProbes(data);
@@ -1784,7 +1784,8 @@
     const options = { credentials: "same-origin", cache: "no-store", redirect: "error" };
     panel.hidden = false;
     const restart = "Restart Router to activate endpoint changes.";
-    async function check() {
+    // `notice` is shown once the refresh finishes, so it is not overwritten by the idle prompt.
+    async function check(notice) {
       const response = await fetch(path, options);
       if (!response.ok) throw new Error("Setup status unavailable");
       const result = await response.json();
@@ -1797,13 +1798,13 @@
         remove.addEventListener("click", async () => {
           if (!window.confirm(`Remove endpoint ${endpoint.alias}?`)) return;
           const response = await fetch(path, { ...options, method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ alias: endpoint.alias }) });
-          message.textContent = response.status === 204 ? `Endpoint removed. ${restart}` : "Could not remove endpoint.";
-          if (response.status === 204) await check();
+          if (response.status === 204) await check(`Endpoint removed. ${restart}`);
+          else message.textContent = "Could not remove endpoint.";
         });
         row.append(remove); list.append(row);
       }
       if (!list.childElementCount) list.append(element("p", "No managed endpoints yet.", "empty"));
-      message.textContent = endpointForm.hidden ? "This config is not managed by endpoint setup. Review config.yaml." : "Enter a server URL, then check which models are live.";
+      message.textContent = notice || (endpointForm.hidden ? "This config is not managed by endpoint setup. Review config.yaml." : "Enter a server URL, then check which models are live.");
     }
     discover.addEventListener("click", async () => {
       discover.disabled = true; message.textContent = "Checking live models…";
@@ -1842,7 +1843,9 @@
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || "Probe failed");
         const c = result.capabilities;
-        message.textContent = c ? `Capabilities for ${c.model}: text ${c.text ? "yes" : "no"}, tools ${c.tools ? "yes" : "no"}, structured output ${c.structured_output ? "yes" : "no"}, streaming ${c.streaming ? "yes" : "no"} (${c.latency_ms} ms).`
+        // A null result means the test was inconclusive (timeout, rate limit, or an exhausted reasoning budget).
+        const verdict = (value) => value === true ? "yes" : value === false ? "no" : "unknown";
+        message.textContent = c ? `Capabilities for ${c.model}: text ${verdict(c.text)}, tools ${verdict(c.tools)}, structured output ${verdict(c.structured_output)}, streaming ${verdict(c.streaming)} (${c.latency_ms} ms).`
           : "No live model to probe. Check live models first.";
       } catch (error) { message.textContent = error.message || "Could not probe capabilities."; }
       finally { probe.disabled = false; }
@@ -1860,7 +1863,7 @@
         if (response.status === 201) {
           endpointForm.reset(); byId("first-endpoint-context").value = "32768"; lanesInput.value = "1"; syncProvider();
           modelSelect.replaceChildren(element("option", "Check live models first"));
-          message.textContent = `Endpoint saved. ${restart}`; await check(); return;
+          await check(`Endpoint saved. ${restart}`); return;
         }
         const result = await response.json();
         message.textContent = typeof result.error === "string" ? result.error : "Could not save endpoint.";
@@ -1935,146 +1938,4 @@
     });
   }
 
-
-function renderAdvanced(data) {
-  const target = byId("advanced-current");
-  if (!target) return;
-  const a = data.advanced || {};
-  target.innerHTML = `<p>Auto alias: <strong>${a.auto_alias?.enabled ? escapeHtml(a.auto_alias.name) : "disabled"}</strong></p><p>Queue wait: <strong>${number(a.queue_wait_ms)} ms</strong> · OpenTelemetry feature: <strong>${a.otel_feature ? "built in" : "not built in (rebuild with --features otel)"}</strong> · OTLP endpoint: <strong>${a.otel_endpoint_configured ? "configured" : "not configured"}</strong></p>`;
-  const queue = byId("advanced-queue-wait");
-  if (queue && document.activeElement !== queue) queue.value = a.queue_wait_ms ?? 3000;
-}
-document.addEventListener("DOMContentLoaded", () => {
-  byId("advanced-form")?.addEventListener("submit", (event) => {
-    event.preventDefault();
-    const queue = byId("advanced-queue-wait").value;
-    const otel = byId("advanced-otel").value.trim();
-    const lines = [`SOULSTEADS_QUEUE_WAIT_MS=${queue}`, `SOULSTEADS_BREAKER_THRESHOLD=${byId("advanced-breaker").value || 3}`];
-    if (byId("advanced-auto-enabled").checked) {
-      lines.push("", "auto_alias:", "  enabled: true", `  name: ${byId("advanced-auto-name").value.trim() || "auto"}`, `  context_limit: ${byId("advanced-auto-context").value || 32768}`);
-    }
-    if (otel) lines.push(`OTEL_EXPORTER_OTLP_ENDPOINT=${otel}`);
-    lines.push("", "# Apply on restart. OpenTelemetry also requires a build with --features otel.");
-    byId("advanced-output").textContent = lines.join("\n");
-  });
-});
-
-
-let routingBuilderRoutes = [];
-function renderRoutingBuilder(data) {
-  const target = byId("routing-builder");
-  if (!target || target.dataset.loaded) return;
-  const routes = Object.keys(data.routes || {}).sort();
-  if (!routes.length) return;
-  target.dataset.loaded = "1";
-  routingBuilderRoutes = routes;
-  target.innerHTML = routes.map((route) => `
-    <div class="routing-row" data-route="${escapeHtml(route)}">
-      <label><input type="checkbox" class="routing-enabled"> <strong>${escapeHtml(route)}</strong> (${number(data.routes[route]?.free_lanes)} / ${number(data.routes[route]?.lanes)} lanes free)</label>
-      <label>Priority <input type="number" class="routing-priority" min="0" max="100" value="10"></label>
-      <label><input type="checkbox" class="routing-fallback"> Fallback only</label>
-    </div>`).join("");
-}
-document.addEventListener("DOMContentLoaded", () => {
-  byId("routing-generate")?.addEventListener("click", () => {
-    const alias = byId("routing-alias").value.trim();
-    if (!alias) { byId("routing-output").textContent = "Enter an alias name."; return; }
-    const context = byId("routing-context").value || "32768";
-    const rows = [...document.querySelectorAll(".routing-row")]
-      .filter((row) => row.querySelector(".routing-enabled").checked)
-      .map((row) => ({
-        route: row.dataset.route,
-        priority: Number(row.querySelector(".routing-priority").value || 10),
-        fallback: row.querySelector(".routing-fallback").checked,
-      }))
-      .sort((a, b) => a.priority - b.priority);
-    if (!rows.length) { byId("routing-output").textContent = "Select at least one route."; return; }
-    const lines = [`aliases:`, `  ${alias}:`, `    context_limit: ${context}`, `    routes:`];
-    for (const row of rows) {
-      lines.push(`      - route: ${row.route}`, `        priority: ${row.priority}`);
-      if (row.fallback) lines.push(`        fallback_only: true`);
-    }
-    lines.push("", "# Merge into policy YAML, then reload.");
-    byId("routing-output").textContent = lines.join("\n");
-  });
-});
-function escapeHtml(value) {
-  return String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-}
-
-
-function addRoutingRuleRow() {
-  const row = document.createElement("div");
-  row.className = "rule-row";
-  row.innerHTML = `
-    <label>Rule id <input class="rule-id" placeholder="coding"></label>
-    <label>Target alias <input class="rule-target" placeholder="auto"></label>
-    <label>Keywords (comma separated) <input class="rule-keywords" placeholder="code, refactor, bug"></label>
-    <label>Stream <select class="rule-stream"><option value="">Any</option><option value="true">Yes</option><option value="false">No</option></select></label>
-    <label>Tools <select class="rule-tools"><option value="">Any</option><option value="true">Yes</option><option value="false">No</option></select></label>
-    <label>Image <select class="rule-image"><option value="">Any</option><option value="true">Yes</option><option value="false">No</option></select></label>
-    <label>Min input bytes <input class="rule-min" type="number" min="0"></label>
-    <label>Max input bytes <input class="rule-max" type="number" min="0"></label>
-    <button type="button" class="rule-remove">Remove rule</button>`;
-  row.querySelector(".rule-remove").addEventListener("click", () => row.remove());
-  byId("rules-rows").append(row);
-}
-document.addEventListener("DOMContentLoaded", () => {
-  if (!byId("rules-rows")) return;
-  addRoutingRuleRow();
-  byId("rules-add").addEventListener("click", addRoutingRuleRow);
-  byId("rules-generate").addEventListener("click", () => {
-    const policy = byId("rules-policy").value.trim();
-    if (!policy) { byId("rules-output").textContent = "Enter a policy name."; return; }
-    const lines = ["routing_policies:", `  ${policy}:`, `    mode: ${byId("rules-mode").value}`];
-    const def = byId("rules-default").value.trim();
-    if (def) lines.push(`    default_target: ${def}`);
-    lines.push("    rules:");
-    for (const row of document.querySelectorAll(".rule-row")) {
-      const id = row.querySelector(".rule-id").value.trim();
-      const target = row.querySelector(".rule-target").value.trim();
-      if (!id || !target) continue;
-      lines.push(`      - id: ${id}`, `        target: ${target}`, "        when:");
-      const keywords = row.querySelector(".rule-keywords").value.split(",").map((k) => k.trim()).filter(Boolean);
-      if (keywords.length) lines.push("          user_text:", `            keywords: [${keywords.map((k) => JSON.stringify(k)).join(", ")}]`);
-      for (const [cls, name] of [["rule-stream","stream"],["rule-tools","tools"],["rule-image","image"]]) {
-        const v = row.querySelector(`.${cls}`).value;
-        if (v) lines.push(`          ${name}: ${v}`);
-      }
-      const min = row.querySelector(".rule-min").value, max = row.querySelector(".rule-max").value;
-      if (min) lines.push(`          min_input_bytes: ${min}`);
-      if (max) lines.push(`          max_input_bytes: ${max}`);
-    }
-    lines.push("", "# Merge into policy YAML, then reload. Grant the policy name as a model/alias to credentials that may use it.");
-    byId("rules-output").textContent = lines.join("\n");
-  });
-});
-
-
-document.addEventListener("DOMContentLoaded", () => {
-  const area = byId("routing-yaml");
-  if (!area) return;
-  const status = byId("routing-yaml-status");
-  byId("routing-yaml-load").addEventListener("click", async () => {
-    try {
-      const response = await fetch("/dashboard/routing/definitions", { credentials: "same-origin" });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || "Load failed");
-      area.value = result.yaml || "";
-      status.textContent = area.value ? "Loaded stored routing definitions." : "No stored routing definitions yet.";
-    } catch (error) { status.textContent = error.message; }
-  });
-  byId("routing-yaml-save").addEventListener("click", async () => {
-    try {
-      const response = await fetch("/dashboard/routing/definitions", {
-        method: "POST", credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ yaml: area.value }),
-      });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || "Save failed");
-      status.textContent = "Draft saved. Copy it into config.yaml and reload to apply.";
-    } catch (error) { status.textContent = error.message; }
-  });
-});
 })();

@@ -38,6 +38,9 @@ request ID, alias/route, endpoint, and elapsed milliseconds. No prompt or
 response text is stored. Repetition detection hashes normalized 8-word output
 sequences in memory and flags a sequence repeated at least 3 times, which
 helps diagnose models that loop until they occupy route capacity.
+`agent_loop_detected` flags a long passage (about 31 words) that also appears
+in the output for at least 3 different prompts within about 5 minutes. Only
+hashes are kept, and a retry or replay of the same prompt counts once.
 
 The dashboard shows these events in **Live request telemetry** and refreshes
 status every 5 seconds while signed in and visible.
@@ -49,7 +52,8 @@ exported as `soulsteads-router` traces alongside the JSON audit log. Without
 the feature or endpoint, no exporter runs.
 
 Capacity queue: when no compatible route has a free slot, Router waits up to
-`SOULSTEADS_QUEUE_WAIT_MS` (default 3000 ms; 0 disables) before returning
-503 `no_serving_capacity` with `Retry-After`. Retry polling includes
+`SOULSTEADS_QUEUE_WAIT_MS` before returning 503 `no_serving_capacity` with
+`Retry-After`. The value is read once at startup and defaults to 0, which
+returns the 503 immediately; set it to opt in to queueing. Retry polling includes
 per-credential fairness jitter so one looping client does not win every freed
 slot. Queued waits appear in realtime telemetry as `queued_for_capacity`.

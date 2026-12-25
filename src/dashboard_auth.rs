@@ -37,7 +37,6 @@ const ATTEMPT_INTERVAL: Duration = Duration::from_millis(400);
 mod reload;
 
 struct Console {
-    state_dir: PathBuf,
     routing_review: Option<Mutex<Option<reload::Review>>>,
     first_endpoint: bool,
     manager_origin: Option<String>,
@@ -374,42 +373,6 @@ async fn validate_routing_draft(State(console): State<Shared>, request: Request)
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RoutingDefinitions { yaml: String }
-
-async fn routing_definitions(State(console): State<Shared>, headers: HeaderMap) -> Response {
-    if !console.signed_in(&headers) {
-        return problem(StatusCode::UNAUTHORIZED, "Sign in to load routing definitions.");
-    }
-    let yaml = std::fs::read_to_string(console.state_dir.join("routing-definitions.yaml")).unwrap_or_default();
-    Json(json!({"yaml": yaml})).into_response()
-}
-
-async fn save_routing_definitions(State(console): State<Shared>, headers: HeaderMap, Json(input): Json<RoutingDefinitions>) -> Response {
-    if !console.signed_in(&headers) {
-        return problem(StatusCode::UNAUTHORIZED, "Sign in to save routing definitions.");
-    }
-    if input.yaml.len() > 256 * 1024 {
-        return problem(StatusCode::PAYLOAD_TOO_LARGE, "Routing definitions exceed 256 KiB.");
-    }
-    let parsed: Result<serde_yaml::Value, _> = serde_yaml::from_str(&input.yaml);
-    match parsed {
-        Ok(serde_yaml::Value::Mapping(map)) => {
-            let allowed = ["aliases", "routing_policies", "auto_alias"];
-            if map.keys().any(|k| !k.as_str().is_some_and(|k| allowed.contains(&k))) {
-                return problem(StatusCode::UNPROCESSABLE_ENTITY, "Only aliases, routing_policies, and auto_alias are allowed.");
-            }
-        }
-        _ => return problem(StatusCode::UNPROCESSABLE_ENTITY, "Routing definitions must be a YAML mapping."),
-    }
-    match std::fs::write(console.state_dir.join("routing-definitions.yaml"), &input.yaml) {
-        Ok(()) => Json(json!({"saved": true})).into_response(),
-        Err(_) => unavailable(),
-    }
-}
-
-
 pub(super) struct Enabled {
     pub(super) listener: TcpListener,
     router: Router,
@@ -490,7 +453,9 @@ async fn first_endpoint_status(State(console): State<Shared>, headers: HeaderMap
     }
     let path = console.app.path.clone();
     match tokio::task::spawn_blocking(move || crate::first_endpoint::list(&path)).await {
-        Ok(Ok(endpoints)) => Json(json!({"can_save": true, "endpoints": endpoints})).into_response(),
+        Ok(Ok(endpoints)) => {
+            Json(json!({"can_save": true, "endpoints": endpoints})).into_response()
+        }
         _ => Json(json!({"can_save": false, "endpoints": []})).into_response(),
     }
 }
@@ -509,14 +474,33 @@ async fn save_first_endpoint(
     if endpoint.provider == "openai" {
         let verified = async {
             let key = endpoint.api_key.as_deref()?;
-            let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(10)).build().ok()?;
-            let response = client.get(format!("{}/models", crate::first_endpoint::OPENAI_BASE_URL)).bearer_auth(key).send().await.ok()?;
-            if !response.status().is_success() { return None; }
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(10))
+                .build()
+                .ok()?;
+            let response = client
+                .get(format!("{}/models", crate::first_endpoint::OPENAI_BASE_URL))
+                .bearer_auth(key)
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
             let value = response.json::<serde_json::Value>().await.ok()?;
-            crate::first_endpoint::models_from_json(&value).iter().any(|m| m["id"].as_str() == Some(endpoint.model.as_str())).then_some(())
-        }.await;
+            crate::first_endpoint::models_from_json(&value)
+                .iter()
+                .any(|m| m["id"].as_str() == Some(endpoint.model.as_str()))
+                .then_some(())
+        }
+        .await;
         if verified.is_none() {
-            return problem(StatusCode::BAD_REQUEST, "OpenAI key or model could not be verified. Check live models first.");
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "OpenAI key or model could not be verified. Check live models first.",
+            );
         }
     }
     let saved = tokio::task::spawn_blocking(move || {
@@ -556,23 +540,56 @@ async fn save_first_endpoint(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DiscoverEndpoint { base_url: String, #[serde(default)] provider: Option<String>, #[serde(default)] api_key: Option<String>, #[serde(default)] model: Option<String>, #[serde(default)] probe: bool }
+struct DiscoverEndpoint {
+    base_url: String,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    probe: bool,
+}
 
-async fn discover_endpoint(State(console): State<Shared>, headers: HeaderMap, Json(input): Json<DiscoverEndpoint>) -> Response {
-    if !console.first_endpoint { return problem(StatusCode::NOT_FOUND, "Endpoint setup is disabled."); }
-    if setup_session(&console, &headers).is_none() { return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint."); }
+async fn discover_endpoint(
+    State(console): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<DiscoverEndpoint>,
+) -> Response {
+    if !console.first_endpoint {
+        return problem(StatusCode::NOT_FOUND, "Endpoint setup is disabled.");
+    }
+    if setup_session(&console, &headers).is_none() {
+        return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.");
+    }
     let openai = input.provider.as_deref() == Some("openai");
     if openai {
         if input.base_url != crate::first_endpoint::OPENAI_BASE_URL
-            || input.api_key.as_deref().is_none_or(|key| !key.starts_with("sk-") || key.len() < 20)
+            || input
+                .api_key
+                .as_deref()
+                .is_none_or(|key| !key.starts_with("sk-") || key.len() < 20)
         {
-            return problem(StatusCode::BAD_REQUEST, "Enter an OpenAI API key to check live models.");
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "Enter an OpenAI API key to check live models.",
+            );
         }
     } else if crate::first_endpoint::validate_url(&input.base_url).is_err() {
-        return problem(StatusCode::BAD_REQUEST, "Use a numeric loopback or Tailnet HTTP URL with an explicit port ending in /v1.");
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "Use a numeric loopback or Tailnet HTTP URL with an explicit port ending in /v1.",
+        );
     }
-    let client = match reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).build() {
-        Ok(client) => client, Err(_) => return unavailable(),
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => return unavailable(),
     };
     let origin = input.base_url.trim_end_matches("/v1");
     let healthy = if openai {
@@ -582,97 +599,280 @@ async fn discover_endpoint(State(console): State<Shared>, headers: HeaderMap, Js
         matches!(&health, Ok(response) if response.status().is_success())
     };
     let mut models_request = client.get(format!("{}/models", input.base_url));
-    if let Some(key) = &input.api_key {
+    let api_key = discovery_key(openai, input.api_key.as_deref());
+    if let Some(key) = api_key {
         models_request = models_request.bearer_auth(key);
     }
     let models = match models_request.send().await {
-        Ok(response) if response.status().is_success() => match response.json::<serde_json::Value>().await {
-            Ok(value) => {
-                let models = crate::first_endpoint::models_from_json(&value);
-                if openai {
-                    models.into_iter().filter(|model| {
-                        let id = model["id"].as_str().unwrap_or_default();
-                        (id.starts_with("gpt-") || id.starts_with("chatgpt-")
-                            || ["o1", "o3", "o4"].iter().any(|prefix| id == *prefix || id.starts_with(&format!("{prefix}-"))))
-                            && !["embedding", "whisper", "tts", "dall-e", "image", "audio", "realtime", "transcribe", "moderation"]
-                                .iter().any(|part| id.contains(part))
-                    }).collect()
-                } else {
-                    models
+        Ok(response) if response.status().is_success() => {
+            match response.json::<serde_json::Value>().await {
+                Ok(value) => {
+                    let models = crate::first_endpoint::models_from_json(&value);
+                    if openai {
+                        models
+                            .into_iter()
+                            .filter(|model| {
+                                let id = model["id"].as_str().unwrap_or_default();
+                                (id.starts_with("gpt-")
+                                    || id.starts_with("chatgpt-")
+                                    || ["o1", "o3", "o4"].iter().any(|prefix| {
+                                        id == *prefix || id.starts_with(&format!("{prefix}-"))
+                                    }))
+                                    && ![
+                                        "embedding",
+                                        "whisper",
+                                        "tts",
+                                        "dall-e",
+                                        "image",
+                                        "audio",
+                                        "realtime",
+                                        "transcribe",
+                                        "moderation",
+                                    ]
+                                    .iter()
+                                    .any(|part| id.contains(part))
+                            })
+                            .collect()
+                    } else {
+                        models
+                    }
                 }
+                Err(_) => Vec::new(),
             }
-            Err(_) => Vec::new(),
-        },
+        }
         _ => Vec::new(),
     };
     let capabilities = if input.probe {
-        let model = input.model.clone().or_else(|| models.first().and_then(|m| m.get("id")).and_then(|v| v.as_str()).map(str::to_owned));
+        let model = input.model.clone().or_else(|| {
+            models
+                .first()
+                .and_then(|m| m.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        });
         match model {
-            Some(model) if models.iter().any(|m| m.get("id").and_then(|v| v.as_str()) == Some(model.as_str())) => {
-                Some(probe_capabilities(&client, &input.base_url, &model, input.api_key.as_deref()).await)
+            Some(model)
+                if models
+                    .iter()
+                    .any(|m| m.get("id").and_then(|v| v.as_str()) == Some(model.as_str())) =>
+            {
+                // Probes run real completions that can run past the short discovery timeout.
+                match reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(30))
+                    .build()
+                {
+                    Ok(probe_client) => Some(
+                        probe_capabilities(&probe_client, &input.base_url, &model, api_key).await,
+                    ),
+                    Err(_) => return unavailable(),
+                }
             }
             _ => None,
         }
-    } else { None };
+    } else {
+        None
+    };
     Json(json!({"healthy": healthy && !models.is_empty(), "live": healthy && !models.is_empty(), "models": models, "capabilities": capabilities})).into_response()
 }
 
-async fn probe_capabilities(client: &reqwest::Client, base_url: &str, model: &str, api_key: Option<&str>) -> serde_json::Value {
-    async fn post(client: &reqwest::Client, url: String, body: serde_json::Value, api_key: Option<&str>) -> Option<serde_json::Value> {
-        let mut request = client.post(url).json(&body);
-        if let Some(key) = api_key { request = request.bearer_auth(key); }
-        let response = request.send().await.ok()?;
-        if !response.status().is_success() { return None; }
-        response.json::<serde_json::Value>().await.ok()
+/// The key belongs to OpenAI. A local URL is operator-supplied, so it never
+/// receives one, even if the request carries a key.
+fn discovery_key(openai: bool, key: Option<&str>) -> Option<&str> {
+    key.filter(|_| openai)
+}
+
+/// Result of one capability test request.
+enum Reply {
+    /// The endpoint answered with a body.
+    Body(serde_json::Value),
+    /// The endpoint refused the request (4xx): the feature is unsupported.
+    Refused,
+    /// Timeout, transport error, rate limit or server error: nothing learned.
+    Unknown,
+}
+
+/// Probes a model with four small requests and reports each capability as
+/// `true`, `false`, or `null` when the test could not decide (timeout, rate
+/// limit, or a reasoning model that spent its token budget before answering).
+async fn probe_capabilities(
+    client: &reqwest::Client,
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+) -> serde_json::Value {
+    async fn send(
+        request: reqwest::RequestBuilder,
+        api_key: Option<&str>,
+    ) -> Option<reqwest::Response> {
+        let request = match api_key {
+            Some(key) => request.bearer_auth(key),
+            None => request,
+        };
+        request.send().await.ok()
     }
+    fn classify(status: reqwest::StatusCode) -> Option<Reply> {
+        if status.is_success() {
+            None
+        } else if status.is_client_error()
+            && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+            && status != reqwest::StatusCode::REQUEST_TIMEOUT
+        {
+            Some(Reply::Refused)
+        } else {
+            Some(Reply::Unknown)
+        }
+    }
+    async fn post(
+        client: &reqwest::Client,
+        url: &str,
+        body: serde_json::Value,
+        api_key: Option<&str>,
+    ) -> Reply {
+        let Some(response) = send(client.post(url).json(&body), api_key).await else {
+            return Reply::Unknown;
+        };
+        if let Some(reply) = classify(response.status()) {
+            return reply;
+        }
+        response
+            .json::<serde_json::Value>()
+            .await
+            .map_or(Reply::Unknown, Reply::Body)
+    }
+    // Reasoning models spend completion tokens thinking before they answer.
+    let reasoning = ["o1", "o3", "o4", "gpt-5"]
+        .iter()
+        .any(|prefix| model == *prefix || model.starts_with(&format!("{prefix}-")));
+    let budget = |base: u32| if reasoning { base.max(2048) } else { base };
+    let truncated = |v: &serde_json::Value| {
+        v.pointer("/choices/0/finish_reason")
+            .and_then(|r| r.as_str())
+            == Some("length")
+    };
+    // true/false when decided, null when the test could not tell.
+    let verdict =
+        |reply: &Reply, check: &dyn Fn(&serde_json::Value) -> bool| -> serde_json::Value {
+            match reply {
+                Reply::Body(v) if check(v) => json!(true),
+                Reply::Body(v) if truncated(v) => serde_json::Value::Null,
+                Reply::Body(_) | Reply::Refused => json!(false),
+                Reply::Unknown => serde_json::Value::Null,
+            }
+        };
     let url = format!("{base_url}/chat/completions");
     let started = Instant::now();
-    let text = post(client, url.clone(), json!({"model":model,"messages":[{"role":"user","content":"Reply with OK"}],"max_completion_tokens":16}), api_key).await;
-    let text_ok = text.as_ref().is_some_and(|v| v.get("choices").and_then(|c| c.as_array()).is_some_and(|c| !c.is_empty()));
-    let tools = post(client, url.clone(), json!({"model":model,"messages":[{"role":"user","content":"Call ping"}],"max_completion_tokens":128,
+    let text_request = post(
+        client,
+        &url,
+        json!({"model":model,"messages":[{"role":"user","content":"Reply with OK"}],"max_completion_tokens":budget(16)}),
+        api_key,
+    );
+    let tools_request = post(
+        client,
+        &url,
+        json!({"model":model,"messages":[{"role":"user","content":"Call ping"}],"max_completion_tokens":budget(128),
         "tools":[{"type":"function","function":{"name":"ping","description":"Ping","parameters":{"type":"object","properties":{}}}}],
-        "tool_choice":"required"}), api_key).await;
-    let tools_ok = tools.as_ref().is_some_and(|v| v.pointer("/choices/0/message/tool_calls").and_then(|c| c.as_array()).is_some_and(|c| !c.is_empty()));
-    let structured = post(client, url.clone(), json!({"model":model,"messages":[{"role":"user","content":"Return {\"ok\":true}"}],"max_completion_tokens":64,
-        "response_format":{"type":"json_schema","json_schema":{"name":"ok","strict":true,"schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}}), api_key).await;
-    let structured_ok = structured.as_ref()
-        .and_then(|v| v.pointer("/choices/0/message/content")).and_then(|c| c.as_str())
-        .is_some_and(|c| serde_json::from_str::<serde_json::Value>(c).is_ok());
-    let mut stream_request = client.post(url).json(&json!({"model":model,"messages":[{"role":"user","content":"Reply with OK"}],"max_completion_tokens":16,"stream":true}));
-    if let Some(key) = api_key { stream_request = stream_request.bearer_auth(key); }
-    let streaming_ok = match stream_request.send().await {
-        Ok(response) if response.status().is_success() => response.text().await.map(|t| t.contains("data:")).unwrap_or(false),
-        _ => false,
+        "tool_choice":"required"}),
+        api_key,
+    );
+    let structured_request = post(
+        client,
+        &url,
+        json!({"model":model,"messages":[{"role":"user","content":"Return {\"ok\":true}"}],"max_completion_tokens":budget(64),
+        "response_format":{"type":"json_schema","json_schema":{"name":"ok","strict":true,"schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}}),
+        api_key,
+    );
+    let stream_request = async {
+        let body = json!({"model":model,"messages":[{"role":"user","content":"Reply with OK"}],"max_completion_tokens":budget(16),"stream":true});
+        let Some(response) = send(client.post(&url).json(&body), api_key).await else {
+            return json!(null);
+        };
+        if let Some(reply) = classify(response.status()) {
+            return if matches!(reply, Reply::Refused) {
+                json!(false)
+            } else {
+                json!(null)
+            };
+        }
+        response
+            .text()
+            .await
+            .map_or(json!(null), |t| json!(t.contains("data:")))
     };
-    json!({"model":model,"text":text_ok,"tools":tools_ok,"structured_output":structured_ok,"streaming":streaming_ok,
+    // Independent requests run together, bounding the click to one timeout.
+    let (text, tools, structured, streaming) = tokio::join!(
+        text_request,
+        tools_request,
+        structured_request,
+        stream_request
+    );
+    let text_ok = verdict(&text, &|v| {
+        v.get("choices")
+            .and_then(|c| c.as_array())
+            .is_some_and(|c| !c.is_empty())
+    });
+    let tools_ok = verdict(&tools, &|v| {
+        v.pointer("/choices/0/message/tool_calls")
+            .and_then(|c| c.as_array())
+            .is_some_and(|c| !c.is_empty())
+    });
+    let structured_ok = verdict(&structured, &|v| {
+        v.pointer("/choices/0/message/content")
+            .and_then(|c| c.as_str())
+            .is_some_and(|c| serde_json::from_str::<serde_json::Value>(c).is_ok())
+    });
+    json!({"model":model,"text":text_ok,"tools":tools_ok,"structured_output":structured_ok,"streaming":streaming,
         "latency_ms":started.elapsed().as_millis() as u64})
 }
 
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RemoveEndpoint { alias: String }
+struct RemoveEndpoint {
+    alias: String,
+}
 
-async fn remove_endpoint(State(console): State<Shared>, headers: HeaderMap, Json(input): Json<RemoveEndpoint>) -> Response {
-    if !console.first_endpoint { return problem(StatusCode::NOT_FOUND, "Endpoint setup is disabled."); }
+async fn remove_endpoint(
+    State(console): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<RemoveEndpoint>,
+) -> Response {
+    if !console.first_endpoint {
+        return problem(StatusCode::NOT_FOUND, "Endpoint setup is disabled.");
+    }
     let Some(session) = setup_session(&console, &headers) else {
         return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.");
     };
     let removed = tokio::task::spawn_blocking(move || {
-        let sessions = console.sessions.lock().map_err(|_| io::Error::other("session state unavailable"))?;
-        if !sessions.get(&session).is_some_and(|deadline| *deadline > Instant::now()) {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Expired session"));
+        let sessions = console
+            .sessions
+            .lock()
+            .map_err(|_| io::Error::other("session state unavailable"))?;
+        if !sessions
+            .get(&session)
+            .is_some_and(|deadline| *deadline > Instant::now())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Expired session",
+            ));
         }
         crate::first_endpoint::remove(&console.app.path, &input.alias)
-    }).await;
+    })
+    .await;
     match removed {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Err(error)) if error.kind() == io::ErrorKind::AlreadyExists => problem(StatusCode::CONFLICT, "That endpoint is no longer in the managed setup config."),
-        Ok(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint."),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::AlreadyExists => problem(
+            StatusCode::CONFLICT,
+            "That endpoint is no longer in the managed setup config.",
+        ),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => {
+            problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.")
+        }
         _ => unavailable(),
     }
 }
-
 
 pub(super) async fn from_env(
     app: Arc<AppState>,
@@ -737,7 +937,6 @@ pub(super) async fn from_env(
     let accounts = Accounts::open(&dir)?;
     let needs_setup = AtomicBool::new(accounts.needs_setup()?);
     let console = Arc::new(Console {
-        state_dir: dir.clone(),
         routing_review,
         first_endpoint,
         manager_origin,
@@ -777,9 +976,14 @@ pub(super) async fn from_env(
         .route("/dashboard/status", get(router_status))
         .route(
             "/dashboard/setup/endpoints",
-            get(first_endpoint_status).post(save_first_endpoint).delete(remove_endpoint),
+            get(first_endpoint_status)
+                .post(save_first_endpoint)
+                .delete(remove_endpoint),
         )
-        .route("/dashboard/setup/endpoints/discover", post(discover_endpoint))
+        .route(
+            "/dashboard/setup/endpoints/discover",
+            post(discover_endpoint),
+        )
         .route("/dashboard/routing/reload", post(reload::handle))
         .route("/favicon.svg", get(dashboard::favicon))
         .route("/favicon.png", get(dashboard::product_tile))
@@ -790,12 +994,6 @@ pub(super) async fn from_env(
         .route(
             "/dashboard/routing/validate",
             post(validate_routing_draft).layer(DefaultBodyLimit::max(256 * 1024)),
-        )
-        .route(
-            "/dashboard/routing/definitions",
-            get(routing_definitions)
-                .post(save_routing_definitions)
-                .layer(DefaultBodyLimit::max(256 * 1024)),
         )
         .layer(middleware::from_fn_with_state(
             console.clone(),
@@ -1101,5 +1299,173 @@ mod manager_launch_tests {
         ] {
             assert!(!loopback_origin(bad), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod capability_probe_tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn only_openai_discovery_carries_a_key() {
+        assert_eq!(discovery_key(true, Some("sk-x")), Some("sk-x"));
+        assert_eq!(discovery_key(false, Some("sk-x")), None);
+        assert_eq!(discovery_key(true, None), None);
+    }
+
+    /// Serves canned chat completions and records the Authorization header and
+    /// the completion-token budget of every request.
+    async fn serve(
+        behaviour: fn(&serde_json::Value) -> (StatusCode, serde_json::Value),
+    ) -> (String, Arc<StdMutex<Vec<(Option<String>, u64)>>>) {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let log = seen.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(
+                move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                    let log = log.clone();
+                    async move {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        log.lock()
+                            .unwrap()
+                            .push((auth, body["max_completion_tokens"].as_u64().unwrap_or(0)));
+                        if body["stream"] == true {
+                            return (
+                                StatusCode::OK,
+                                "data: {\"choices\":[]}\n\ndata: [DONE]\n\n".to_string(),
+                            )
+                                .into_response();
+                        }
+                        let (status, payload) = behaviour(&body);
+                        (status, Json(payload)).into_response()
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{address}/v1"), seen)
+    }
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+    }
+
+    fn capable(body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+        if body.get("tools").is_some() {
+            return (
+                StatusCode::OK,
+                json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"1","type":"function","function":{"name":"ping","arguments":"{}"}}]}}]}),
+            );
+        }
+        if body.get("response_format").is_some() {
+            return (
+                StatusCode::OK,
+                json!({"choices":[{"finish_reason":"stop","message":{"content":"{\"ok\":true}"}}]}),
+            );
+        }
+        (
+            StatusCode::OK,
+            json!({"choices":[{"finish_reason":"stop","message":{"content":"OK"}}]}),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_capable_model_reports_every_capability() {
+        let (base, seen) = serve(capable).await;
+        let result = probe_capabilities(&client(), &base, "gpt-4o", Some("sk-test")).await;
+        assert_eq!(
+            (
+                &result["text"],
+                &result["tools"],
+                &result["structured_output"],
+                &result["streaming"]
+            ),
+            (&json!(true), &json!(true), &json!(true), &json!(true))
+        );
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|(auth, _)| auth.as_deref() == Some("Bearer sk-test"))
+        );
+    }
+
+    #[tokio::test]
+    async fn no_credential_is_sent_when_none_is_given() {
+        let (base, seen) = serve(capable).await;
+        probe_capabilities(&client(), &base, "qwen", None).await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert!(seen.iter().all(|(auth, _)| auth.is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_unsupported_but_a_server_error_is_unknown() {
+        fn refuses_tools(body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+            if body.get("tools").is_some() {
+                return (StatusCode::BAD_REQUEST, json!({"error":"no tools"}));
+            }
+            if body.get("response_format").is_some() {
+                return (StatusCode::TOO_MANY_REQUESTS, json!({"error":"slow down"}));
+            }
+            capable(body)
+        }
+        let (base, _) = serve(refuses_tools).await;
+        let result = probe_capabilities(&client(), &base, "qwen", None).await;
+        assert_eq!(result["text"], true);
+        assert_eq!(
+            result["tools"], false,
+            "a 400 means the feature is unsupported"
+        );
+        assert!(
+            result["structured_output"].is_null(),
+            "a rate limit says nothing about support"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reasoning_model_that_runs_out_of_budget_is_unknown_not_unsupported() {
+        fn thinks_too_long(body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+            if body.get("tools").is_some() || body.get("response_format").is_some() {
+                return (
+                    StatusCode::OK,
+                    json!({"choices":[{"finish_reason":"length","message":{"content":""}}]}),
+                );
+            }
+            capable(body)
+        }
+        let (base, seen) = serve(thinks_too_long).await;
+        let result = probe_capabilities(&client(), &base, "o3-mini", None).await;
+        assert!(
+            result["tools"].is_null() && result["structured_output"].is_null(),
+            "{result}"
+        );
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|(_, budget)| *budget >= 2048),
+            "reasoning models need room to think"
+        );
+        let (base, seen) = serve(capable).await;
+        probe_capabilities(&client(), &base, "gpt-4o", None).await;
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|(_, budget)| *budget <= 128),
+            "other models keep the small, cheap budget"
+        );
     }
 }

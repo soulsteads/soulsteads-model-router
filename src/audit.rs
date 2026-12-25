@@ -208,9 +208,13 @@ pub(crate) struct RequestAudit {
     requested_alias: Option<String>,
     policy_reason: Option<&'static str>,
     selected: Option<RouteSelection>,
-    text_tail: Vec<String>,
+    /// Hashes of the last 8 output words, as a ring indexed by `words_seen`.
+    tail: [u64; 8],
+    words_seen: u64,
     shingles: HashMap<u64, u16>,
     repetition_reported: bool,
+    /// Fingerprint of the request input, so identical prompts count once.
+    input_fingerprint: Option<u64>,
     loop_shingles: HashSet<u64>,
 }
 
@@ -340,9 +344,11 @@ pub(crate) fn context(
         requested_alias: None,
         policy_reason: None,
         selected: None,
-        text_tail: Vec::new(),
+        tail: [0; 8],
+        words_seen: 0,
         shingles: HashMap::new(),
         repetition_reported: false,
+        input_fingerprint: None,
         loop_shingles: HashSet::new(),
     }))
 }
@@ -353,9 +359,17 @@ fn current(update: impl FnOnce(&mut RequestAudit)) {
 }
 fn telemetry(request: &RequestAudit, stage: &'static str, detail: impl Into<String>) {
     crate::realtime_telemetry::record(
-        request.request_id.as_deref(), stage, request.endpoint, &request.route,
-        request.selected.as_ref().map(|s| s.alias.as_str()).or(request.requested_alias.as_deref()),
-        request.started.elapsed().as_millis() as u64, detail,
+        request.request_id.as_deref(),
+        stage,
+        request.endpoint,
+        &request.route,
+        request
+            .selected
+            .as_ref()
+            .map(|s| s.alias.as_str())
+            .or(request.requested_alias.as_deref()),
+        request.started.elapsed().as_millis() as u64,
+        detail,
     );
 }
 pub(crate) fn bind(runtime: &Arc<Runtime>) {
@@ -462,7 +476,11 @@ impl<'runtime> Attempt<'runtime> {
                 route_status,
                 "upstream attempt started"
             );
-            telemetry(&request, "attempt_started", format!("attempt {}", request.attempts));
+            telemetry(
+                &request,
+                "attempt_started",
+                format!("attempt {}", request.attempts),
+            );
             request.attempts
         } else {
             0
@@ -517,48 +535,131 @@ impl Drop for Attempt<'_> {
         self.finish("cancelled", None);
     }
 }
-/// Distinct shared 8-word windows (about 31 consecutive words) before a
-/// request counts as looping, so a stock opening line does not.
-const LOOP_SHINGLES: usize = 24;
+/// Distinct sampled 8-word windows shared with other prompts before a request
+/// counts as looping. Windows are sampled one in `SHINGLE_SAMPLE`, so six
+/// samples are about 24 windows (roughly 31 consecutive words), which keeps a
+/// stock opening line from counting.
+const LOOP_SHINGLES: usize = 6;
+const SHINGLE_SAMPLE: u64 = 4;
 
 fn output_text(value: &Value) -> Option<&str> {
-    if let Some(text) = value.get("delta").and_then(Value::as_str) { return Some(text); }
+    if let Some(text) = value.get("delta").and_then(Value::as_str) {
+        return Some(text);
+    }
     value.get("choices")?.as_array()?.iter().find_map(|choice| {
         let delta = choice.get("delta")?;
-        delta.get("content").and_then(Value::as_str)
+        delta
+            .get("content")
+            .and_then(Value::as_str)
             .or_else(|| delta.get("reasoning_content").and_then(Value::as_str))
             .or_else(|| delta.get("reasoning").and_then(Value::as_str))
     })
 }
+
+/// Case-folded hash of a word without its surrounding punctuation, computed
+/// without allocating. `None` when nothing alphanumeric remains.
+fn word_hash(word: &str) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut any = false;
+    for c in word
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .chars()
+        .flat_map(char::to_lowercase)
+    {
+        c.hash(&mut hasher);
+        any = true;
+    }
+    any.then(|| hasher.finish())
+}
+
+fn hash_input(value: &Value, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    match value {
+        Value::Null => 0u8.hash(hasher),
+        Value::Bool(b) => b.hash(hasher),
+        Value::Number(n) => n.to_string().hash(hasher),
+        Value::String(text) => text.hash(hasher),
+        Value::Array(items) => items.iter().for_each(|item| hash_input(item, hasher)),
+        Value::Object(map) => map.iter().for_each(|(key, item)| {
+            key.hash(hasher);
+            hash_input(item, hasher);
+        }),
+    }
+}
+
+/// Records which prompt this request answers. Cross-request loop detection
+/// counts distinct prompts, so a retry or a temperature-0 replay of the same
+/// prompt, which legitimately repeats its output, never raises an alert.
+pub(crate) fn input_fingerprint(request: &Value) {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut found = false;
+    for key in ["messages", "input", "instructions", "prompt"] {
+        if let Some(part) = request.get(key) {
+            found = true;
+            hash_input(part, &mut hasher);
+        }
+    }
+    if found {
+        let fingerprint = hasher.finish();
+        current(|request| request.input_fingerprint = Some(fingerprint));
+    }
+}
+
 pub(crate) fn observe(value: &Value, output_kind: Option<&'static str>) {
     current(|request| {
         if let Some(text) = output_text(value) {
+            let mut sampled: Vec<u64> = Vec::new();
             for word in text.split_whitespace() {
-                let word = word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
-                if word.is_empty() { continue; }
-                request.text_tail.push(word);
-                if request.text_tail.len() > 8 { request.text_tail.remove(0); }
-                if request.text_tail.len() == 8 {
-                    use std::hash::{Hash, Hasher};
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    request.text_tail.hash(&mut hasher);
-                    let count = request.shingles.entry(hasher.finish()).or_insert(0);
-                    *count = count.saturating_add(1);
-                    if *count >= 3 && !request.repetition_reported {
-                        request.repetition_reported = true;
-                        telemetry(request, "repetition_detected", "same 8-word sequence repeated at least 3 times");
-                    }
-                    let shingle = hasher.finish();
-                    if request.loop_shingles.len() < LOOP_SHINGLES
-                        && crate::realtime_telemetry::observe_shingle(request.request_id.as_deref(), shingle)
-                        && request.loop_shingles.insert(shingle)
+                let Some(hash) = word_hash(word) else {
+                    continue;
+                };
+                request.tail[(request.words_seen % 8) as usize] = hash;
+                request.words_seen += 1;
+                if request.words_seen < 8 {
+                    continue;
+                }
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                for offset in 0..8 {
+                    request.tail[((request.words_seen + offset) % 8) as usize].hash(&mut hasher);
+                }
+                let shingle = hasher.finish();
+                let count = request.shingles.entry(shingle).or_insert(0);
+                *count = count.saturating_add(1);
+                if *count >= 3 && !request.repetition_reported {
+                    request.repetition_reported = true;
+                    telemetry(
+                        request,
+                        "repetition_detected",
+                        "same 8-word sequence repeated at least 3 times",
+                    );
+                }
+                if shingle.is_multiple_of(SHINGLE_SAMPLE)
+                    && request.loop_shingles.len() < LOOP_SHINGLES
+                {
+                    sampled.push(shingle);
+                }
+            }
+            if request.shingles.len() > 4096 {
+                request.shingles.clear();
+            }
+            // One lock acquisition per output chunk, and none at all for
+            // requests without a prompt fingerprint or after reporting.
+            if let Some(fingerprint) = request.input_fingerprint.filter(|_| !sampled.is_empty()) {
+                for shared in crate::realtime_telemetry::observe_shingles(fingerprint, &sampled) {
+                    if request.loop_shingles.insert(shared)
                         && request.loop_shingles.len() == LOOP_SHINGLES
                     {
-                        telemetry(request, "agent_loop_detected", "long output passage shared by at least 3 requests within 5 minutes");
+                        telemetry(
+                            request,
+                            "agent_loop_detected",
+                            "long output passage shared by at least 3 different prompts within 5 minutes",
+                        );
                     }
                 }
             }
-            if request.shingles.len() > 4096 { request.shingles.clear(); }
         }
         request.usage.merge(Usage::read(value));
         request.reported_model |= value.get("model").is_some()
@@ -803,6 +904,85 @@ mod tests {
         assert_eq!(metrics.snapshot()["observations_dropped"], 1);
         for invalid in ["", "\n", "quoted\"", "ユニコード", &"x".repeat(65)] {
             assert_eq!(label(invalid), "unknown");
+        }
+    }
+}
+
+#[cfg(test)]
+mod loop_detection_tests {
+    use super::*;
+
+    /// A passage unique to one test, so parallel tests never share shingles.
+    fn passage(salt: &str) -> String {
+        (0..200)
+            .map(|i| format!("{salt}w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    async fn answer(id: &str, prompt: Option<&str>, text: &str) {
+        let context = context(Instant::now(), "chat", Some(id.into()));
+        CURRENT
+            .scope(context, async {
+                if let Some(prompt) = prompt {
+                    input_fingerprint(&json!({"messages":[{"role":"user","content":prompt}]}));
+                }
+                // Stream the passage in several chunks, as an upstream would.
+                for chunk in text.split(' ').collect::<Vec<_>>().chunks(25) {
+                    observe(&json!({"choices":[{"delta":{"content": format!("{} ", chunk.join(" "))}}]}), None);
+                }
+            })
+            .await;
+    }
+
+    fn flagged(id: &str) -> bool {
+        crate::realtime_telemetry::snapshot(500)["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["request_id"] == id && event["stage"] == "agent_loop_detected")
+    }
+
+    #[tokio::test]
+    async fn the_same_passage_for_three_different_prompts_is_a_loop() {
+        let text = passage("distinct");
+        answer("loop-distinct-1", Some("prompt one"), &text).await;
+        answer("loop-distinct-2", Some("prompt two"), &text).await;
+        assert!(!flagged("loop-distinct-1") && !flagged("loop-distinct-2"));
+        answer("loop-distinct-3", Some("prompt three"), &text).await;
+        assert!(flagged("loop-distinct-3"));
+    }
+
+    #[tokio::test]
+    async fn replaying_one_prompt_is_not_a_loop() {
+        let text = passage("replay");
+        for n in 0..5 {
+            answer(&format!("loop-replay-{n}"), Some("the same prompt"), &text).await;
+            assert!(!flagged(&format!("loop-replay-{n}")));
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_without_a_prompt_fingerprint_are_never_flagged() {
+        let text = passage("anonymous");
+        for n in 0..4 {
+            answer(&format!("loop-anonymous-{n}"), None, &text).await;
+            assert!(!flagged(&format!("loop-anonymous-{n}")));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_short_shared_opening_is_not_a_loop() {
+        let opening = "Sure, here is what I found about that topic for you today";
+        for n in 0..4 {
+            let text = format!("{opening} {}", passage(&format!("tail{n}")));
+            answer(
+                &format!("loop-opening-{n}"),
+                Some(&format!("prompt {n}")),
+                &text,
+            )
+            .await;
+            assert!(!flagged(&format!("loop-opening-{n}")));
         }
     }
 }

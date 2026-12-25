@@ -57,10 +57,20 @@ pub struct AutoAlias {
     #[serde(default = "default_auto_context")]
     pub context_limit: u32,
 }
-fn default_auto_alias_name() -> String { "auto".into() }
-fn default_auto_context() -> u32 { 32768 }
+fn default_auto_alias_name() -> String {
+    "auto".into()
+}
+fn default_auto_context() -> u32 {
+    32768
+}
 impl Default for AutoAlias {
-    fn default() -> Self { Self { enabled: false, name: default_auto_alias_name(), context_limit: default_auto_context() } }
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: default_auto_alias_name(),
+            context_limit: default_auto_context(),
+        }
+    }
 }
 
 impl Config {
@@ -1437,27 +1447,49 @@ pub(crate) fn read(path: &Path) -> Result<Config, String> {
 pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
     if config.auto_alias.enabled && !config.aliases.contains_key(&config.auto_alias.name) {
         let context = config.auto_alias.context_limit;
-        let mut fitting: Vec<_> = config.routes.iter()
+        // Cloud routes bill per request, so they are never picked implicitly:
+        // route to them only through an alias that names them.
+        let mut fitting: Vec<_> = config
+            .routes
+            .iter()
             .filter(|route| {
                 route.enabled
                     && route.context_limit >= context
-                    && !matches!(route.kind, RouteKind::Embedding | RouteKind::Systemone)
+                    && !matches!(
+                        route.kind,
+                        RouteKind::Embedding | RouteKind::Systemone | RouteKind::Cloud
+                    )
             })
             .collect();
-        // Prefer endpoints with more concurrent lanes; live occupancy ranking
-        // in route selection then balances within that order.
         fitting.sort_by_key(|route| std::cmp::Reverse(route.safe_concurrency));
         // An alias may only stream when every one of its routes can.
         let streaming = fitting.iter().all(|route| route.streaming);
-        let routes: Vec<AliasRoute> = fitting.into_iter()
-            .enumerate()
-            .map(|(i, route)| AliasRoute { route: route.name.clone(), priority: (i as u32 + 1) * 10, fallback_only: i > 0, enabled: true })
+        // Every route is a primary at the same priority, so selection balances
+        // across them by live occupancy and a failed attempt retries on the others.
+        let routes: Vec<AliasRoute> = fitting
+            .into_iter()
+            .map(|route| AliasRoute {
+                route: route.name.clone(),
+                priority: 10,
+                fallback_only: false,
+                enabled: true,
+            })
             .collect();
-        if routes.is_empty() { return Err("auto_alias enabled but no route fits its context_limit".into()); }
-        config.aliases.insert(config.auto_alias.name.clone(), Alias {
-            passthrough_route: None, context_limit: context, tokenizer: None,
-            endpoint: Endpoint::default(), routes, capabilities: vec!["text".into()], streaming,
-        });
+        if routes.is_empty() {
+            return Err("auto_alias enabled but no route fits its context_limit".into());
+        }
+        config.aliases.insert(
+            config.auto_alias.name.clone(),
+            Alias {
+                passthrough_route: None,
+                context_limit: context,
+                tokenizer: None,
+                endpoint: Endpoint::default(),
+                routes,
+                capabilities: vec!["text".into()],
+                streaming,
+            },
+        );
     }
     validate_provider_identity(&config)?;
     let key_snapshot = if let Some(path) = config.key_store_path()? {
@@ -1547,11 +1579,26 @@ pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
                 || route.physical_route.is_some()
                 || route.disable_thinking
                 || route.responses_done_tail
-                || route.credential_file.as_deref().is_none_or(|path| !Path::new(path).is_absolute())
+                || route
+                    .credential_file
+                    .as_deref()
+                    .is_none_or(|path| !Path::new(path).is_absolute())
                 || route.model.trim().is_empty()
                 || route.model.len() > 128
                 || route.model.chars().any(char::is_control)
-                || !route.capabilities.iter().all(|c| matches!(c.as_str(), "text" | "image" | "tools" | "json_schema" | "json_object" | "responses" | "responses_json_schema" | "responses_json_object"))
+                || !route.capabilities.iter().all(|c| {
+                    matches!(
+                        c.as_str(),
+                        "text"
+                            | "image"
+                            | "tools"
+                            | "json_schema"
+                            | "json_object"
+                            | "responses"
+                            | "responses_json_schema"
+                            | "responses_json_object"
+                    )
+                })
             {
                 return Err(format!(
                     "cloud route {} must be OpenAI https://api.openai.com/v1 with an absolute private credential_file",
@@ -2162,27 +2209,137 @@ mod auto_alias_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    #[test]
-    fn auto_alias_leaves_out_embedding_routes() {
+    fn auto_policy(routes: serde_json::Value, auto: serde_json::Value) -> Result<Policy, String> {
         let root = tempfile::tempdir().unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let state = root.path().join("router");
         crate::first_endpoint::init(&state).unwrap();
         let mut value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(state.join("config.yaml")).unwrap()).unwrap();
-        let route = |name: &str, kind: &str, capability: &str| {
-            serde_json::json!({"name":name, "kind":kind, "base_url":"http://127.0.0.1:8000/v1",
-                "model":name, "safe_concurrency":1, "context_limit":32768,
-                "adapter_version":"test", "capabilities":[capability], "streaming":false, "enabled":true})
-        };
-        value["routes"] = serde_json::json!([
-            route("chat", "local", "text"),
-            route("vectors", "embedding", "text")
-        ]);
-        value["auto_alias"] = serde_json::json!({"enabled": true});
-        let policy = load_parsed(serde_json::from_value(value).unwrap()).unwrap();
-        let routes: Vec<_> = policy.config.aliases["auto"].routes.iter().map(|r| r.route.as_str()).collect();
-        assert_eq!(routes, ["chat"]);
+        value["routes"] = routes;
+        value["auto_alias"] = auto;
+        load_parsed(serde_json::from_value(value).unwrap())
+    }
+
+    fn route(
+        name: &str,
+        kind: &str,
+        capacity: u32,
+        context: u32,
+        streaming: bool,
+    ) -> serde_json::Value {
+        serde_json::json!({"name":name, "kind":kind, "base_url":"http://127.0.0.1:8000/v1",
+            "model":name, "safe_concurrency":capacity, "context_limit":context,
+            "adapter_version":"test", "capabilities":["text"], "streaming":streaming, "enabled":true})
+    }
+
+    fn cloud_route(dir: &Path) -> serde_json::Value {
+        let key = dir.join("openai.key");
+        std::fs::write(&key, "sk-test-0123456789abcdef0123456789\n").unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut cloud = route("openai", "cloud", 64, 128000, true);
+        cloud["base_url"] = "https://api.openai.com/v1".into();
+        cloud["credential_file"] = key.to_str().unwrap().into();
+        cloud
+    }
+
+    fn auto_routes(policy: &Policy) -> Vec<(&str, u32, bool)> {
+        policy.config.aliases["auto"]
+            .routes
+            .iter()
+            .map(|r| (r.route.as_str(), r.priority, r.fallback_only))
+            .collect()
+    }
+
+    #[test]
+    fn auto_alias_leaves_out_embedding_routes() {
+        let policy = auto_policy(
+            serde_json::json!([
+                route("chat", "local", 1, 32768, false),
+                route("vectors", "embedding", 1, 32768, false)
+            ]),
+            serde_json::json!({"enabled": true}),
+        )
+        .unwrap();
+        assert_eq!(auto_routes(&policy), [("chat", 10, false)]);
         assert!(!policy.config.aliases["auto"].streaming);
+    }
+
+    #[test]
+    fn auto_alias_never_selects_cloud_routes() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cloud = cloud_route(root.path());
+        let policy = auto_policy(
+            serde_json::json!([
+                cloud,
+                route("small", "local", 1, 32768, true),
+                route("big", "local", 4, 32768, true)
+            ]),
+            serde_json::json!({"enabled": true}),
+        )
+        .unwrap();
+        // The cloud route has the most lanes but must not join the alias.
+        assert_eq!(
+            auto_routes(&policy),
+            [("big", 10, false), ("small", 10, false)]
+        );
+    }
+
+    #[test]
+    fn auto_alias_with_only_cloud_routes_is_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cloud = cloud_route(root.path());
+        let error = auto_policy(
+            serde_json::json!([cloud]),
+            serde_json::json!({"enabled": true}),
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("no route fits"), "{error}");
+    }
+
+    #[test]
+    fn auto_alias_streams_only_when_every_route_streams() {
+        let mixed = auto_policy(
+            serde_json::json!([
+                route("a", "local", 2, 32768, true),
+                route("b", "local", 1, 32768, false)
+            ]),
+            serde_json::json!({"enabled": true}),
+        )
+        .unwrap();
+        assert!(!mixed.config.aliases["auto"].streaming);
+        let all = auto_policy(
+            serde_json::json!([
+                route("a", "local", 2, 32768, true),
+                route("b", "local", 1, 32768, true)
+            ]),
+            serde_json::json!({"enabled": true}),
+        )
+        .unwrap();
+        assert!(all.config.aliases["auto"].streaming);
+    }
+
+    #[test]
+    fn auto_alias_drops_routes_below_its_context_limit() {
+        let routes = serde_json::json!([
+            route("short", "local", 8, 8192, false),
+            route("long", "local", 1, 65536, false)
+        ]);
+        let policy = auto_policy(
+            routes.clone(),
+            serde_json::json!({"enabled": true, "context_limit": 32768}),
+        )
+        .unwrap();
+        assert_eq!(auto_routes(&policy), [("long", 10, false)]);
+        let error = auto_policy(
+            routes,
+            serde_json::json!({"enabled": true, "context_limit": 131072}),
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("no route fits"), "{error}");
     }
 }

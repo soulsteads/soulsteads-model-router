@@ -55,7 +55,7 @@ fn later_null_tool_identity_fragment_preserves_earlier_metadata() {
     tools.absorb(&later).unwrap();
 
     assert!(tools.choices_complete());
-    assert!(tools.complete("model"));
+    assert!(tools.complete("model".into()));
 }
 
 #[test]
@@ -292,4 +292,60 @@ fn release_managed_stream_accepts_null_tool_call_container() {
         &mut tools,
     );
     assert!(terminal.is_ok(), "normal text completion did not finish");
+}
+
+fn stream_chunk_result(
+    reported: &str,
+    expected: ExpectedModel<'_>,
+) -> Result<(Vec<u8>, bool, bool, bool), StreamFailure> {
+    let chunk = json!({"model":reported,"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]});
+    normalize_event(
+        SseEvent {
+            data: Some(chunk.to_string().into_bytes()),
+            fields: Vec::new(),
+            event: None,
+        },
+        "alias",
+        expected,
+        false,
+        false,
+        &mut ResponseStreamState::default(),
+        &mut ChatToolFragments {
+            expected_choices: Some(1),
+            ..ChatToolFragments::default()
+        },
+    )
+}
+
+#[test]
+fn cloud_stream_accepts_a_dated_snapshot_of_the_requested_model() {
+    let cloud = ExpectedModel::new("gpt-4o", RouteKind::Cloud);
+    assert!(stream_chunk_result("gpt-4o", cloud).is_ok());
+    assert!(stream_chunk_result("gpt-4o-2024-08-06", cloud).is_ok());
+    assert!(
+        stream_chunk_result("gpt-4o-mini", cloud).is_ok(),
+        "any `-` suffix names a variant of the same family"
+    );
+    assert!(stream_chunk_result("gpt-4", cloud).is_err());
+    assert!(stream_chunk_result("gpt-4ox", cloud).is_err());
+    assert!(stream_chunk_result("other-model", cloud).is_err());
+}
+
+#[test]
+fn local_stream_keeps_exact_model_matching() {
+    let local = ExpectedModel::new("qwen", RouteKind::Local);
+    assert!(stream_chunk_result("qwen", local).is_ok());
+    assert!(stream_chunk_result("qwen-2024-08-06", local).is_err());
+}
+
+#[test]
+fn cloud_tool_calls_complete_under_a_dated_model() {
+    let mut tools = ChatToolFragments {
+        expected_choices: Some(1),
+        ..ChatToolFragments::default()
+    };
+    tools
+        .absorb(&json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}))
+        .unwrap();
+    assert!(tools.complete(ExpectedModel::new("gpt-4o", RouteKind::Cloud)));
 }

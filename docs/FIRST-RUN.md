@@ -55,10 +55,12 @@ concurrent lanes. For OpenAI, enter your API key and use **Check live models**;
 Router verifies the key and model against `GET https://api.openai.com/v1/models`
 before saving. The key is stored in a private `openai-<alias>.key` file beside
 `config.yaml`, never in the config, status, or telemetry. The managed client
-grant gains `cloud_allowed: true` only when an OpenAI endpoint is present;
-other credentials still need their own cloud grant. OpenAI use is billed by
-OpenAI, and capability probes or serving-qualification pings you enable can
-incur small charges. The form writes routes and scoped client grants to
+grant gains `cloud_allowed: true` only when an OpenAI endpoint is present, and
+a credential reaches a cloud route only when it has `cloud_allowed` and lists
+that route in `allowed_routes`; an empty `allowed_routes` never includes one.
+The optional `auto` alias leaves cloud routes out. OpenAI use is billed by
+OpenAI. Router checks a cloud route with the authenticated model listing only,
+but **Probe capabilities** sends four small test requests that OpenAI bills. The form writes routes and scoped client grants to
 `config.yaml` only if that file still matches a generated managed config. It
 does not restart Router. The form is only available on the local console for
 initial setup, not behind an HTTPS proxy, with Manager launch, or with browser

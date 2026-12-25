@@ -35,8 +35,12 @@ pub(super) struct FirstEndpoint {
     #[serde(default, skip_serializing)]
     pub(super) api_key: Option<String>,
 }
-fn default_provider() -> String { "local".into() }
-fn default_lanes() -> usize { 1 }
+fn default_provider() -> String {
+    "local".into()
+}
+fn default_lanes() -> usize {
+    1
+}
 pub(super) const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
 fn invalid(text: &'static str) -> io::Error {
@@ -167,18 +171,24 @@ fn policy(dir: &Path, endpoint: Option<&FirstEndpoint>) -> io::Result<Vec<u8>> {
 
 fn policy_many(dir: &Path, endpoints: &[FirstEndpoint]) -> io::Result<Vec<u8>> {
     let key = dir.join("client.key");
-    let key = key.to_str().ok_or_else(|| invalid("Router setup path must be UTF-8"))?;
+    let key = key
+        .to_str()
+        .ok_or_else(|| invalid("Router setup path must be UTF-8"))?;
     let mut routes = Vec::new();
     let mut aliases = serde_json::Map::new();
     let mut allowed_routes = Vec::new();
     let mut allowed_aliases = Vec::new();
     for e in endpoints {
         validate(e)?;
-        if aliases.contains_key(&e.alias) { return Err(conflict()); }
+        if aliases.contains_key(&e.alias) {
+            return Err(conflict());
+        }
         let route = format!("setup-{}", e.alias);
         if e.provider == "openai" {
             let credential = dir.join(format!("openai-{}.key", e.alias));
-            let credential = credential.to_str().ok_or_else(|| invalid("Router setup path must be UTF-8"))?;
+            let credential = credential
+                .to_str()
+                .ok_or_else(|| invalid("Router setup path must be UTF-8"))?;
             routes.push(json!({
                 "name":route, "kind":"cloud", "base_url":OPENAI_BASE_URL, "model":e.model,
                 "health_path":"/v1/models", "credential_file":credential,
@@ -186,20 +196,26 @@ fn policy_many(dir: &Path, endpoints: &[FirstEndpoint]) -> io::Result<Vec<u8>> {
                 "capabilities":["text","tools","json_schema","json_object","responses","responses_json_schema","responses_json_object"],
                 "streaming":true, "timeout_seconds":120, "enabled":true
             }));
-            aliases.insert(e.alias.clone(), json!({
-                "context_limit":e.context_limit, "capabilities":["text"], "streaming":true,
-                "routes":[{"route":route, "priority":10}]
-            }));
+            aliases.insert(
+                e.alias.clone(),
+                json!({
+                    "context_limit":e.context_limit, "capabilities":["text"], "streaming":true,
+                    "routes":[{"route":route, "priority":10}]
+                }),
+            );
         } else {
             routes.push(json!({
                 "name":route, "kind":"local", "base_url":e.base_url, "model":e.model,
                 "safe_concurrency":e.lanes, "context_limit":e.context_limit, "adapter_version":"setup-local-text",
                 "capabilities":["text"], "streaming":false, "enabled":true
             }));
-            aliases.insert(e.alias.clone(), json!({
-                "context_limit":e.context_limit, "capabilities":["text"], "streaming":false,
-                "routes":[{"route":route, "priority":10}]
-            }));
+            aliases.insert(
+                e.alias.clone(),
+                json!({
+                    "context_limit":e.context_limit, "capabilities":["text"], "streaming":false,
+                    "routes":[{"route":route, "priority":10}]
+                }),
+            );
         }
         allowed_routes.push(json!(route));
         allowed_aliases.push(json!(e.alias));
@@ -219,33 +235,75 @@ fn policy_many(dir: &Path, endpoints: &[FirstEndpoint]) -> io::Result<Vec<u8>> {
 }
 
 fn parse_managed(dir: &Path, bytes: &[u8]) -> io::Result<Vec<FirstEndpoint>> {
-    if bytes == policy(dir, None)? { return Ok(Vec::new()); }
+    if bytes == policy(dir, None)? {
+        return Ok(Vec::new());
+    }
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| conflict())?;
-    let routes = value.get("routes").and_then(|v| v.as_array()).ok_or_else(conflict)?;
-    let aliases = value.get("aliases").and_then(|v| v.as_object()).ok_or_else(conflict)?;
+    let routes = value
+        .get("routes")
+        .and_then(|v| v.as_array())
+        .ok_or_else(conflict)?;
+    let aliases = value
+        .get("aliases")
+        .and_then(|v| v.as_object())
+        .ok_or_else(conflict)?;
     let mut endpoints = Vec::new();
     for route in routes {
-        let route_name = route.get("name").and_then(|v| v.as_str()).ok_or_else(conflict)?;
-        let alias = aliases.iter().find_map(|(alias, spec)| {
-            spec.get("routes")?.as_array()?.iter().any(|r| r.get("route").and_then(|v| v.as_str()) == Some(route_name)).then(|| alias.clone())
-        }).ok_or_else(conflict)?;
+        let route_name = route
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(conflict)?;
+        let alias = aliases
+            .iter()
+            .find_map(|(alias, spec)| {
+                spec.get("routes")?
+                    .as_array()?
+                    .iter()
+                    .any(|r| r.get("route").and_then(|v| v.as_str()) == Some(route_name))
+                    .then(|| alias.clone())
+            })
+            .ok_or_else(conflict)?;
         endpoints.push(FirstEndpoint {
             alias,
-            provider: if route.get("kind").and_then(|v| v.as_str()) == Some("cloud") { "openai".into() } else { "local".into() },
-            base_url: route.get("base_url").and_then(|v| v.as_str()).ok_or_else(conflict)?.into(),
-            model: route.get("model").and_then(|v| v.as_str()).ok_or_else(conflict)?.into(),
-            context_limit: route.get("context_limit").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok()).ok_or_else(conflict)?,
-            lanes: route.get("safe_concurrency").and_then(|v| v.as_u64()).and_then(|v| usize::try_from(v).ok()).unwrap_or(1),
+            provider: if route.get("kind").and_then(|v| v.as_str()) == Some("cloud") {
+                "openai".into()
+            } else {
+                "local".into()
+            },
+            base_url: route
+                .get("base_url")
+                .and_then(|v| v.as_str())
+                .ok_or_else(conflict)?
+                .into(),
+            model: route
+                .get("model")
+                .and_then(|v| v.as_str())
+                .ok_or_else(conflict)?
+                .into(),
+            context_limit: route
+                .get("context_limit")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(conflict)?,
+            lanes: route
+                .get("safe_concurrency")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(1),
             api_key: None,
         });
     }
     // Accept only configs this setup flow generated (including the legacy
     // single local-server route), never arbitrary operator config.
-    if bytes == policy_many(dir, &endpoints)? { return Ok(endpoints); }
+    if bytes == policy_many(dir, &endpoints)? {
+        return Ok(endpoints);
+    }
     if endpoints.len() == 1 {
         let e = &endpoints[0];
         let key = dir.join("client.key");
-        let key = key.to_str().ok_or_else(|| invalid("Router setup path must be UTF-8"))?;
+        let key = key
+            .to_str()
+            .ok_or_else(|| invalid("Router setup path must be UTF-8"))?;
         let legacy = json!({
             "bind":"127.0.0.1","listener_mode":"loopback","port":ROUTER_PORT,
             "credentials":[{"name":"setup-client","key_file":key,"aliases":[e.alias],"allowed_routes":["local-server"],"class":"interactive","operator":false}],
@@ -254,32 +312,73 @@ fn parse_managed(dir: &Path, bytes: &[u8]) -> io::Result<Vec<FirstEndpoint>> {
         });
         let mut legacy_bytes = serde_json::to_vec_pretty(&legacy)?;
         legacy_bytes.push(b'\n');
-        if bytes == legacy_bytes { return Ok(endpoints); }
+        if bytes == legacy_bytes {
+            return Ok(endpoints);
+        }
     }
     Err(conflict())
 }
 
 pub(super) fn validate_url(base_url: &str) -> io::Result<()> {
-    validate(&FirstEndpoint { alias: "probe".into(), provider: "local".into(), base_url: base_url.into(), model: "probe".into(), context_limit: 4096, lanes: 1, api_key: None })
+    validate(&FirstEndpoint {
+        alias: "probe".into(),
+        provider: "local".into(),
+        base_url: base_url.into(),
+        model: "probe".into(),
+        context_limit: 4096,
+        lanes: 1,
+        api_key: None,
+    })
 }
 
 pub(super) fn models_from_json(value: &serde_json::Value) -> Vec<serde_json::Value> {
     fn context(item: &serde_json::Value) -> Option<u64> {
-        const KEYS: [&str; 8] = ["max_model_len", "context_length", "context_window", "max_context_length", "max_context_window", "context_limit", "n_ctx", "num_ctx"];
+        const KEYS: [&str; 8] = [
+            "max_model_len",
+            "context_length",
+            "context_window",
+            "max_context_length",
+            "max_context_window",
+            "context_limit",
+            "n_ctx",
+            "num_ctx",
+        ];
         for key in KEYS {
-            if let Some(v) = item.get(key).and_then(|v| v.as_u64()).filter(|v| (256..=2_000_000).contains(v)) { return Some(v); }
+            if let Some(v) = item
+                .get(key)
+                .and_then(|v| v.as_u64())
+                .filter(|v| (256..=2_000_000).contains(v))
+            {
+                return Some(v);
+            }
         }
         for nested in ["meta", "metadata", "details", "parameters"] {
-            if let Some(v) = item.get(nested).and_then(context) { return Some(v); }
+            if let Some(v) = item.get(nested).and_then(context) {
+                return Some(v);
+            }
         }
         None
     }
-    let mut models: Vec<serde_json::Value> = value.get("data").and_then(|v| v.as_array()).map(|items| items.iter()
-        .filter_map(|item| {
-            let id = item.get("id").and_then(|v| v.as_str())?;
-            if id.is_empty() || id.len() > 128 || id.trim() != id || id.chars().any(char::is_control) { return None; }
-            Some(json!({"id": id, "context_limit": context(item)}))
-        }).collect()).unwrap_or_default();
+    let mut models: Vec<serde_json::Value> = value
+        .get("data")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let id = item.get("id").and_then(|v| v.as_str())?;
+                    if id.is_empty()
+                        || id.len() > 128
+                        || id.trim() != id
+                        || id.chars().any(char::is_control)
+                    {
+                        return None;
+                    }
+                    Some(json!({"id": id, "context_limit": context(item)}))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     models.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     models.dedup_by(|a, b| a["id"] == b["id"]);
     models.truncate(200);
@@ -366,50 +465,86 @@ pub(super) fn list(config: &Path) -> io::Result<Vec<FirstEndpoint>> {
 pub(super) fn save(config: &Path, endpoint: &FirstEndpoint) -> io::Result<()> {
     validate(endpoint)?;
     if endpoint.provider == "openai" {
-        let key = endpoint.api_key.as_deref().ok_or_else(|| invalid("An OpenAI API key is required"))?;
-        if list(config)?.iter().any(|e| e.alias == endpoint.alias) { return Err(conflict()); }
-        let (path, dir) = config_directory(config)?;
-        let _ = path;
-        let name = CString::new(format!("openai-{}.key", endpoint.alias)).map_err(io::Error::other)?;
+        let key = endpoint
+            .api_key
+            .as_deref()
+            .ok_or_else(|| invalid("An OpenAI API key is required"))?;
+        if list(config)?.iter().any(|e| e.alias == endpoint.alias) {
+            return Err(conflict());
+        }
+        let (_, dir) = config_directory(config)?;
+        let name =
+            CString::new(format!("openai-{}.key", endpoint.alias)).map_err(io::Error::other)?;
+        // The alias is not registered, so a key file under its name is left over
+        // from a removal that could not delete it. Replace it instead of
+        // reporting a conflict that only a manual delete could clear.
+        remove_key_file(&dir, &endpoint.alias)?;
         write_new(&dir, &name, format!("{key}\n").as_bytes())?;
         let result = write_managed(config, |endpoints| {
-            if endpoints.iter().any(|e| e.alias == endpoint.alias) { return Err(conflict()); }
+            if endpoints.iter().any(|e| e.alias == endpoint.alias) {
+                return Err(conflict());
+            }
             let mut stored = endpoint.clone();
             stored.api_key = None;
             endpoints.push(stored);
             Ok(())
         });
         if result.is_err() {
-            let _ = fs::remove_file(dir_path(config).join(format!("openai-{}.key", endpoint.alias)));
+            // Best effort: the next save of this alias replaces a surviving file.
+            let _ = remove_key_file(&dir, &endpoint.alias);
         }
         return result;
     }
     write_managed(config, |endpoints| {
-        if endpoints.iter().any(|e| e.alias == endpoint.alias) { return Err(conflict()); }
+        if endpoints.iter().any(|e| e.alias == endpoint.alias) {
+            return Err(conflict());
+        }
         endpoints.push(endpoint.clone());
         Ok(())
     })
 }
 
-fn dir_path(config: &Path) -> PathBuf {
-    parent(config).to_path_buf()
-}
-
-pub(super) fn remove(config: &Path, alias: &str) -> io::Result<()> {
-    let was_openai = list(config)?.iter().any(|e| e.alias == alias && e.provider == "openai");
-    write_managed(config, |endpoints| {
-        let before = endpoints.len();
-        endpoints.retain(|e| e.alias != alias);
-        if endpoints.len() == before { return Err(conflict()); }
-        Ok(())
-    })?;
-    if was_openai {
-        let _ = fs::remove_file(dir_path(config).join(format!("openai-{alias}.key")));
+/// Deletes `openai-<alias>.key` through the held private directory, so a
+/// symlink swapped into the path cannot redirect the unlink. A missing file is fine.
+fn remove_key_file(dir: &File, alias: &str) -> io::Result<()> {
+    let name = CString::new(format!("openai-{alias}.key")).map_err(io::Error::other)?;
+    // SAFETY: `name` is a live C string scoped to the held directory FD.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(error);
+        }
     }
     Ok(())
 }
 
-fn write_managed(config: &Path, change: impl FnOnce(&mut Vec<FirstEndpoint>) -> io::Result<()>) -> io::Result<()> {
+pub(super) fn remove(config: &Path, alias: &str) -> io::Result<()> {
+    let was_openai = list(config)?
+        .iter()
+        .any(|e| e.alias == alias && e.provider == "openai");
+    write_managed(config, |endpoints| {
+        let before = endpoints.len();
+        endpoints.retain(|e| e.alias != alias);
+        if endpoints.len() == before {
+            return Err(conflict());
+        }
+        Ok(())
+    })?;
+    if was_openai {
+        // The endpoint is already gone. A key file that survives is replaced the
+        // next time this alias is saved, so report it rather than fail the removal.
+        let (_, dir) = config_directory(config)?;
+        if let Err(error) = remove_key_file(&dir, alias) {
+            tracing::warn!(%error, "removed endpoint but could not delete its key file");
+        }
+    }
+    Ok(())
+}
+
+fn write_managed(
+    config: &Path,
+    change: impl FnOnce(&mut Vec<FirstEndpoint>) -> io::Result<()>,
+) -> io::Result<()> {
     let (path, dir) = config_directory(config)?;
     // SAFETY: flock acts on the live private directory FD. CLI and console share this lock.
     if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -494,8 +629,12 @@ pub(super) fn init(path: &Path) -> io::Result<()> {
 pub(super) fn run(args: &[String]) -> io::Result<()> {
     match args {
         [flag] if flag == "--help" || flag == "-h" => {
-            println!("Usage: soulsteads-router setup init DIR | setup add-endpoint DIR ALIAS BASE_URL MODEL CONTEXT");
-            println!("Initialize an empty private Router config, then connect a running model server when ready.");
+            println!(
+                "Usage: soulsteads-router setup init DIR | setup add-endpoint DIR ALIAS BASE_URL MODEL CONTEXT"
+            );
+            println!(
+                "Initialize an empty private Router config, then connect a running model server when ready."
+            );
             Ok(())
         }
         [command, dir] if command == "init" => init(Path::new(dir)),
@@ -550,12 +689,166 @@ mod openai_endpoint_tests {
         assert!(config_text.contains("\"kind\": \"cloud\""));
         assert!(config_text.contains("\"cloud_allowed\": true"));
         let key_file = state.join("openai-cloud-chat.key");
-        assert_eq!(fs::metadata(&key_file).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(
+            fs::metadata(&key_file).unwrap().permissions().mode() & 0o077,
+            0
+        );
         let listed = list(&config).unwrap();
         assert_eq!(listed[0].provider, "openai");
         assert_eq!(listed[0].lanes, 4);
         assert!(listed[0].api_key.is_none());
         remove(&config, "cloud-chat").unwrap();
         assert!(!key_file.exists());
+    }
+
+    fn managed_state() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let state = root.path().join("router");
+        init(&state).unwrap();
+        (root, state)
+    }
+
+    fn openai(alias: &str) -> FirstEndpoint {
+        FirstEndpoint {
+            alias: alias.into(),
+            provider: "openai".into(),
+            base_url: OPENAI_BASE_URL.into(),
+            model: "gpt-4o".into(),
+            context_limit: 128000,
+            lanes: 4,
+            api_key: Some("sk-test-1234567890abcdef".into()),
+        }
+    }
+
+    fn local(alias: &str) -> FirstEndpoint {
+        FirstEndpoint {
+            alias: alias.into(),
+            provider: "local".into(),
+            base_url: "http://127.0.0.1:8000/v1".into(),
+            model: "qwen".into(),
+            context_limit: 32768,
+            lanes: 2,
+            api_key: None,
+        }
+    }
+
+    #[test]
+    fn a_leftover_key_file_does_not_block_registering_the_alias_again() {
+        let (_root, state) = managed_state();
+        let config = state.join("config.yaml");
+        let stale = state.join("openai-cloud-chat.key");
+        fs::write(&stale, "sk-stale-from-a-failed-removal\n").unwrap();
+        fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).unwrap();
+        save(&config, &openai("cloud-chat")).unwrap();
+        assert_eq!(
+            fs::read_to_string(&stale).unwrap(),
+            "sk-test-1234567890abcdef\n"
+        );
+        assert_eq!(
+            fs::metadata(&stale).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+
+    #[test]
+    fn saving_a_registered_alias_again_keeps_its_key() {
+        let (_root, state) = managed_state();
+        let config = state.join("config.yaml");
+        save(&config, &openai("cloud-chat")).unwrap();
+        let mut again = openai("cloud-chat");
+        again.api_key = Some("sk-other-1234567890abcdef".into());
+        assert!(save(&config, &again).is_err());
+        assert_eq!(
+            fs::read_to_string(state.join("openai-cloud-chat.key")).unwrap(),
+            "sk-test-1234567890abcdef\n"
+        );
+    }
+
+    #[test]
+    fn cloud_route_is_granted_by_name_to_the_setup_client() {
+        let (_root, state) = managed_state();
+        let config = state.join("config.yaml");
+        save(&config, &local("local-chat")).unwrap();
+        save(&config, &openai("cloud-chat")).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        let credential = &value["credentials"][0];
+        assert_eq!(credential["cloud_allowed"], true);
+        let allowed: Vec<_> = credential["allowed_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.as_str())
+            .collect();
+        let cloud: Vec<_> = value["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|route| route["kind"] == "cloud")
+            .filter_map(|route| route["name"].as_str())
+            .collect();
+        // An empty allowed_routes means "every route" and would not reach the cloud.
+        assert_eq!(cloud.len(), 1);
+        assert!(
+            allowed.contains(&cloud[0]),
+            "{allowed:?} must name {cloud:?}"
+        );
+        assert_eq!(allowed.len(), 2);
+    }
+
+    #[test]
+    fn managed_endpoints_round_trip_and_hand_edits_are_never_rewritten() {
+        let (_root, state) = managed_state();
+        let config = state.join("config.yaml");
+        save(&config, &local("local-chat")).unwrap();
+        save(&config, &openai("cloud-chat")).unwrap();
+        let listed = list(&config).unwrap();
+        let by_alias = |alias: &str| listed.iter().find(|e| e.alias == alias).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(by_alias("local-chat").provider, "local");
+        assert_eq!(by_alias("local-chat").lanes, 2);
+        assert_eq!(by_alias("cloud-chat").provider, "openai");
+        assert_eq!(by_alias("cloud-chat").model, "gpt-4o");
+        assert!(listed.iter().all(|e| e.api_key.is_none()));
+
+        // An operator edit makes the file something this flow did not generate.
+        let mut edited = fs::read(&config).unwrap();
+        edited.extend_from_slice(b"\n");
+        fs::write(&config, &edited).unwrap();
+        assert!(!available(&config).unwrap());
+        assert!(save(&config, &local("another")).is_err());
+        assert!(remove(&config, "local-chat").is_err());
+        assert_eq!(fs::read(&config).unwrap(), edited);
+    }
+
+    #[test]
+    fn model_discovery_reads_context_windows_and_drops_unsafe_ids() {
+        let listing = json!({"data": [
+            {"id": "b-model", "max_model_len": 8192},
+            {"id": "a-model", "meta": {"n_ctx": 4096}},
+            {"id": "c-model", "context_length": 12},
+            {"id": "d-model", "details": {"parameters": {"num_ctx": 65536}}},
+            {"id": "a-model", "max_model_len": 999999},
+            {"id": " padded "},
+            {"id": ""},
+            {"id": "bad\nid"},
+            {"name": "no-id"}
+        ]});
+        let models = models_from_json(&listing);
+        let summary: Vec<_> = models
+            .iter()
+            .map(|m| (m["id"].as_str().unwrap(), m["context_limit"].as_u64()))
+            .collect();
+        // Sorted and deduplicated; out-of-range windows are ignored.
+        assert_eq!(
+            summary,
+            [
+                ("a-model", Some(4096)),
+                ("b-model", Some(8192)),
+                ("c-model", None),
+                ("d-model", Some(65536))
+            ]
+        );
+        assert!(models_from_json(&json!({"object": "list"})).is_empty());
     }
 }

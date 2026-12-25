@@ -28,7 +28,6 @@ struct Store {
     events: VecDeque<Event>,
     repetition_detected: u64,
     agent_loop_detected: u64,
-    shingle_requests: HashMap<u64, Vec<(Instant, String)>>,
 }
 
 fn store() -> &'static Mutex<Store> {
@@ -106,19 +105,41 @@ mod tests {
 
     #[test]
     fn snapshot_is_bounded_and_newest_first() {
-        record(Some("req"), "admission", "chat", "route", Some("alias"), 1, "ok");
+        record(
+            Some("req"),
+            "admission",
+            "chat",
+            "route",
+            Some("alias"),
+            1,
+            "ok",
+        );
         let value = snapshot(1);
         assert_eq!(value["events"][0]["stage"], "admission");
         assert_eq!(value["capacity"], CAPACITY);
     }
 
     #[test]
-    fn shingle_is_shared_only_after_three_distinct_requests() {
+    fn shingle_is_shared_only_after_three_distinct_prompts() {
         let shingle = 0x5eed_0001;
-        assert!(!observe_shingle(Some("a"), shingle));
-        assert!(!observe_shingle(Some("a"), shingle));
-        assert!(!observe_shingle(Some("b"), shingle));
-        assert!(observe_shingle(Some("c"), shingle));
+        assert!(observe_shingles(1, &[shingle]).is_empty());
+        // A replay of the same prompt must not count again.
+        assert!(observe_shingles(1, &[shingle]).is_empty());
+        assert!(observe_shingles(2, &[shingle]).is_empty());
+        assert_eq!(observe_shingles(3, &[shingle]), [shingle]);
+    }
+
+    #[test]
+    fn shared_shingles_survive_a_generation_rotation() {
+        let base = 0x5eed_1000;
+        // Fill a generation so the next call rotates it into `previous`.
+        let filler: Vec<u64> = (0..SHINGLE_GENERATION_CAPACITY as u64)
+            .map(|i| 0x7000_0000 + i)
+            .collect();
+        assert!(observe_shingles(10, &[base]).is_empty());
+        assert!(observe_shingles(11, &[base]).is_empty());
+        observe_shingles(12, &filler);
+        assert_eq!(observe_shingles(13, &[base]), [base]);
     }
 
     #[test]
@@ -134,45 +155,81 @@ mod tests {
     }
 }
 
+/// Prompts that produced a shingle, remembered as fingerprints only.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    prompts: [u64; 3],
+    len: usize,
+}
 
-/// Cross-request loop signal: same output sequence appearing in at least
-/// three distinct requests within five minutes. Hashes only, no text stored.
-pub(crate) fn observe_shingle(request_id: Option<&str>, shingle: u64) -> bool {
-    let Some(request_id) = request_id else { return false };
-    let mut store = store().lock().unwrap_or_else(|e| e.into_inner());
+/// Shingles seen in recent output, in two generations. A generation is dropped
+/// whole when it ages out or fills, so memory is bounded without scanning, and
+/// the previous generation keeps the signal alive across a rotation.
+#[derive(Default)]
+struct ShingleWindow {
+    current: HashMap<u64, Seen>,
+    previous: HashMap<u64, Seen>,
+    rotated: Option<Instant>,
+}
+
+const SHINGLE_GENERATION_SECONDS: u64 = 150;
+const SHINGLE_GENERATION_CAPACITY: usize = 16384;
+
+/// Cross-request loop signal: the same output passage appearing for at least
+/// three different prompts within five minutes. Only hashes are stored.
+///
+/// Returns the subset of `shingles` that is now shared. Counting prompts rather
+/// than requests keeps retries and temperature-0 replays of one prompt, which
+/// legitimately repeat their output, from looking like a loop.
+pub(crate) fn observe_shingles(prompt: u64, shingles: &[u64]) -> Vec<u64> {
+    static WINDOW: OnceLock<Mutex<ShingleWindow>> = OnceLock::new();
+    let mut window = WINDOW
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
-    let entries = store.shingle_requests.entry(shingle).or_default();
-    entries.retain(|(at, _)| now.duration_since(*at).as_secs() <= 300);
-    if !entries.iter().any(|(_, id)| id == request_id) {
-        entries.push((now, request_id.to_owned()));
+    let rotated = *window.rotated.get_or_insert(now);
+    if now.duration_since(rotated).as_secs() >= SHINGLE_GENERATION_SECONDS
+        || window.current.len() >= SHINGLE_GENERATION_CAPACITY
+    {
+        window.previous = std::mem::take(&mut window.current);
+        window.rotated = Some(now);
     }
-    // Three distinct request IDs are enough; keep only the newest three.
-    if entries.len() > 3 {
-        entries.remove(0);
-    }
-    let shared = entries.len() >= 3;
-    if store.shingle_requests.len() > 8192 {
-        store.shingle_requests.retain(|_, entries| {
-            entries.retain(|(at, _)| now.duration_since(*at).as_secs() <= 300);
-            !entries.is_empty()
-        });
-        // Still full of live entries: drop them rather than grow and rescan.
-        if store.shingle_requests.len() > 8192 {
-            store.shingle_requests.clear();
+    let mut shared = Vec::new();
+    for &shingle in shingles {
+        let mut seen = match window.current.get(&shingle) {
+            Some(seen) => *seen,
+            None => window.previous.get(&shingle).copied().unwrap_or_default(),
+        };
+        if !seen.prompts[..seen.len].contains(&prompt) && seen.len < seen.prompts.len() {
+            seen.prompts[seen.len] = prompt;
+            seen.len += 1;
         }
+        if seen.len >= seen.prompts.len() {
+            shared.push(shingle);
+        }
+        window.current.insert(shingle, seen);
     }
     shared
 }
 
+/// Failures within 60 seconds that open a route's breaker. Read once.
 fn breaker_threshold() -> usize {
-    std::env::var("SOULSTEADS_BREAKER_THRESHOLD")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(3)
+    static THRESHOLD: OnceLock<usize> = OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        std::env::var("SOULSTEADS_BREAKER_THRESHOLD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(3)
+    })
 }
 
 /// Fallback-storm guard: repeated failures in 60s open the breaker for a route.
+///
+/// Keyed by route index. That is stable for the life of a `Runtime` and across
+/// reloads, because `validate_reload` rejects any change to route identity,
+/// order or capacity, so the same index always names the same route.
 #[derive(Default)]
 pub(crate) struct Breaker(Mutex<HashMap<usize, Vec<Instant>>>);
 
