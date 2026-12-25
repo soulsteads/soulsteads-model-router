@@ -1438,7 +1438,11 @@ pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
     if config.auto_alias.enabled && !config.aliases.contains_key(&config.auto_alias.name) {
         let context = config.auto_alias.context_limit;
         let mut fitting: Vec<_> = config.routes.iter()
-            .filter(|route| route.enabled && route.context_limit >= context)
+            .filter(|route| {
+                route.enabled
+                    && route.context_limit >= context
+                    && !matches!(route.kind, RouteKind::Embedding | RouteKind::Systemone)
+            })
             .collect();
         // Prefer endpoints with more concurrent lanes; live occupancy ranking
         // in route selection then balances within that order.

@@ -22,29 +22,30 @@ try {
   await page.getByLabel("Password", { exact: true }).fill(fixture.password);
   await page.getByRole("button", { name: phase === "save" ? "Create account" : "Sign in", exact: true }).click();
 
-  const panel = page.getByRole("region", { name: "Connect a model server" });
+  const panel = page.getByRole("region", { name: "Model endpoints" });
   if (phase === "save") {
-    await panel.getByText(/\/health.*health_path.*config\.yaml/).waitFor();
+    await panel.getByText(/Local discovery checks/).waitFor();
     const endpoint = fixture.endpoint;
     await panel.getByLabel("Model alias").fill(endpoint.alias);
     await panel.getByLabel("Server URL").fill(endpoint.base_url);
-    await panel.getByLabel("Exact model ID").fill(endpoint.model);
+    await panel.getByRole("button", { name: "Check live models", exact: true }).click();
+    await panel.getByText(/live model\(s\) found/).waitFor();
+    await panel.getByLabel("Live model").selectOption(endpoint.model);
     await panel.getByLabel("Tested context limit").fill(String(endpoint.context_limit));
     const [response] = await Promise.all([
       page.waitForResponse(r => r.url() === `${origin}/dashboard/setup/endpoints` && r.request().method() === "POST"),
       panel.getByRole("button", { name: "Save endpoint", exact: true }).click(),
     ]);
     assert.equal(response.status(), 201);
-    assert.deepEqual(response.request().postDataJSON(), endpoint);
-    await panel.getByText(/^Endpoint saved — restart to activate\./).waitFor();
-    await panel.getByRole("button", { name: "Save endpoint", exact: true }).waitFor({ state: "hidden" });
+    assert.deepEqual(response.request().postDataJSON(), { ...endpoint, provider: "local", lanes: 1 });
+    await panel.getByText(/^Endpoint saved\. Restart Router/).waitFor();
     await page.reload();
-    await panel.getByText(/^The configuration changed on disk\./).waitFor();
+    await panel.getByRole("button", { name: "Remove", exact: true }).waitFor();
   } else {
     assert.equal(phase, "active");
     await page.getByText("Connected", { exact: true }).waitFor();
     await page.getByText(fixture.endpoint.alias, { exact: true }).first().waitFor();
-    assert.equal(await panel.count(), 0);
+    await panel.getByRole("button", { name: "Remove", exact: true }).waitFor();
   }
   assert.deepEqual(errors, []);
 } finally {

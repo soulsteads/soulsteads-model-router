@@ -119,6 +119,7 @@ pub(crate) struct Runtime {
     pub(crate) affinity_rebinds: Arc<AtomicU64>,
     pub(crate) affinity_expired: Arc<AtomicU64>,
     pub(crate) pins: Arc<Mutex<crate::session_pin::PinStore>>,
+    pub(crate) breaker: Arc<crate::realtime_telemetry::Breaker>,
 }
 
 pub(crate) struct AppState {

@@ -96,7 +96,7 @@ input, select, textarea { color: var(--text); background: var(--surface); border
     <section id="first-endpoint" class="panel route-detail" aria-labelledby="first-endpoint-heading" hidden>
       <h2 id="first-endpoint-heading">Model endpoints</h2>
       <p class="section-note">Add, inspect, and remove local model servers or an OpenAI cloud endpoint. Router checks which models are live before you save. Changes are written to the managed setup config; restart Router to activate them.</p>
-      <p class="section-note">Local discovery checks <code>GET /health</code> and <code>GET /v1/models</code>. OpenAI discovery uses your key only for <code>GET https://api.openai.com/v1/models</code> and capability probes you run; on save the key is stored in a private key file on the Router host, never in config or status. Cloud use is billed by OpenAI and only credentials with cloud access can route to it.</p>
+      <p class="section-note">Local discovery checks <code>GET /health</code> and <code>GET /v1/models</code>. OpenAI discovery uses your key only for the OpenAI <code>GET /v1/models</code> list and capability probes you run; on save the key is stored in a private key file on the Router host, never in config or status. Cloud use is billed by OpenAI and only credentials with cloud access can route to it.</p>
       <form id="first-endpoint-form" hidden>
         <label class="filter-label" for="first-endpoint-provider">Provider</label>
         <select id="first-endpoint-provider" name="provider">
@@ -106,7 +106,7 @@ input, select, textarea { color: var(--text); background: var(--surface); border
         <label class="filter-label" for="first-endpoint-alias">Model alias</label>
         <input id="first-endpoint-alias" name="alias" maxlength="64" required placeholder="local-chat">
         <label class="filter-label" for="first-endpoint-url">Server URL</label>
-        <input id="first-endpoint-url" name="base_url" type="url" maxlength="100" required placeholder="http://127.0.0.1:8080/v1">
+        <input id="first-endpoint-url" name="base_url" type="url" maxlength="100" required placeholder="Numeric loopback or Tailnet URL ending in /v1">
         <div id="first-endpoint-openai-key-wrap" hidden>
           <label class="filter-label" for="first-endpoint-api-key">OpenAI API key</label>
           <input id="first-endpoint-api-key" name="api_key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="sk-…">
@@ -136,7 +136,7 @@ input, select, textarea { color: var(--text); background: var(--surface); border
       <div id="advanced-current"><p class="empty">No advanced settings loaded.</p></div>
       <form id="advanced-form">
         <label>Capacity queue wait (ms) <input id="advanced-queue-wait" type="number" min="0" max="120000" step="500" value="3000"></label>
-        <label>OpenTelemetry OTLP endpoint <input id="advanced-otel" type="url" placeholder="http://127.0.0.1:4317"></label>
+        <label>OpenTelemetry OTLP endpoint <input id="advanced-otel" type="url" placeholder="Collector URL, port 4317"></label>
         <label><input id="advanced-auto-enabled" type="checkbox"> Enable auto alias (routes to whatever models are available from registered endpoints, with fallback; newly registered endpoints join after restart)</label>
         <label>Auto alias name <input id="advanced-auto-name" value="auto"></label>
         <label>Auto alias context limit <input id="advanced-auto-context" type="number" min="1024" step="1024" value="32768"></label>

@@ -1765,6 +1765,7 @@
     const panel = byId("first-endpoint"), endpointForm = byId("first-endpoint-form");
     const message = byId("first-endpoint-status"), submit = byId("first-endpoint-submit");
     const list = byId("first-endpoint-list"), discover = byId("first-endpoint-discover");
+    const probe = byId("first-endpoint-probe");
     const urlInput = byId("first-endpoint-url"), modelSelect = byId("first-endpoint-model");
     const aliasInput = byId("first-endpoint-alias");
     const providerSelect = byId("first-endpoint-provider"), apiKeyInput = byId("first-endpoint-api-key");
@@ -1933,7 +1934,6 @@
       if (event.persisted) window.location.reload();
     });
   }
-})();
 
 
 function renderAdvanced(data) {
@@ -1998,7 +1998,9 @@ document.addEventListener("DOMContentLoaded", () => {
     byId("routing-output").textContent = lines.join("\n");
   });
 });
-function escapeHtml(value) { const d = document.createElement("div"); d.textContent = value; return d.innerHTML; }
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
 
 
 function addRoutingRuleRow() {
@@ -2075,3 +2077,4 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (error) { status.textContent = error.message; }
   });
 });
+})();

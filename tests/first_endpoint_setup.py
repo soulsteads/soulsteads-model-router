@@ -127,7 +127,7 @@ def run(binary, parent, port):
         cookie = headers["Set-Cookie"].split(";", 1)[0]
         h = {"Cookie": cookie}
         assert b"data-first-endpoint" in request(4012, "/dashboard", headers=h)[2]
-        assert json.loads(request(4012, FORM, headers=h)[2]) == {"can_save": True}
+        assert json.loads(request(4012, FORM, headers=h)[2]) == {"can_save": True, "endpoints": []}
         assert request(4012, FORM, "POST", endpoint, h | {"Origin": "https://other.invalid"})[0] == 403
         assert request(4012, FORM, "POST", endpoint, {
             "Origin": ORIGIN, "Authorization": f"Bearer {key}",
@@ -144,8 +144,12 @@ def run(binary, parent, port):
         assert saved != initial_policy and config.stat().st_mode & 0o777 == 0o600
         assert check("--check-config").returncode == 0
         assert check("reload").returncode != 0, "route and credential changes still require restart"
-        assert manage(FORM, endpoint | {"alias": "other-chat"}, cookie)[0] == 409
+        assert manage(FORM, endpoint, cookie)[0] == 409, "duplicate alias"
         assert config.read_bytes() == saved
+        assert manage(FORM, endpoint | {"alias": "other-chat"}, cookie)[0] == 201
+        owner = {"Cookie": cookie, "Origin": ORIGIN}
+        assert request(4012, FORM, "DELETE", {"alias": "other-chat"}, owner)[0] == 204
+        assert config.read_bytes() == saved, "removal restores the previous managed config"
         assert catalog(key) == []
     assert not (state / "endpoints.json").exists()
     with start(binary, state):
@@ -166,8 +170,10 @@ def run(binary, parent, port):
         status, headers, _ = manage("/dashboard/login", account)
         assert status == 204
         cookie = headers["Set-Cookie"].split(";", 1)[0]
-        assert b"data-first-endpoint" not in request(4012, "/dashboard", headers={"Cookie": cookie})[2]
-        assert manage(FORM, endpoint, cookie)[0] == 404
+        assert b"data-first-endpoint" in request(4012, "/dashboard", headers={"Cookie": cookie})[2]
+        listed = json.loads(request(4012, FORM, headers={"Cookie": cookie})[2])["endpoints"]
+        assert [item["alias"] for item in listed] == [endpoint["alias"]]
+        assert manage(FORM, endpoint, cookie)[0] == 409
 
     state = parent / "soulsteads-router"
     cli("init", state)

@@ -329,16 +329,36 @@ pub(super) async fn forward_validated(
                 // looping client does not win every freed slot.
                 let wait_ms: u64 = std::env::var("SOULSTEADS_QUEUE_WAIT_MS").ok()
                     .and_then(|v| v.parse().ok()).unwrap_or(3000);
-                if tried.is_empty() && wait_ms > 0 {
+                let at_capacity = alias.routes.iter().any(|entry| {
+                    entry.enabled
+                        && (credential.allowed_routes.is_empty()
+                            || credential.allowed_routes.contains(&entry.route))
+                        && runtime.policy.routes.iter().enumerate().any(|(idx, route)| {
+                            route.config.name == entry.route
+                                && (route.config.kind != config::RouteKind::Cloud
+                                    || credential.cloud_allowed)
+                                && route_ineligibility(runtime, idx, stream, required_context, needs)
+                                    == Some("full")
+                        })
+                });
+                if tried.is_empty() && at_capacity && wait_ms > 0 {
+                    let first_poll = queue_started.is_none();
                     let since = *queue_started.get_or_insert_with(Instant::now);
                     if since.elapsed() < Duration::from_millis(wait_ms) {
-                        crate::audit::rejection("queued_for_capacity");
+                        if first_poll {
+                            crate::audit::rejection("queued_for_capacity");
+                        }
                         let mut hasher = std::collections::hash_map::DefaultHasher::new();
                         use std::hash::{Hash, Hasher};
                         credential.name.hash(&mut hasher);
                         credential.class.hash(&mut hasher);
                         let jitter = Duration::from_millis((hasher.finish() % 4) * 100);
-                        tokio::time::sleep(Duration::from_millis(250) + jitter).await;
+                        let pause = Duration::from_millis(250) + jitter;
+                        // Never queue past the request's total deadline.
+                        let pause = policy
+                            .remaining(budget, started)
+                            .map_or(pause, |left| pause.min(left));
+                        tokio::time::sleep(pause).await;
                         continue;
                     }
                 }
@@ -358,15 +378,6 @@ pub(super) async fn forward_validated(
         };
         let idx = selected.idx;
         let candidate = &runtime.policy.routes[idx];
-        if crate::realtime_telemetry::route_breaker_open(&candidate.config.name) {
-            crate::audit::rejection("circuit_breaker_open");
-            tried.push(idx);
-            drop(selected.permit);
-            if last_failure.is_none() {
-                last_failure = Some(UpstreamFailure::Transport);
-            }
-            continue;
-        }
         let Some(timeout) =
             policy.attempt_timeout(candidate.config.timeout_seconds, budget, started)
         else {
@@ -579,9 +590,9 @@ pub(super) async fn forward_validated(
             || matches!(failure, UpstreamFailure::Timeout) && !stream)
         {
             mark_failure(runtime, idx);
-        }
-        if crate::realtime_telemetry::record_route_failure(&candidate.config.name) {
-            crate::audit::rejection("circuit_breaker_opened");
+            if runtime.breaker.record_failure(idx) {
+                crate::audit::rejection("circuit_breaker_opened");
+            }
         }
         tried.push(idx);
         drop(permit);

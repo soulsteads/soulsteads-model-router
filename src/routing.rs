@@ -237,6 +237,9 @@ pub(super) fn route_ineligibility(
     if !missing_capabilities(route, false, needs).is_empty() {
         return Some("capability");
     }
+    if runtime.breaker.is_open(route_idx) {
+        return Some("cooling_down");
+    }
     let observations = runtime.observations.lock().unwrap();
     let obs = &observations[route_idx];
     if !physical_route_ready(runtime, route_idx, &observations) {

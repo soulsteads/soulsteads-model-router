@@ -1001,6 +1001,7 @@ pub(super) fn make_runtime(
             affinity_rebinds: old.affinity_rebinds.clone(),
             affinity_expired: old.affinity_expired.clone(),
             pins: old.pins.clone(),
+            breaker: old.breaker.clone(),
         }));
     }
     let client = reqwest::Client::builder()
@@ -1124,5 +1125,6 @@ pub(super) fn make_runtime(
         affinity_rebinds: Arc::new(AtomicU64::new(0)),
         affinity_expired: Arc::new(AtomicU64::new(0)),
         pins: Arc::new(Mutex::new(crate::session_pin::PinStore::default())),
+        breaker: Arc::default(),
     }))
 }
