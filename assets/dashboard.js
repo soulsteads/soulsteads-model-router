@@ -2033,3 +2033,31 @@ document.addEventListener("DOMContentLoaded", () => {
     byId("rules-output").textContent = lines.join("\n");
   });
 });
+
+
+document.addEventListener("DOMContentLoaded", () => {
+  const area = byId("routing-yaml");
+  if (!area) return;
+  const status = byId("routing-yaml-status");
+  byId("routing-yaml-load").addEventListener("click", async () => {
+    try {
+      const response = await fetch("/dashboard/routing/definitions", { credentials: "same-origin" });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Load failed");
+      area.value = result.yaml || "";
+      status.textContent = area.value ? "Loaded stored routing definitions." : "No stored routing definitions yet.";
+    } catch (error) { status.textContent = error.message; }
+  });
+  byId("routing-yaml-save").addEventListener("click", async () => {
+    try {
+      const response = await fetch("/dashboard/routing/definitions", {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ yaml: area.value }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Save failed");
+      status.textContent = "Saved. Merge/reload to apply.";
+    } catch (error) { status.textContent = error.message; }
+  });
+});

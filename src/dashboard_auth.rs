@@ -37,6 +37,7 @@ const ATTEMPT_INTERVAL: Duration = Duration::from_millis(400);
 mod reload;
 
 struct Console {
+    state_dir: PathBuf,
     routing_review: Option<Mutex<Option<reload::Review>>>,
     first_endpoint: bool,
     manager_origin: Option<String>,
@@ -373,6 +374,42 @@ async fn validate_routing_draft(State(console): State<Shared>, request: Request)
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoutingDefinitions { yaml: String }
+
+async fn routing_definitions(State(console): State<Shared>, headers: HeaderMap) -> Response {
+    if !console.signed_in(&headers) {
+        return problem(StatusCode::UNAUTHORIZED, "Sign in to load routing definitions.");
+    }
+    let yaml = std::fs::read_to_string(console.state_dir.join("routing-definitions.yaml")).unwrap_or_default();
+    Json(json!({"yaml": yaml})).into_response()
+}
+
+async fn save_routing_definitions(State(console): State<Shared>, headers: HeaderMap, Json(input): Json<RoutingDefinitions>) -> Response {
+    if !console.signed_in(&headers) {
+        return problem(StatusCode::UNAUTHORIZED, "Sign in to save routing definitions.");
+    }
+    if input.yaml.len() > 256 * 1024 {
+        return problem(StatusCode::PAYLOAD_TOO_LARGE, "Routing definitions exceed 256 KiB.");
+    }
+    let parsed: Result<serde_yaml::Value, _> = serde_yaml::from_str(&input.yaml);
+    match parsed {
+        Ok(serde_yaml::Value::Mapping(map)) => {
+            let allowed = ["aliases", "routing_policies", "auto_alias"];
+            if map.keys().any(|k| !k.as_str().is_some_and(|k| allowed.contains(&k))) {
+                return problem(StatusCode::UNPROCESSABLE_ENTITY, "Only aliases, routing_policies, and auto_alias are allowed.");
+            }
+        }
+        _ => return problem(StatusCode::UNPROCESSABLE_ENTITY, "Routing definitions must be a YAML mapping."),
+    }
+    match std::fs::write(console.state_dir.join("routing-definitions.yaml"), &input.yaml) {
+        Ok(()) => Json(json!({"saved": true})).into_response(),
+        Err(_) => unavailable(),
+    }
+}
+
+
 pub(super) struct Enabled {
     pub(super) listener: TcpListener,
     router: Router,
@@ -655,6 +692,7 @@ pub(super) async fn from_env(
     let accounts = Accounts::open(&dir)?;
     let needs_setup = AtomicBool::new(accounts.needs_setup()?);
     let console = Arc::new(Console {
+        state_dir: dir.clone(),
         routing_review,
         first_endpoint,
         manager_origin,
@@ -707,6 +745,12 @@ pub(super) async fn from_env(
         .route(
             "/dashboard/routing/validate",
             post(validate_routing_draft).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
+            "/dashboard/routing/definitions",
+            get(routing_definitions)
+                .post(save_routing_definitions)
+                .layer(DefaultBodyLimit::max(256 * 1024)),
         )
         .layer(middleware::from_fn_with_state(
             console.clone(),
