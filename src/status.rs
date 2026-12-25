@@ -673,7 +673,8 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
         "advanced": {
             "queue_wait_ms": std::env::var("SOULSTEADS_QUEUE_WAIT_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(3000),
             "otel_endpoint_configured": std::env::var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_some(),
-            "otel_feature": cfg!(feature = "otel")
+            "otel_feature": cfg!(feature = "otel"),
+            "auto_alias": {"enabled": runtime.policy.config.auto_alias.enabled, "name": runtime.policy.config.auto_alias.name, "context_limit": runtime.policy.config.auto_alias.context_limit}
         }})
 }
 

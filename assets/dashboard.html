@@ -126,6 +126,9 @@ input, select, textarea { color: var(--text); background: var(--surface); border
       <form id="advanced-form">
         <label>Capacity queue wait (ms) <input id="advanced-queue-wait" type="number" min="0" max="120000" step="500" value="3000"></label>
         <label>OpenTelemetry OTLP endpoint <input id="advanced-otel" type="url" placeholder="http://127.0.0.1:4317"></label>
+        <label><input id="advanced-auto-enabled" type="checkbox"> Enable auto alias (routes to whatever is available, with fallback)</label>
+        <label>Auto alias name <input id="advanced-auto-name" value="auto"></label>
+        <label>Auto alias context limit <input id="advanced-auto-context" type="number" min="1024" step="1024" value="32768"></label>
         <label>Repetition guard <select id="advanced-repetition"><option value="detect">Detect only (current)</option><option value="cooldown">Detect + cooldown (planned)</option></select></label>
         <button type="submit">Generate restart settings</button>
       </form>

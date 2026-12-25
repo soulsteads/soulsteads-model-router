@@ -1926,7 +1926,7 @@ function renderAdvanced(data) {
   const target = byId("advanced-current");
   if (!target) return;
   const a = data.advanced || {};
-  target.innerHTML = `<p>Queue wait: <strong>${number(a.queue_wait_ms)} ms</strong> · OpenTelemetry feature: <strong>${a.otel_feature ? "built in" : "not built in (rebuild with --features otel)"}</strong> · OTLP endpoint: <strong>${a.otel_endpoint_configured ? "configured" : "not configured"}</strong></p>`;
+  target.innerHTML = `<p>Auto alias: <strong>${a.auto_alias?.enabled ? escapeHtml(a.auto_alias.name) : "disabled"}</strong></p><p>Queue wait: <strong>${number(a.queue_wait_ms)} ms</strong> · OpenTelemetry feature: <strong>${a.otel_feature ? "built in" : "not built in (rebuild with --features otel)"}</strong> · OTLP endpoint: <strong>${a.otel_endpoint_configured ? "configured" : "not configured"}</strong></p>`;
   const queue = byId("advanced-queue-wait");
   if (queue && document.activeElement !== queue) queue.value = a.queue_wait_ms ?? 3000;
 }
@@ -1936,6 +1936,9 @@ document.addEventListener("DOMContentLoaded", () => {
     const queue = byId("advanced-queue-wait").value;
     const otel = byId("advanced-otel").value.trim();
     const lines = [`SOULSTEADS_QUEUE_WAIT_MS=${queue}`];
+    if (byId("advanced-auto-enabled").checked) {
+      lines.push("", "auto_alias:", "  enabled: true", `  name: ${byId("advanced-auto-name").value.trim() || "auto"}`, `  context_limit: ${byId("advanced-auto-context").value || 32768}`);
+    }
     if (otel) lines.push(`OTEL_EXPORTER_OTLP_ENDPOINT=${otel}`);
     lines.push("", "# Apply on restart. OpenTelemetry also requires a build with --features otel.");
     byId("advanced-output").textContent = lines.join("\n");

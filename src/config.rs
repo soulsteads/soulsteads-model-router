@@ -36,6 +36,8 @@ pub struct Config {
     pub routes: Vec<Route>,
     pub aliases: HashMap<String, Alias>,
     #[serde(default)]
+    pub auto_alias: AutoAlias,
+    #[serde(default)]
     pub routing_policies: HashMap<String, RoutingPolicy>,
     #[serde(default)]
     pub class_timeout_budgets: HashMap<String, ClassTimeoutBudget>,
@@ -43,6 +45,22 @@ pub struct Config {
     pub retry_policy: RetryPolicy,
     #[serde(default)]
     pub metadata_matchers: Vec<Matcher>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AutoAlias {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_auto_alias_name")]
+    pub name: String,
+    #[serde(default = "default_auto_context")]
+    pub context_limit: u32,
+}
+fn default_auto_alias_name() -> String { "auto".into() }
+fn default_auto_context() -> u32 { 32768 }
+impl Default for AutoAlias {
+    fn default() -> Self { Self { enabled: false, name: default_auto_alias_name(), context_limit: default_auto_context() } }
 }
 
 impl Config {
@@ -1416,6 +1434,19 @@ pub(crate) fn read(path: &Path) -> Result<Config, String> {
 }
 
 pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
+    if config.auto_alias.enabled && !config.aliases.contains_key(&config.auto_alias.name) {
+        let context = config.auto_alias.context_limit;
+        let routes: Vec<AliasRoute> = config.routes.iter()
+            .filter(|route| route.enabled && route.context_limit >= context)
+            .enumerate()
+            .map(|(i, route)| AliasRoute { route: route.name.clone(), priority: (i as u32 + 1) * 10, fallback_only: i > 0, enabled: true })
+            .collect();
+        if routes.is_empty() { return Err("auto_alias enabled but no route fits its context_limit".into()); }
+        config.aliases.insert(config.auto_alias.name.clone(), Alias {
+            passthrough_route: None, context_limit: context, tokenizer: None,
+            endpoint: Endpoint::default(), routes, capabilities: vec!["text".into()], streaming: true,
+        });
+    }
     validate_provider_identity(&config)?;
     let key_snapshot = if let Some(path) = config.key_store_path()? {
         let keys =
