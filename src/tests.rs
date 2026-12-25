@@ -625,6 +625,7 @@ fn select_test_route(
         &[],
         key,
         &[],
+        false,
     )
     .map(|selected| (selected.idx, selected.permit))
 }

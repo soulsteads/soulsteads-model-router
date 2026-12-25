@@ -2556,7 +2556,8 @@ async fn missing_capability_logs_exact_safe_enums_with_request_id() {
                 },
                 &[],
                 None,
-                &[]
+                &[],
+                false
             )
             .is_none()
         );

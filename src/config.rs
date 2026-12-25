@@ -816,6 +816,7 @@ fn default_health_path() -> String {
 #[serde(rename_all = "snake_case")]
 pub enum RouteKind {
     Local,
+    Cloud,
     Headroom,
     Embedding,
     Systemone,
@@ -1532,6 +1533,25 @@ pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
         }
         if route.kind == RouteKind::Systemone {
             validate_systemone_route(route, &url)?;
+            continue;
+        }
+        if route.kind == RouteKind::Cloud {
+            if route.base_url != "https://api.openai.com/v1"
+                || route.private_http_ip.is_some()
+                || route.physical_route.is_some()
+                || route.disable_thinking
+                || route.responses_done_tail
+                || route.credential_file.as_deref().is_none_or(|path| !Path::new(path).is_absolute())
+                || route.model.trim().is_empty()
+                || route.model.len() > 128
+                || route.model.chars().any(char::is_control)
+                || !route.capabilities.iter().all(|c| matches!(c.as_str(), "text" | "image" | "tools" | "json_schema" | "json_object" | "responses" | "responses_json_schema" | "responses_json_object"))
+            {
+                return Err(format!(
+                    "cloud route {} must be OpenAI https://api.openai.com/v1 with an absolute private credential_file",
+                    route.name
+                ));
+            }
             continue;
         }
         if url.scheme() != "http" || route.private_http_ip.is_some() {

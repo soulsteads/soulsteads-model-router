@@ -49,12 +49,20 @@ Open [the local console](http://127.0.0.1:4012/dashboard). Read
 operator account. On later sign-ins use your operator credential, not that
 code or the inference key.
 
-In **Connect a model server**, enter its URL, exact model ID, public alias,
-and tested context limit. The form writes the one route and its scoped client
-grant to `config.yaml` only if that file still matches the original generated
-config. It does not restart Router or contact the upstream. The form is only
-available on the local console for initial setup, not behind an HTTPS proxy,
-with Manager launch, or with browser routing reload enabled.
+In **Model endpoints**, choose **Local / Tailnet server** or **OpenAI cloud**,
+then enter the public alias, exact model ID, tested context limit, and
+concurrent lanes. For OpenAI, enter your API key and use **Check live models**;
+Router verifies the key and model against `GET https://api.openai.com/v1/models`
+before saving. The key is stored in a private `openai-<alias>.key` file beside
+`config.yaml`, never in the config, status, or telemetry. The managed client
+grant gains `cloud_allowed: true` only when an OpenAI endpoint is present;
+other credentials still need their own cloud grant. OpenAI use is billed by
+OpenAI, and capability probes or serving-qualification pings you enable can
+incur small charges. The form writes routes and scoped client grants to
+`config.yaml` only if that file still matches a generated managed config. It
+does not restart Router. The form is only available on the local console for
+initial setup, not behind an HTTPS proxy, with Manager launch, or with browser
+routing reload enabled.
 
 ## Or use the local CLI
 
@@ -62,8 +70,9 @@ with Manager launch, or with browser routing reload enabled.
 soulsteads-router setup add-endpoint "$state" local-chat http://127.0.0.1:8000/v1 YOUR_MODEL_ID 8192
 ```
 
-Both paths support one text-chat route at a numeric loopback or Tailnet IPv4
+The CLI path supports a text-chat route at a numeric loopback or Tailnet IPv4
 HTTP URL with an explicit port and `/v1`, without upstream credentials.
+OpenAI cloud registration is currently through the web console.
 Router sends inference only after the server passes its health check. The
 default is `GET /health` on the same server, outside `/v1`. If your server uses
 a different readiness path (for example, `/ready`), save the endpoint first,

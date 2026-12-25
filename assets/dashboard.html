@@ -95,19 +95,30 @@ input, select, textarea { color: var(--text); background: var(--surface); border
 
     <section id="first-endpoint" class="panel route-detail" aria-labelledby="first-endpoint-heading" hidden>
       <h2 id="first-endpoint-heading">Model endpoints</h2>
-      <p class="section-note">Add, inspect, and remove model servers you already run. Router checks which models are live before you save. Changes are written to the managed setup config; restart Router to activate them.</p>
-      <p class="section-note">Discovery checks <code>GET /health</code> and <code>GET /v1/models</code>. Only models the server currently advertises are offered.</p>
+      <p class="section-note">Add, inspect, and remove local model servers or an OpenAI cloud endpoint. Router checks which models are live before you save. Changes are written to the managed setup config; restart Router to activate them.</p>
+      <p class="section-note">Local discovery checks <code>GET /health</code> and <code>GET /v1/models</code>. OpenAI discovery uses your key only for <code>GET https://api.openai.com/v1/models</code> and capability probes you run; on save the key is stored in a private key file on the Router host, never in config or status. Cloud use is billed by OpenAI and only credentials with cloud access can route to it.</p>
       <form id="first-endpoint-form" hidden>
+        <label class="filter-label" for="first-endpoint-provider">Provider</label>
+        <select id="first-endpoint-provider" name="provider">
+          <option value="local">Local / Tailnet server</option>
+          <option value="openai">OpenAI cloud</option>
+        </select>
         <label class="filter-label" for="first-endpoint-alias">Model alias</label>
         <input id="first-endpoint-alias" name="alias" maxlength="64" required placeholder="local-chat">
         <label class="filter-label" for="first-endpoint-url">Server URL</label>
         <input id="first-endpoint-url" name="base_url" type="url" maxlength="100" required placeholder="http://127.0.0.1:8080/v1">
+        <div id="first-endpoint-openai-key-wrap" hidden>
+          <label class="filter-label" for="first-endpoint-api-key">OpenAI API key</label>
+          <input id="first-endpoint-api-key" name="api_key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="sk-…">
+        </div>
         <button id="first-endpoint-discover" type="button">Check live models</button>
         <button id="first-endpoint-probe" type="button">Probe capabilities</button>
         <label class="filter-label" for="first-endpoint-model">Live model</label>
         <select id="first-endpoint-model" name="model" required><option value="">Check live models first</option></select>
         <label class="filter-label" for="first-endpoint-context">Tested context limit</label>
         <input id="first-endpoint-context" name="context_limit" type="number" min="256" max="2000000" value="32768" required>
+        <label class="filter-label" for="first-endpoint-lanes">Concurrent lanes</label>
+        <input id="first-endpoint-lanes" name="lanes" type="number" min="1" max="64" value="1" required>
         <button id="first-endpoint-submit" type="submit">Save endpoint</button>
       </form>
       <div id="first-endpoint-list"></div>

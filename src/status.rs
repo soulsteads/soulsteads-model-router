@@ -215,6 +215,10 @@ async fn refresh_once(runtime: Arc<Runtime>, idx: usize) -> RefreshOutcome {
             "expected_model_present",
         )
     }
+    if route.kind == RouteKind::Cloud {
+        // Authenticated /v1/models above is the readiness check; OpenAI has no /health.
+        record_probe(&runtime, idx, "readiness", "success", http_status, Instant::now());
+    } else {
     let health_url = format!("{}{}", base.trim_end_matches("/v1"), route.health_path);
     let started = Instant::now();
     let (healthy, outcome, http_status) = match runtime.probes.get(health_url).send().await {
@@ -246,6 +250,7 @@ async fn refresh_once(runtime: Arc<Runtime>, idx: usize) -> RefreshOutcome {
         drop(observations);
         set_status(&runtime, idx, RouteStatus::Reachable, "readiness_failed");
         return RefreshOutcome::Finished;
+    }
     }
     let recent = {
         let observations = runtime.observations.lock().unwrap();
@@ -287,7 +292,11 @@ async fn refresh_once(runtime: Arc<Runtime>, idx: usize) -> RefreshOutcome {
     } else {
         (
             "chat/completions",
-            json!({"model":route.model,"messages":[{"role":"user","content":"ping"}],"max_tokens":1,"stream":false}),
+            if route.kind == RouteKind::Cloud {
+                json!({"model":route.model,"messages":[{"role":"user","content":"ping"}],"max_completion_tokens":16,"stream":false})
+            } else {
+                json!({"model":route.model,"messages":[{"role":"user","content":"ping"}],"max_tokens":1,"stream":false})
+            },
         )
     };
     let tokenizer = runtime
@@ -362,7 +371,11 @@ async fn refresh_once(runtime: Arc<Runtime>, idx: usize) -> RefreshOutcome {
         ),
     };
     let valid = payload.as_ref().is_some_and(|body| {
-        let identity = body.get("model").and_then(Value::as_str) == Some(route.model.as_str());
+        let identity = body.get("model").and_then(Value::as_str).is_some_and(|model| {
+            model == route.model
+                || (route.kind == RouteKind::Cloud
+                    && model.strip_prefix(route.model.as_str()).is_some_and(|suffix| suffix.starts_with('-')))
+        });
         if route.kind == RouteKind::Embedding {
             identity
                 && body

@@ -1767,6 +1767,18 @@
     const list = byId("first-endpoint-list"), discover = byId("first-endpoint-discover");
     const urlInput = byId("first-endpoint-url"), modelSelect = byId("first-endpoint-model");
     const aliasInput = byId("first-endpoint-alias");
+    const providerSelect = byId("first-endpoint-provider"), apiKeyInput = byId("first-endpoint-api-key");
+    const lanesInput = byId("first-endpoint-lanes");
+    const syncProvider = () => {
+      const openai = providerSelect.value === "openai";
+      byId("first-endpoint-openai-key-wrap").hidden = !openai;
+      apiKeyInput.required = openai;
+      urlInput.readOnly = openai;
+      urlInput.value = openai ? "https://api.openai.com/v1" : (urlInput.value === "https://api.openai.com/v1" ? "" : urlInput.value);
+      if (openai && lanesInput.value === "1") lanesInput.value = "4";
+      message.textContent = openai ? "Enter your OpenAI API key, then check live models." : "Enter a server URL, then check which models are live.";
+    };
+    providerSelect.addEventListener("change", syncProvider);
     const path = "/dashboard/setup/endpoints";
     const options = { credentials: "same-origin", cache: "no-store", redirect: "error" };
     panel.hidden = false;
@@ -1778,7 +1790,7 @@
       endpointForm.hidden = result.can_save !== true;
       list.replaceChildren();
       for (const endpoint of Array.isArray(result.endpoints) ? result.endpoints : []) {
-        const row = element("p", `${endpoint.alias} · ${endpoint.model} · ${endpoint.base_url} `);
+        const row = element("p", `${endpoint.alias} · ${endpoint.provider === "openai" ? "OpenAI cloud" : "local"} · ${endpoint.model} · ${endpoint.lanes || 1} lane(s) · ${endpoint.base_url} `);
         const remove = element("button", "Remove");
         remove.type = "button";
         remove.addEventListener("click", async () => {
@@ -1795,7 +1807,7 @@
     discover.addEventListener("click", async () => {
       discover.disabled = true; message.textContent = "Checking live models…";
       try {
-        const response = await fetch(`${path}/discover`, { ...options, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ base_url: urlInput.value.trim() }) });
+        const response = await fetch(`${path}/discover`, { ...options, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ base_url: urlInput.value.trim(), provider: providerSelect.value, api_key: apiKeyInput.value.trim() || null }) });
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || "Discovery failed");
         modelSelect.replaceChildren();
@@ -1825,7 +1837,7 @@
       probe.disabled = true; message.textContent = "Probing text, tools, structured output, and streaming…";
       try {
         const response = await fetch(`${path}/discover`, { ...options, method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ base_url: urlInput.value.trim(), model: modelSelect.value || null, probe: true }) });
+          body: JSON.stringify({ base_url: urlInput.value.trim(), provider: providerSelect.value, api_key: apiKeyInput.value.trim() || null, model: modelSelect.value || null, probe: true }) });
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || "Probe failed");
         const c = result.capabilities;
@@ -1840,10 +1852,12 @@
       submit.disabled = true; message.textContent = "Saving endpoint…";
       const endpoint = Object.fromEntries(new FormData(endpointForm));
       endpoint.context_limit = Number(endpoint.context_limit);
+      endpoint.lanes = Number(endpoint.lanes);
+      if (endpoint.provider !== "openai") delete endpoint.api_key;
       try {
         const response = await fetch(path, { ...options, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(endpoint) });
         if (response.status === 201) {
-          endpointForm.reset(); byId("first-endpoint-context").value = "32768";
+          endpointForm.reset(); byId("first-endpoint-context").value = "32768"; lanesInput.value = "1"; syncProvider();
           modelSelect.replaceChildren(element("option", "Check live models first"));
           message.textContent = `Endpoint saved. ${restart}`; await check(); return;
         }

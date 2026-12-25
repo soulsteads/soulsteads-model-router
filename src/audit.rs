@@ -249,7 +249,9 @@ impl RouteReceipt {
         if age > Duration::from_secs(300) {
             return None;
         }
-        let address_scope = if route.kind == crate::RouteKind::Systemone {
+        let address_scope = if route.kind == crate::RouteKind::Cloud {
+            Some("cloud")
+        } else if route.kind == crate::RouteKind::Systemone {
             route.private_http_ip.map(|ip| {
                 let [first, second, ..] = ip.octets();
                 if ip.is_loopback() {

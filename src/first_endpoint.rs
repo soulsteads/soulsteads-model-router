@@ -25,10 +25,19 @@ const KEY: &CStr = c"client.key";
 #[serde(deny_unknown_fields)]
 pub(super) struct FirstEndpoint {
     pub(super) alias: String,
+    #[serde(default = "default_provider")]
+    pub(super) provider: String,
     pub(super) base_url: String,
     pub(super) model: String,
     pub(super) context_limit: u32,
+    #[serde(default = "default_lanes")]
+    pub(super) lanes: usize,
+    #[serde(default, skip_serializing)]
+    pub(super) api_key: Option<String>,
 }
+fn default_provider() -> String { "local".into() }
+fn default_lanes() -> usize { 1 }
+pub(super) const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
 fn invalid(text: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text)
@@ -167,21 +176,41 @@ fn policy_many(dir: &Path, endpoints: &[FirstEndpoint]) -> io::Result<Vec<u8>> {
         validate(e)?;
         if aliases.contains_key(&e.alias) { return Err(conflict()); }
         let route = format!("setup-{}", e.alias);
-        routes.push(json!({
-            "name":route, "kind":"local", "base_url":e.base_url, "model":e.model,
-            "safe_concurrency":1, "context_limit":e.context_limit, "adapter_version":"setup-local-text",
-            "capabilities":["text"], "streaming":false, "enabled":true
-        }));
-        aliases.insert(e.alias.clone(), json!({
-            "context_limit":e.context_limit, "capabilities":["text"], "streaming":false,
-            "routes":[{"route":route, "priority":10}]
-        }));
+        if e.provider == "openai" {
+            let credential = dir.join(format!("openai-{}.key", e.alias));
+            let credential = credential.to_str().ok_or_else(|| invalid("Router setup path must be UTF-8"))?;
+            routes.push(json!({
+                "name":route, "kind":"cloud", "base_url":OPENAI_BASE_URL, "model":e.model,
+                "health_path":"/v1/models", "credential_file":credential,
+                "safe_concurrency":e.lanes, "context_limit":e.context_limit, "adapter_version":"openai-cloud",
+                "capabilities":["text","tools","json_schema","json_object","responses","responses_json_schema","responses_json_object"],
+                "streaming":true, "timeout_seconds":120, "enabled":true
+            }));
+            aliases.insert(e.alias.clone(), json!({
+                "context_limit":e.context_limit, "capabilities":["text"], "streaming":true,
+                "routes":[{"route":route, "priority":10}]
+            }));
+        } else {
+            routes.push(json!({
+                "name":route, "kind":"local", "base_url":e.base_url, "model":e.model,
+                "safe_concurrency":e.lanes, "context_limit":e.context_limit, "adapter_version":"setup-local-text",
+                "capabilities":["text"], "streaming":false, "enabled":true
+            }));
+            aliases.insert(e.alias.clone(), json!({
+                "context_limit":e.context_limit, "capabilities":["text"], "streaming":false,
+                "routes":[{"route":route, "priority":10}]
+            }));
+        }
         allowed_routes.push(json!(route));
         allowed_aliases.push(json!(e.alias));
     }
+    let mut credential = json!({"name":"setup-client", "key_file":key, "aliases":allowed_aliases, "allowed_routes":allowed_routes, "class":"interactive", "operator":false});
+    if endpoints.iter().any(|e| e.provider == "openai") {
+        credential["cloud_allowed"] = json!(true);
+    }
     let value = json!({
         "bind": "127.0.0.1", "listener_mode": "loopback", "port": ROUTER_PORT,
-        "credentials": [{"name":"setup-client", "key_file":key, "aliases":allowed_aliases, "allowed_routes":allowed_routes, "class":"interactive", "operator":false}],
+        "credentials": [credential],
         "routes": routes, "aliases": aliases
     });
     let mut bytes = serde_json::to_vec_pretty(&value)?;
@@ -202,9 +231,12 @@ fn parse_managed(dir: &Path, bytes: &[u8]) -> io::Result<Vec<FirstEndpoint>> {
         }).ok_or_else(conflict)?;
         endpoints.push(FirstEndpoint {
             alias,
+            provider: if route.get("kind").and_then(|v| v.as_str()) == Some("cloud") { "openai".into() } else { "local".into() },
             base_url: route.get("base_url").and_then(|v| v.as_str()).ok_or_else(conflict)?.into(),
             model: route.get("model").and_then(|v| v.as_str()).ok_or_else(conflict)?.into(),
             context_limit: route.get("context_limit").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok()).ok_or_else(conflict)?,
+            lanes: route.get("safe_concurrency").and_then(|v| v.as_u64()).and_then(|v| usize::try_from(v).ok()).unwrap_or(1),
+            api_key: None,
         });
     }
     // Accept only configs this setup flow generated (including the legacy
@@ -228,7 +260,7 @@ fn parse_managed(dir: &Path, bytes: &[u8]) -> io::Result<Vec<FirstEndpoint>> {
 }
 
 pub(super) fn validate_url(base_url: &str) -> io::Result<()> {
-    validate(&FirstEndpoint { alias: "probe".into(), base_url: base_url.into(), model: "probe".into(), context_limit: 4096 })
+    validate(&FirstEndpoint { alias: "probe".into(), provider: "local".into(), base_url: base_url.into(), model: "probe".into(), context_limit: 4096, lanes: 1, api_key: None })
 }
 
 pub(super) fn models_from_json(value: &serde_json::Value) -> Vec<serde_json::Value> {
@@ -267,10 +299,23 @@ fn validate(e: &FirstEndpoint) -> io::Result<()> {
         || e.model.len() > 128
         || e.model.chars().any(char::is_control)
         || !(256..=2_000_000).contains(&e.context_limit)
+        || !(1..=64).contains(&e.lanes)
+        || !matches!(e.provider.as_str(), "local" | "openai")
+        || e.api_key.as_deref().is_some_and(|key| {
+            !(20..=4096).contains(&key.len())
+                || !key.starts_with("sk-")
+                || key.chars().any(|c| c.is_whitespace() || c.is_control())
+        })
     {
         return Err(invalid(
             "Use a lowercase alias, the exact model ID, and a tested context limit",
         ));
+    }
+    if e.provider == "openai" {
+        if e.base_url != OPENAI_BASE_URL {
+            return Err(invalid("OpenAI endpoints use https://api.openai.com/v1"));
+        }
+        return Ok(());
     }
     let bad_url = || {
         invalid(
@@ -319,6 +364,26 @@ pub(super) fn list(config: &Path) -> io::Result<Vec<FirstEndpoint>> {
 }
 
 pub(super) fn save(config: &Path, endpoint: &FirstEndpoint) -> io::Result<()> {
+    validate(endpoint)?;
+    if endpoint.provider == "openai" {
+        let key = endpoint.api_key.as_deref().ok_or_else(|| invalid("An OpenAI API key is required"))?;
+        if list(config)?.iter().any(|e| e.alias == endpoint.alias) { return Err(conflict()); }
+        let (path, dir) = config_directory(config)?;
+        let _ = path;
+        let name = CString::new(format!("openai-{}.key", endpoint.alias)).map_err(io::Error::other)?;
+        write_new(&dir, &name, format!("{key}\n").as_bytes())?;
+        let result = write_managed(config, |endpoints| {
+            if endpoints.iter().any(|e| e.alias == endpoint.alias) { return Err(conflict()); }
+            let mut stored = endpoint.clone();
+            stored.api_key = None;
+            endpoints.push(stored);
+            Ok(())
+        });
+        if result.is_err() {
+            let _ = fs::remove_file(dir_path(config).join(format!("openai-{}.key", endpoint.alias)));
+        }
+        return result;
+    }
     write_managed(config, |endpoints| {
         if endpoints.iter().any(|e| e.alias == endpoint.alias) { return Err(conflict()); }
         endpoints.push(endpoint.clone());
@@ -326,13 +391,22 @@ pub(super) fn save(config: &Path, endpoint: &FirstEndpoint) -> io::Result<()> {
     })
 }
 
+fn dir_path(config: &Path) -> PathBuf {
+    parent(config).to_path_buf()
+}
+
 pub(super) fn remove(config: &Path, alias: &str) -> io::Result<()> {
+    let was_openai = list(config)?.iter().any(|e| e.alias == alias && e.provider == "openai");
     write_managed(config, |endpoints| {
         let before = endpoints.len();
         endpoints.retain(|e| e.alias != alias);
         if endpoints.len() == before { return Err(conflict()); }
         Ok(())
-    })
+    })?;
+    if was_openai {
+        let _ = fs::remove_file(dir_path(config).join(format!("openai-{alias}.key")));
+    }
+    Ok(())
 }
 
 fn write_managed(config: &Path, change: impl FnOnce(&mut Vec<FirstEndpoint>) -> io::Result<()>) -> io::Result<()> {
@@ -430,11 +504,14 @@ pub(super) fn run(args: &[String]) -> io::Result<()> {
                 &Path::new(dir).join("config.yaml"),
                 &FirstEndpoint {
                     alias: alias.clone(),
+                    provider: "local".into(),
                     base_url: base_url.clone(),
                     model: model.clone(),
                     context_limit: context_limit
                         .parse()
                         .map_err(|_| invalid("CONTEXT must be a positive tested context limit"))?,
+                    lanes: 1,
+                    api_key: None,
                 },
             )?;
             println!("Endpoint saved in config.yaml. Start or restart Router to activate it.");
@@ -443,5 +520,42 @@ pub(super) fn run(args: &[String]) -> io::Result<()> {
         _ => Err(invalid(
             "Usage: soulsteads-router setup init DIR | setup add-endpoint DIR ALIAS BASE_URL MODEL CONTEXT",
         )),
+    }
+}
+
+#[cfg(test)]
+mod openai_endpoint_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn openai_endpoint_stores_key_separately_and_removes_it() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let state = root.path().join("router");
+        init(&state).unwrap();
+        let config = state.join("config.yaml");
+        let endpoint = FirstEndpoint {
+            alias: "cloud-chat".into(),
+            provider: "openai".into(),
+            base_url: OPENAI_BASE_URL.into(),
+            model: "gpt-test".into(),
+            context_limit: 32768,
+            lanes: 4,
+            api_key: Some("sk-test-1234567890abcdef".into()),
+        };
+        save(&config, &endpoint).unwrap();
+        let config_text = fs::read_to_string(&config).unwrap();
+        assert!(!config_text.contains("sk-test"));
+        assert!(config_text.contains("\"kind\": \"cloud\""));
+        assert!(config_text.contains("\"cloud_allowed\": true"));
+        let key_file = state.join("openai-cloud-chat.key");
+        assert_eq!(fs::metadata(&key_file).unwrap().permissions().mode() & 0o077, 0);
+        let listed = list(&config).unwrap();
+        assert_eq!(listed[0].provider, "openai");
+        assert_eq!(listed[0].lanes, 4);
+        assert!(listed[0].api_key.is_none());
+        remove(&config, "cloud-chat").unwrap();
+        assert!(!key_file.exists());
     }
 }

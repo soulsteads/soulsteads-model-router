@@ -7,6 +7,7 @@ enum Eligibility {
     Eligible,
     AliasDisabled,
     CredentialRoute,
+    CloudNotAllowed,
     AlreadyTried,
     Disabled,
     Context,
@@ -28,6 +29,7 @@ impl Eligibility {
         match reason {
             "alias_disabled" => Self::AliasDisabled,
             "credential_route" => Self::CredentialRoute,
+            "cloud_not_allowed" => Self::CloudNotAllowed,
             "already_tried" => Self::AlreadyTried,
             "disabled" => Self::Disabled,
             "context" => Self::Context,
@@ -277,6 +279,7 @@ pub(super) fn select_route(
     excluded: &[usize],
     affinity_key: Option<&[u8; 32]>,
     allowed_routes: &[String],
+    cloud_allowed: bool,
 ) -> Option<SelectedRoute> {
     // Serialize the utilization snapshot, tie rotation, and physical admission.
     let mut selection = runtime.selection.lock().unwrap();
@@ -320,6 +323,11 @@ pub(super) fn select_route(
             if !allowed_routes.is_empty() && !allowed_routes.contains(&entry.route) {
                 audit.capture(runtime, idx, entry, preferred, Eligibility::CredentialRoute);
                 record_skip(runtime, alias_name, idx, "credential_route");
+                return None;
+            }
+            if runtime.policy.routes[idx].config.kind == config::RouteKind::Cloud && !cloud_allowed {
+                audit.capture(runtime, idx, entry, preferred, Eligibility::CloudNotAllowed);
+                record_skip(runtime, alias_name, idx, "cloud_not_allowed");
                 return None;
             }
             if excluded.contains(&idx) {

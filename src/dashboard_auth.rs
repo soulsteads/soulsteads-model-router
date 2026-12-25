@@ -506,6 +506,19 @@ async fn save_first_endpoint(
     let Some(session) = setup_session(&console, &headers) else {
         return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.");
     };
+    if endpoint.provider == "openai" {
+        let verified = async {
+            let key = endpoint.api_key.as_deref()?;
+            let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(10)).build().ok()?;
+            let response = client.get(format!("{}/models", crate::first_endpoint::OPENAI_BASE_URL)).bearer_auth(key).send().await.ok()?;
+            if !response.status().is_success() { return None; }
+            let value = response.json::<serde_json::Value>().await.ok()?;
+            crate::first_endpoint::models_from_json(&value).iter().any(|m| m["id"].as_str() == Some(endpoint.model.as_str())).then_some(())
+        }.await;
+        if verified.is_none() {
+            return problem(StatusCode::BAD_REQUEST, "OpenAI key or model could not be verified. Check live models first.");
+        }
+    }
     let saved = tokio::task::spawn_blocking(move || {
         // Keep session revocation and file publication ordered.
         let sessions = console
@@ -535,7 +548,7 @@ async fn save_first_endpoint(
         }
         Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => problem(
             StatusCode::BAD_REQUEST,
-            "Check the alias, model, context limit, and numeric loopback or Tailnet URL ending in /v1.",
+            "Check the alias, provider, model, context limit, lanes, and endpoint URL or OpenAI key.",
         ),
         _ => unavailable(),
     }
@@ -543,23 +556,51 @@ async fn save_first_endpoint(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DiscoverEndpoint { base_url: String, #[serde(default)] model: Option<String>, #[serde(default)] probe: bool }
+struct DiscoverEndpoint { base_url: String, #[serde(default)] provider: Option<String>, #[serde(default)] api_key: Option<String>, #[serde(default)] model: Option<String>, #[serde(default)] probe: bool }
 
 async fn discover_endpoint(State(console): State<Shared>, headers: HeaderMap, Json(input): Json<DiscoverEndpoint>) -> Response {
     if !console.first_endpoint { return problem(StatusCode::NOT_FOUND, "Endpoint setup is disabled."); }
     if setup_session(&console, &headers).is_none() { return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint."); }
-    if crate::first_endpoint::validate_url(&input.base_url).is_err() {
+    let openai = input.provider.as_deref() == Some("openai");
+    if openai {
+        if input.base_url != crate::first_endpoint::OPENAI_BASE_URL
+            || input.api_key.as_deref().is_none_or(|key| !key.starts_with("sk-") || key.len() < 20)
+        {
+            return problem(StatusCode::BAD_REQUEST, "Enter an OpenAI API key to check live models.");
+        }
+    } else if crate::first_endpoint::validate_url(&input.base_url).is_err() {
         return problem(StatusCode::BAD_REQUEST, "Use a numeric loopback or Tailnet HTTP URL with an explicit port ending in /v1.");
     }
     let client = match reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).build() {
         Ok(client) => client, Err(_) => return unavailable(),
     };
     let origin = input.base_url.trim_end_matches("/v1");
-    let health = client.get(format!("{origin}/health")).send().await;
-    let healthy = matches!(&health, Ok(response) if response.status().is_success());
-    let models = match client.get(format!("{}/models", input.base_url)).send().await {
+    let healthy = if openai {
+        true
+    } else {
+        let health = client.get(format!("{origin}/health")).send().await;
+        matches!(&health, Ok(response) if response.status().is_success())
+    };
+    let mut models_request = client.get(format!("{}/models", input.base_url));
+    if let Some(key) = &input.api_key {
+        models_request = models_request.bearer_auth(key);
+    }
+    let models = match models_request.send().await {
         Ok(response) if response.status().is_success() => match response.json::<serde_json::Value>().await {
-            Ok(value) => crate::first_endpoint::models_from_json(&value),
+            Ok(value) => {
+                let models = crate::first_endpoint::models_from_json(&value);
+                if openai {
+                    models.into_iter().filter(|model| {
+                        let id = model["id"].as_str().unwrap_or_default();
+                        (id.starts_with("gpt-") || id.starts_with("chatgpt-")
+                            || ["o1", "o3", "o4"].iter().any(|prefix| id == *prefix || id.starts_with(&format!("{prefix}-"))))
+                            && !["embedding", "whisper", "tts", "dall-e", "image", "audio", "realtime", "transcribe", "moderation"]
+                                .iter().any(|part| id.contains(part))
+                    }).collect()
+                } else {
+                    models
+                }
+            }
             Err(_) => Vec::new(),
         },
         _ => Vec::new(),
@@ -568,34 +609,38 @@ async fn discover_endpoint(State(console): State<Shared>, headers: HeaderMap, Js
         let model = input.model.clone().or_else(|| models.first().and_then(|m| m.get("id")).and_then(|v| v.as_str()).map(str::to_owned));
         match model {
             Some(model) if models.iter().any(|m| m.get("id").and_then(|v| v.as_str()) == Some(model.as_str())) => {
-                Some(probe_capabilities(&client, &input.base_url, &model).await)
+                Some(probe_capabilities(&client, &input.base_url, &model, input.api_key.as_deref()).await)
             }
             _ => None,
         }
     } else { None };
-    Json(json!({"healthy": healthy, "live": healthy && !models.is_empty(), "models": models, "capabilities": capabilities})).into_response()
+    Json(json!({"healthy": healthy && !models.is_empty(), "live": healthy && !models.is_empty(), "models": models, "capabilities": capabilities})).into_response()
 }
 
-async fn probe_capabilities(client: &reqwest::Client, base_url: &str, model: &str) -> serde_json::Value {
-    async fn post(client: &reqwest::Client, url: String, body: serde_json::Value) -> Option<serde_json::Value> {
-        let response = client.post(url).json(&body).send().await.ok()?;
+async fn probe_capabilities(client: &reqwest::Client, base_url: &str, model: &str, api_key: Option<&str>) -> serde_json::Value {
+    async fn post(client: &reqwest::Client, url: String, body: serde_json::Value, api_key: Option<&str>) -> Option<serde_json::Value> {
+        let mut request = client.post(url).json(&body);
+        if let Some(key) = api_key { request = request.bearer_auth(key); }
+        let response = request.send().await.ok()?;
         if !response.status().is_success() { return None; }
         response.json::<serde_json::Value>().await.ok()
     }
     let url = format!("{base_url}/chat/completions");
     let started = Instant::now();
-    let text = post(client, url.clone(), json!({"model":model,"messages":[{"role":"user","content":"Reply with OK"}],"max_tokens":4,"temperature":0})).await;
+    let text = post(client, url.clone(), json!({"model":model,"messages":[{"role":"user","content":"Reply with OK"}],"max_completion_tokens":16}), api_key).await;
     let text_ok = text.as_ref().is_some_and(|v| v.get("choices").and_then(|c| c.as_array()).is_some_and(|c| !c.is_empty()));
-    let tools = post(client, url.clone(), json!({"model":model,"messages":[{"role":"user","content":"Call ping"}],"max_tokens":64,"temperature":0,
+    let tools = post(client, url.clone(), json!({"model":model,"messages":[{"role":"user","content":"Call ping"}],"max_completion_tokens":128,
         "tools":[{"type":"function","function":{"name":"ping","description":"Ping","parameters":{"type":"object","properties":{}}}}],
-        "tool_choice":"required"})).await;
+        "tool_choice":"required"}), api_key).await;
     let tools_ok = tools.as_ref().is_some_and(|v| v.pointer("/choices/0/message/tool_calls").and_then(|c| c.as_array()).is_some_and(|c| !c.is_empty()));
-    let structured = post(client, url.clone(), json!({"model":model,"messages":[{"role":"user","content":"Return {\"ok\":true}"}],"max_tokens":32,"temperature":0,
-        "response_format":{"type":"json_schema","json_schema":{"name":"ok","strict":true,"schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}})).await;
+    let structured = post(client, url.clone(), json!({"model":model,"messages":[{"role":"user","content":"Return {\"ok\":true}"}],"max_completion_tokens":64,
+        "response_format":{"type":"json_schema","json_schema":{"name":"ok","strict":true,"schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}}), api_key).await;
     let structured_ok = structured.as_ref()
         .and_then(|v| v.pointer("/choices/0/message/content")).and_then(|c| c.as_str())
         .is_some_and(|c| serde_json::from_str::<serde_json::Value>(c).is_ok());
-    let streaming_ok = match client.post(url).json(&json!({"model":model,"messages":[{"role":"user","content":"Reply with OK"}],"max_tokens":4,"temperature":0,"stream":true})).send().await {
+    let mut stream_request = client.post(url).json(&json!({"model":model,"messages":[{"role":"user","content":"Reply with OK"}],"max_completion_tokens":16,"stream":true}));
+    if let Some(key) = api_key { stream_request = stream_request.bearer_auth(key); }
+    let streaming_ok = match stream_request.send().await {
         Ok(response) if response.status().is_success() => response.text().await.map(|t| t.contains("data:")).unwrap_or(false),
         _ => false,
     };

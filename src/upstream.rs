@@ -320,6 +320,7 @@ pub(super) async fn forward_validated(
             &tried,
             affinity,
             &credential.allowed_routes,
+            credential.cloud_allowed,
         ) {
             Some(candidate) => candidate,
             None => {
@@ -377,6 +378,14 @@ pub(super) async fn forward_validated(
         };
         let mut body = request.clone();
         body["model"] = Value::String(candidate.config.model.clone());
+        if candidate.config.kind == config::RouteKind::Cloud {
+            if let Some(object) = body.as_object_mut() {
+                if let Some(max_tokens) = object.remove("max_tokens") {
+                    object.entry("max_completion_tokens").or_insert(max_tokens);
+                }
+                object.remove("chat_template_kwargs");
+            }
+        }
         if matches!(contract, ResponseContract::Embeddings { .. }) {
             body.as_object_mut().unwrap().remove("metadata");
         } else if candidate.config.disable_thinking && body.get("chat_template_kwargs").is_none() {
