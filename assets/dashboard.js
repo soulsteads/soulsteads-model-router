@@ -113,7 +113,7 @@
     routingDisclosures.clear();
     closeRoutingDraft();
     newDraft.hidden = true;
-    empty(summary, "No router status loaded.");
+    empty(summary, "No router status loaded."); empty(byId("realtime-telemetry"), "No telemetry loaded.");
     empty(routesNode, "No route data loaded.");
     empty(probesNode, "No probe data loaded.");
     empty(policyNode, "No policy context loaded.");
@@ -144,6 +144,21 @@
     return list;
   }
 
+  function renderTelemetry(data) {
+    const node = byId("realtime-telemetry"); clear(node);
+    const telemetry = data.realtime_telemetry;
+    if (!telemetry || !Array.isArray(telemetry.events) || !telemetry.events.length) {
+      node.append(element("p", "No request lifecycle events yet.", "empty")); return;
+    }
+    node.append(element("p", `Repetition detected: ${number(telemetry.repetition_detected_total)} · retained events: ${number(telemetry.retained)}`, "section-note"));
+    const list = element("ol");
+    for (const event of telemetry.events.slice(0, 30)) {
+      const item = element("li", `${event.stage} · ${event.alias || event.route || "unselected"} · ${event.elapsed_ms} ms · ${event.detail || ""} · ${event.request_id ? event.request_id.slice(0, 8) : ""}`);
+      if (event.stage === "repetition_detected" || event.stage === "rejected") item.style.fontWeight = "700";
+      list.append(item);
+    }
+    node.append(list);
+  }
   function renderSummary(data) {
     clear(summary);
     const hasRoutes = data.routes && typeof data.routes === "object" && !Array.isArray(data.routes);
@@ -1660,7 +1675,7 @@
   }
 
   function render(data) {
-    renderSummary(data);
+    renderSummary(data); renderTelemetry(data);
     renderRoutes(data);
     renderRouteDetail(data);
     renderProbes(data);
@@ -1885,7 +1900,7 @@
     byId("access-heading").textContent = "Operator session";
     byId("access-heading").nextElementSibling.textContent = "Signed in to the local operator console.";
     signoutButton.disabled = false;
-    void loadStatus();
+    void loadStatus(); window.setInterval(() => { if (!document.hidden) void loadStatus(); }, 5000);
     if (document.body.hasAttribute("data-first-endpoint")) setupFirstEndpoint();
     window.addEventListener("pageshow", (event) => {
       if (event.persisted) window.location.reload();

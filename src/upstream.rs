@@ -325,6 +325,7 @@ pub(super) async fn forward_validated(
                 return Err(last_failure.map_or_else(
                     || {
                         runtime.rejects.fetch_add(1, Ordering::Relaxed);
+                        crate::audit::rejection("no_serving_capacity");
                         json_error(
                             StatusCode::SERVICE_UNAVAILABLE,
                             "no_serving_capacity",

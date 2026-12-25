@@ -75,6 +75,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{info, warn};
 
 mod backend_telemetry;
+mod otel;
+mod realtime_telemetry;
 mod state;
 use state::*;
 
@@ -758,15 +760,20 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     if args.first().is_some_and(|arg| arg == "hindsight") {
         return hindsight::run(&args[1..]).await;
     }
-    tracing_subscriber::fmt()
-        .json()
-        .event_format(audit_sink::formatter())
-        .with_writer(audit_sink::Sink::start(std::io::stdout())?)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "soulsteads_router=info".into()),
-        )
-        .init();
+    {
+        use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "soulsteads_router=info".into());
+        let fmt_layer = tracing_subscriber::fmt::layer()
+            .json()
+            .event_format(audit_sink::formatter())
+            .with_writer(audit_sink::Sink::start(std::io::stdout())?);
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(fmt_layer)
+            .with(otel::layer())
+            .init();
+    }
     if args.first().is_some_and(|arg| arg == "codex") {
         return codex_auth::run(&args[1..]).await;
     }

@@ -113,6 +113,11 @@ input, select, textarea { color: var(--text); background: var(--surface); border
       <p id="first-endpoint-status" class="section-note" role="status" tabindex="-1"></p>
     </section>
 
+    <section class="panel route-detail" aria-labelledby="telemetry-heading">
+      <h2 id="telemetry-heading">Live request telemetry</h2>
+      <p class="section-note">Newest lifecycle events first. Repetition events flag the same 8-word output sequence repeating at least 3 times; no prompt or response text is stored.</p>
+      <div id="realtime-telemetry"><p class="empty">No telemetry loaded.</p></div>
+    </section>
     <section id="summary" class="summary-grid" aria-label="Router summary"></section>
 
     <section class="panel routes-panel" aria-labelledby="routes-heading">

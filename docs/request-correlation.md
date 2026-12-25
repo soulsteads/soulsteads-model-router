@@ -27,3 +27,23 @@ python3 tests/stream_deadline_validation.py
 ```
 
 This script checks unique server IDs, replacement of spoofed IDs, rejection correlation, route/stream-error correlation, and primary transport failure followed by fallback success under the same ID against isolated HTTP fixtures. It is a local fixture check, not evidence of production deployment or remote behavior.
+
+## Real-time telemetry and OpenTelemetry
+
+Operator `/status` includes `realtime_telemetry`: a bounded in-memory ring
+buffer (500 events, newest first in the payload) of request lifecycle stages —
+route selected, attempt started/finished, first output, headers, rejected
+(including `no_serving_capacity`), repetition detected, and terminal — with
+request ID, alias/route, endpoint, and elapsed milliseconds. No prompt or
+response text is stored. Repetition detection hashes normalized 8-word output
+sequences in memory and flags a sequence repeated at least 3 times, which
+helps diagnose models that loop until they occupy route capacity.
+
+The dashboard shows these events in **Live request telemetry** and refreshes
+status every 5 seconds while signed in and visible.
+
+For OpenTelemetry, build with the optional `otel` feature and set
+`OTEL_EXPORTER_OTLP_ENDPOINT` to an OTLP/gRPC collector (for example
+`http://127.0.0.1:4317`). Existing `tracing` request spans/events are then
+exported as `soulsteads-router` traces alongside the JSON audit log. Without
+the feature or endpoint, no exporter runs.

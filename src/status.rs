@@ -669,7 +669,7 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
         "lease_ttl_seconds": lease_ttl, "traffic_window_seconds": 300,
         "requests_total": runtime.requests.load(Ordering::Relaxed),
         "rejects_total": runtime.rejects.load(Ordering::Relaxed),
-        "upstream_errors_total": runtime.upstream_errors.load(Ordering::Relaxed)})
+        "upstream_errors_total": runtime.upstream_errors.load(Ordering::Relaxed), "realtime_telemetry": crate::realtime_telemetry::snapshot(100)})
 }
 
 // Display allowlist: the audit identity projection includes private matcher literals.

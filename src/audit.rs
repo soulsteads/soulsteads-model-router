@@ -1,7 +1,7 @@
 use crate::{Runtime, audit_identity, audit_sink};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -208,6 +208,9 @@ pub(crate) struct RequestAudit {
     requested_alias: Option<String>,
     policy_reason: Option<&'static str>,
     selected: Option<RouteSelection>,
+    text_tail: Vec<String>,
+    shingles: HashMap<u64, u16>,
+    repetition_reported: bool,
 }
 
 struct RouteSelection {
@@ -334,12 +337,22 @@ pub(crate) fn context(
         requested_alias: None,
         policy_reason: None,
         selected: None,
+        text_tail: Vec::new(),
+        shingles: HashMap::new(),
+        repetition_reported: false,
     }))
 }
 fn current(update: impl FnOnce(&mut RequestAudit)) {
     if let Some(context) = request_context() {
         update(&mut context.lock().unwrap_or_else(|error| error.into_inner()));
     }
+}
+fn telemetry(request: &RequestAudit, stage: &'static str, detail: impl Into<String>) {
+    crate::realtime_telemetry::record(
+        request.request_id.as_deref(), stage, request.endpoint, &request.route,
+        request.selected.as_ref().map(|s| s.alias.as_str()).or(request.requested_alias.as_deref()),
+        request.started.elapsed().as_millis() as u64, detail,
+    );
 }
 pub(crate) fn bind(runtime: &Arc<Runtime>) {
     current(|request| {
@@ -364,6 +377,9 @@ pub(crate) fn category(class: &str) {
     });
 }
 
+pub(crate) fn rejection(reason: &'static str) {
+    current(|request| telemetry(request, "rejected", reason));
+}
 pub(crate) fn requested_alias(alias: &str) {
     current(|request| request.requested_alias = Some(label(alias).to_owned()));
 }
@@ -383,6 +399,7 @@ pub(crate) fn route_selection(alias: &str, selected: &crate::routing::SelectedRo
             status_at_attempt: None,
             prior_attempt: (request.attempts > 0).then_some(request.last_attempt_outcome),
         });
+        telemetry(request, "route_selected", selected.reason);
     });
 }
 
@@ -441,6 +458,7 @@ impl<'runtime> Attempt<'runtime> {
                 route_status,
                 "upstream attempt started"
             );
+            telemetry(&request, "attempt_started", format!("attempt {}", request.attempts));
             request.attempts
         } else {
             0
@@ -486,6 +504,7 @@ impl<'runtime> Attempt<'runtime> {
                 http_status,
                 "upstream attempt finished"
             );
+            telemetry(&request, "attempt_finished", outcome);
         }
     }
 }
@@ -494,8 +513,37 @@ impl Drop for Attempt<'_> {
         self.finish("cancelled", None);
     }
 }
+fn output_text(value: &Value) -> Option<&str> {
+    if let Some(text) = value.get("delta").and_then(Value::as_str) { return Some(text); }
+    value.get("choices")?.as_array()?.iter().find_map(|choice| {
+        let delta = choice.get("delta")?;
+        delta.get("content").and_then(Value::as_str)
+            .or_else(|| delta.get("reasoning_content").and_then(Value::as_str))
+            .or_else(|| delta.get("reasoning").and_then(Value::as_str))
+    })
+}
 pub(crate) fn observe(value: &Value, output_kind: Option<&'static str>) {
     current(|request| {
+        if let Some(text) = output_text(value) {
+            for word in text.split_whitespace() {
+                let word = word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+                if word.is_empty() { continue; }
+                request.text_tail.push(word);
+                if request.text_tail.len() > 8 { request.text_tail.remove(0); }
+                if request.text_tail.len() == 8 {
+                    use std::hash::{Hash, Hasher};
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    request.text_tail.hash(&mut hasher);
+                    let count = request.shingles.entry(hasher.finish()).or_insert(0);
+                    *count = count.saturating_add(1);
+                    if *count >= 3 && !request.repetition_reported {
+                        request.repetition_reported = true;
+                        telemetry(request, "repetition_detected", "same 8-word sequence repeated at least 3 times");
+                    }
+                }
+            }
+            if request.shingles.len() > 4096 { request.shingles.clear(); }
+        }
         request.usage.merge(Usage::read(value));
         request.reported_model |= value.get("model").is_some()
             || (request.endpoint == "responses"
@@ -512,6 +560,7 @@ pub(crate) fn observe(value: &Value, output_kind: Option<&'static str>) {
                 output_kind = kind,
                 "request first output"
             );
+            telemetry(request, "first_output", kind);
         }
     });
 }
@@ -609,6 +658,7 @@ pub(crate) fn meaningful(value: &Value, responses: bool) -> Option<&'static str>
 }
 pub(crate) fn headers(context: &Context, elapsed: u64) {
     let request = context.lock().unwrap_or_else(|error| error.into_inner());
+    telemetry(&request, "headers", format!("{elapsed} ms to headers"));
     if request.endpoint != "other"
         && let Some(runtime) = &request.runtime
     {
@@ -700,6 +750,7 @@ pub(crate) fn terminal(context: &Context, status: u16, message: &'static str) {
                 }
             });
     }
+    telemetry(&request, "terminal", outcome);
     tracing::info!(message,status,elapsed_ms=elapsed,outcome,attempts=request.attempts,failed_attempts=request.failed_attempts,last_attempt_outcome=request.last_attempt_outcome,last_attempt_status=request.last_attempt_status,retries=request.attempts.saturating_sub(1),route=%request.route,class=%request.class,build_source_sha256=audit_identity::BUILD,policy_sha256=request.runtime.as_ref().map(|runtime|runtime.policy_digest.as_str()),policy_generation=request.runtime.as_ref().map(|runtime|runtime.policy_generation),first_output_ms=request.first_output,input_tokens=request.usage.input,output_tokens=request.usage.output,total_tokens=request.usage.total,backend_outcome=request.backend);
 }
 
