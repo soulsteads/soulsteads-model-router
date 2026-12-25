@@ -119,6 +119,18 @@ input, select, textarea { color: var(--text); background: var(--surface); border
       <p class="section-note">Newest lifecycle events first. Repetition events flag the same 8-word output sequence repeating at least 3 times; no prompt or response text is stored.</p>
       <div id="realtime-telemetry"><p class="empty">No telemetry loaded.</p></div>
     </section>
+    <section class="panel" aria-labelledby="advanced-heading">
+      <h2 id="advanced-heading">Advanced configuration</h2>
+      <p class="section-note">Current runtime values are shown below. Edit the fields to generate the environment settings to apply on restart; nothing changes live.</p>
+      <div id="advanced-current"><p class="empty">No advanced settings loaded.</p></div>
+      <form id="advanced-form">
+        <label>Capacity queue wait (ms) <input id="advanced-queue-wait" type="number" min="0" max="120000" step="500" value="3000"></label>
+        <label>OpenTelemetry OTLP endpoint <input id="advanced-otel" type="url" placeholder="http://127.0.0.1:4317"></label>
+        <label>Repetition guard <select id="advanced-repetition"><option value="detect">Detect only (current)</option><option value="cooldown">Detect + cooldown (planned)</option></select></label>
+        <button type="submit">Generate restart settings</button>
+      </form>
+      <pre id="advanced-output" aria-live="polite"></pre>
+    </section>
     <section id="summary" class="summary-grid" aria-label="Router summary"></section>
 
     <section class="panel routes-panel" aria-labelledby="routes-heading">

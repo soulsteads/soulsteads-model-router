@@ -669,7 +669,12 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
         "lease_ttl_seconds": lease_ttl, "traffic_window_seconds": 300,
         "requests_total": runtime.requests.load(Ordering::Relaxed),
         "rejects_total": runtime.rejects.load(Ordering::Relaxed),
-        "upstream_errors_total": runtime.upstream_errors.load(Ordering::Relaxed), "realtime_telemetry": crate::realtime_telemetry::snapshot(100)})
+        "upstream_errors_total": runtime.upstream_errors.load(Ordering::Relaxed), "realtime_telemetry": crate::realtime_telemetry::snapshot(100),
+        "advanced": {
+            "queue_wait_ms": std::env::var("SOULSTEADS_QUEUE_WAIT_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(3000),
+            "otel_endpoint_configured": std::env::var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_some(),
+            "otel_feature": cfg!(feature = "otel")
+        }})
 }
 
 // Display allowlist: the audit identity projection includes private matcher literals.

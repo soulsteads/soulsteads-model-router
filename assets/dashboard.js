@@ -1675,7 +1675,7 @@
   }
 
   function render(data) {
-    renderSummary(data); renderTelemetry(data);
+    renderSummary(data); renderTelemetry(data); renderAdvanced(data);
     renderRoutes(data);
     renderRouteDetail(data);
     renderProbes(data);
@@ -1920,3 +1920,24 @@
     });
   }
 })();
+
+
+function renderAdvanced(data) {
+  const target = byId("advanced-current");
+  if (!target) return;
+  const a = data.advanced || {};
+  target.innerHTML = `<p>Queue wait: <strong>${number(a.queue_wait_ms)} ms</strong> · OpenTelemetry feature: <strong>${a.otel_feature ? "built in" : "not built in (rebuild with --features otel)"}</strong> · OTLP endpoint: <strong>${a.otel_endpoint_configured ? "configured" : "not configured"}</strong></p>`;
+  const queue = byId("advanced-queue-wait");
+  if (queue && document.activeElement !== queue) queue.value = a.queue_wait_ms ?? 3000;
+}
+document.addEventListener("DOMContentLoaded", () => {
+  byId("advanced-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const queue = byId("advanced-queue-wait").value;
+    const otel = byId("advanced-otel").value.trim();
+    const lines = [`SOULSTEADS_QUEUE_WAIT_MS=${queue}`];
+    if (otel) lines.push(`OTEL_EXPORTER_OTLP_ENDPOINT=${otel}`);
+    lines.push("", "# Apply on restart. OpenTelemetry also requires a build with --features otel.");
+    byId("advanced-output").textContent = lines.join("\n");
+  });
+});
