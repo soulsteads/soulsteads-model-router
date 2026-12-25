@@ -133,8 +133,8 @@ input, select, textarea { color: var(--text); background: var(--surface); border
     </section>
     <section class="panel" aria-labelledby="routing-builder-heading">
       <h2 id="routing-builder-heading">Visual alias routing</h2>
-      <p class="section-note">Build a dynamic alias such as <code>qwenauto</code> routing to <code>qwen38flash</code> and <code>qwen4</code>. Choose routes, set priority (lower wins), mark fallback-only routes, then generate the policy YAML to apply through reload. Nothing changes live.</p>
-      <label>Alias name <input id="routing-alias" value="qwenauto"></label>
+      <p class="section-note">Build a dynamic alias routing to multiple routes. Choose routes, set priority (lower wins), mark fallback-only routes, then generate the policy YAML to apply through reload. Nothing changes live.</p>
+      <label>Alias name <input id="routing-alias" placeholder="my-alias"></label>
       <label>Context limit <input id="routing-context" type="number" min="1024" step="1024" value="32768"></label>
       <div id="routing-builder"><p class="empty">No routes loaded.</p></div>
       <button id="routing-generate" type="button">Generate routing YAML</button>

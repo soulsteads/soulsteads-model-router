@@ -1960,7 +1960,8 @@ function renderRoutingBuilder(data) {
 }
 document.addEventListener("DOMContentLoaded", () => {
   byId("routing-generate")?.addEventListener("click", () => {
-    const alias = byId("routing-alias").value.trim() || "qwenauto";
+    const alias = byId("routing-alias").value.trim();
+    if (!alias) { byId("routing-output").textContent = "Enter an alias name."; return; }
     const context = byId("routing-context").value || "32768";
     const rows = [...document.querySelectorAll(".routing-row")]
       .filter((row) => row.querySelector(".routing-enabled").checked)
@@ -1976,7 +1977,7 @@ document.addEventListener("DOMContentLoaded", () => {
       lines.push(`      - route: ${row.route}`, `        priority: ${row.priority}`);
       if (row.fallback) lines.push(`        fallback_only: true`);
     }
-    lines.push("", "# Merge into policy YAML, then reload. Example: qwenauto -> qwen38flash (priority 10), qwen4 (priority 20, fallback_only).");
+    lines.push("", "# Merge into policy YAML, then reload.");
     byId("routing-output").textContent = lines.join("\n");
   });
 });
