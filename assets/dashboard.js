@@ -1675,7 +1675,7 @@
   }
 
   function render(data) {
-    renderSummary(data); renderTelemetry(data); renderAdvanced(data);
+    renderSummary(data); renderTelemetry(data); renderAdvanced(data); renderRoutingBuilder(data);
     renderRoutes(data);
     renderRouteDetail(data);
     renderProbes(data);
@@ -1941,3 +1941,43 @@ document.addEventListener("DOMContentLoaded", () => {
     byId("advanced-output").textContent = lines.join("\n");
   });
 });
+
+
+let routingBuilderRoutes = [];
+function renderRoutingBuilder(data) {
+  const target = byId("routing-builder");
+  if (!target || target.dataset.loaded) return;
+  const routes = Object.keys(data.routes || {}).sort();
+  if (!routes.length) return;
+  target.dataset.loaded = "1";
+  routingBuilderRoutes = routes;
+  target.innerHTML = routes.map((route) => `
+    <div class="routing-row" data-route="${escapeHtml(route)}">
+      <label><input type="checkbox" class="routing-enabled"> <strong>${escapeHtml(route)}</strong></label>
+      <label>Priority <input type="number" class="routing-priority" min="0" max="100" value="10"></label>
+      <label><input type="checkbox" class="routing-fallback"> Fallback only</label>
+    </div>`).join("");
+}
+document.addEventListener("DOMContentLoaded", () => {
+  byId("routing-generate")?.addEventListener("click", () => {
+    const alias = byId("routing-alias").value.trim() || "qwenauto";
+    const context = byId("routing-context").value || "32768";
+    const rows = [...document.querySelectorAll(".routing-row")]
+      .filter((row) => row.querySelector(".routing-enabled").checked)
+      .map((row) => ({
+        route: row.dataset.route,
+        priority: Number(row.querySelector(".routing-priority").value || 10),
+        fallback: row.querySelector(".routing-fallback").checked,
+      }))
+      .sort((a, b) => a.priority - b.priority);
+    if (!rows.length) { byId("routing-output").textContent = "Select at least one route."; return; }
+    const lines = [`aliases:`, `  ${alias}:`, `    context_limit: ${context}`, `    routes:`];
+    for (const row of rows) {
+      lines.push(`      - route: ${row.route}`, `        priority: ${row.priority}`);
+      if (row.fallback) lines.push(`        fallback_only: true`);
+    }
+    lines.push("", "# Merge into policy YAML, then reload. Example: qwenauto -> qwen38flash (priority 10), qwen4 (priority 20, fallback_only).");
+    byId("routing-output").textContent = lines.join("\n");
+  });
+});
+function escapeHtml(value) { const d = document.createElement("div"); d.textContent = value; return d.innerHTML; }
