@@ -540,6 +540,9 @@ pub(crate) fn observe(value: &Value, output_kind: Option<&'static str>) {
                         request.repetition_reported = true;
                         telemetry(request, "repetition_detected", "same 8-word sequence repeated at least 3 times");
                     }
+                    if crate::realtime_telemetry::observe_shingle(request.request_id.as_deref(), hasher.finish()) {
+                        telemetry(request, "agent_loop_detected", "same output sequence in at least 3 requests within 5 minutes");
+                    }
                 }
             }
             if request.shingles.len() > 4096 { request.shingles.clear(); }

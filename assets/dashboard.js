@@ -150,11 +150,11 @@
     if (!telemetry || !Array.isArray(telemetry.events) || !telemetry.events.length) {
       node.append(element("p", "No request lifecycle events yet.", "empty")); return;
     }
-    node.append(element("p", `Repetition detected: ${number(telemetry.repetition_detected_total)} · retained events: ${number(telemetry.retained)}`, "section-note"));
+    node.append(element("p", `Repetition detected: ${number(telemetry.repetition_detected_total)} · Agent loops: ${number(telemetry.agent_loop_detected_total)} · retained events: ${number(telemetry.retained)}`, "section-note"));
     const list = element("ol");
     for (const event of telemetry.events.slice(0, 30)) {
       const item = element("li", `${event.stage} · ${event.alias || event.route || "unselected"} · ${event.elapsed_ms} ms · ${event.detail || ""} · ${event.request_id ? event.request_id.slice(0, 8) : ""}`);
-      if (event.stage === "repetition_detected" || event.stage === "rejected") item.style.fontWeight = "700";
+      if (event.stage === "repetition_detected" || event.stage === "agent_loop_detected" || event.stage === "rejected") item.style.fontWeight = "700";
       list.append(item);
     }
     node.append(list);
@@ -1820,6 +1820,19 @@
           result.healthy ? "Server is healthy but advertises no models." : "Server did not answer health/model checks. It may be offline.";
       } catch (error) { message.textContent = error.message || "Could not check live models."; }
       finally { discover.disabled = false; }
+    });
+    probe.addEventListener("click", async () => {
+      probe.disabled = true; message.textContent = "Probing text, tools, structured output, and streaming…";
+      try {
+        const response = await fetch(`${path}/discover`, { ...options, method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ base_url: urlInput.value.trim(), model: modelSelect.value || null, probe: true }) });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Probe failed");
+        const c = result.capabilities;
+        message.textContent = c ? `Capabilities for ${c.model}: text ${c.text ? "yes" : "no"}, tools ${c.tools ? "yes" : "no"}, structured output ${c.structured_output ? "yes" : "no"}, streaming ${c.streaming ? "yes" : "no"} (${c.latency_ms} ms).`
+          : "No live model to probe. Check live models first.";
+      } catch (error) { message.textContent = error.message || "Could not probe capabilities."; }
+      finally { probe.disabled = false; }
     });
     endpointForm.addEventListener("submit", async (event) => {
       event.preventDefault();

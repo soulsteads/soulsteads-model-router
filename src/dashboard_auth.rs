@@ -506,7 +506,7 @@ async fn save_first_endpoint(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DiscoverEndpoint { base_url: String }
+struct DiscoverEndpoint { base_url: String, #[serde(default)] model: Option<String>, #[serde(default)] probe: bool }
 
 async fn discover_endpoint(State(console): State<Shared>, headers: HeaderMap, Json(input): Json<DiscoverEndpoint>) -> Response {
     if !console.first_endpoint { return problem(StatusCode::NOT_FOUND, "Endpoint setup is disabled."); }
@@ -527,8 +527,45 @@ async fn discover_endpoint(State(console): State<Shared>, headers: HeaderMap, Js
         },
         _ => Vec::new(),
     };
-    Json(json!({"healthy": healthy, "live": healthy && !models.is_empty(), "models": models})).into_response()
+    let capabilities = if input.probe {
+        let model = input.model.clone().or_else(|| models.first().and_then(|m| m.get("id")).and_then(|v| v.as_str()).map(str::to_owned));
+        match model {
+            Some(model) if models.iter().any(|m| m.get("id").and_then(|v| v.as_str()) == Some(model.as_str())) => {
+                Some(probe_capabilities(&client, &input.base_url, &model).await)
+            }
+            _ => None,
+        }
+    } else { None };
+    Json(json!({"healthy": healthy, "live": healthy && !models.is_empty(), "models": models, "capabilities": capabilities})).into_response()
 }
+
+async fn probe_capabilities(client: &reqwest::Client, base_url: &str, model: &str) -> serde_json::Value {
+    async fn post(client: &reqwest::Client, url: String, body: serde_json::Value) -> Option<serde_json::Value> {
+        let response = client.post(url).json(&body).send().await.ok()?;
+        if !response.status().is_success() { return None; }
+        response.json::<serde_json::Value>().await.ok()
+    }
+    let url = format!("{base_url}/chat/completions");
+    let started = Instant::now();
+    let text = post(client, url.clone(), json!({"model":model,"messages":[{"role":"user","content":"Reply with OK"}],"max_tokens":4,"temperature":0})).await;
+    let text_ok = text.as_ref().is_some_and(|v| v.get("choices").and_then(|c| c.as_array()).is_some_and(|c| !c.is_empty()));
+    let tools = post(client, url.clone(), json!({"model":model,"messages":[{"role":"user","content":"Call ping"}],"max_tokens":64,"temperature":0,
+        "tools":[{"type":"function","function":{"name":"ping","description":"Ping","parameters":{"type":"object","properties":{}}}}],
+        "tool_choice":"required"})).await;
+    let tools_ok = tools.as_ref().is_some_and(|v| v.pointer("/choices/0/message/tool_calls").and_then(|c| c.as_array()).is_some_and(|c| !c.is_empty()));
+    let structured = post(client, url.clone(), json!({"model":model,"messages":[{"role":"user","content":"Return {\"ok\":true}"}],"max_tokens":32,"temperature":0,
+        "response_format":{"type":"json_schema","json_schema":{"name":"ok","strict":true,"schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}})).await;
+    let structured_ok = structured.as_ref()
+        .and_then(|v| v.pointer("/choices/0/message/content")).and_then(|c| c.as_str())
+        .is_some_and(|c| serde_json::from_str::<serde_json::Value>(c).is_ok());
+    let streaming_ok = match client.post(url).json(&json!({"model":model,"messages":[{"role":"user","content":"Reply with OK"}],"max_tokens":4,"temperature":0,"stream":true})).send().await {
+        Ok(response) if response.status().is_success() => response.text().await.map(|t| t.contains("data:")).unwrap_or(false),
+        _ => false,
+    };
+    json!({"model":model,"text":text_ok,"tools":tools_ok,"structured_output":structured_ok,"streaming":streaming_ok,
+        "latency_ms":started.elapsed().as_millis() as u64})
+}
+
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

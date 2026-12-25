@@ -2,7 +2,7 @@
 //! Events carry correlation and timing metadata only: never prompt/response text.
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Mutex, OnceLock},
     time::Instant,
 };
@@ -27,6 +27,8 @@ struct Store {
     seq: u64,
     events: VecDeque<Event>,
     repetition_detected: u64,
+    agent_loop_detected: u64,
+    shingle_requests: HashMap<u64, Vec<(Instant, String)>>,
 }
 
 fn store() -> &'static Mutex<Store> {
@@ -90,6 +92,7 @@ pub(crate) fn snapshot(limit: usize) -> Value {
         "capacity": CAPACITY,
         "retained": store.events.len(),
         "repetition_detected_total": store.repetition_detected,
+        "agent_loop_detected_total": store.agent_loop_detected,
         "events": events,
     })
 }
@@ -105,4 +108,32 @@ mod tests {
         assert_eq!(value["events"][0]["stage"], "admission");
         assert_eq!(value["capacity"], CAPACITY);
     }
+}
+
+
+/// Cross-request loop signal: same output sequence appearing in at least
+/// three distinct requests within five minutes. Hashes only, no text stored.
+pub(crate) fn observe_shingle(request_id: Option<&str>, shingle: u64) -> bool {
+    let Some(request_id) = request_id else { return false };
+    let mut store = store().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let entries = store.shingle_requests.entry(shingle).or_default();
+    entries.retain(|(at, _)| now.duration_since(*at).as_secs() <= 300);
+    if !entries.iter().any(|(_, id)| id == request_id) {
+        entries.push((now, request_id.to_owned()));
+    }
+    let distinct: HashSet<&str> = entries.iter().map(|(_, id)| id.as_str()).collect();
+    let detected = distinct.len() >= 3;
+    if detected { entries.clear(); }
+    let _ = entries;
+    if detected {
+        store.agent_loop_detected = store.agent_loop_detected.saturating_add(1);
+    }
+    if store.shingle_requests.len() > 8192 {
+        store.shingle_requests.retain(|_, entries| {
+            entries.retain(|(at, _)| now.duration_since(*at).as_secs() <= 300);
+            !entries.is_empty()
+        });
+    }
+    detected
 }
