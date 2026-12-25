@@ -1956,7 +1956,7 @@ function renderRoutingBuilder(data) {
   routingBuilderRoutes = routes;
   target.innerHTML = routes.map((route) => `
     <div class="routing-row" data-route="${escapeHtml(route)}">
-      <label><input type="checkbox" class="routing-enabled"> <strong>${escapeHtml(route)}</strong></label>
+      <label><input type="checkbox" class="routing-enabled"> <strong>${escapeHtml(route)}</strong> (${number(data.routes[route]?.free_lanes)} / ${number(data.routes[route]?.lanes)} lanes free)</label>
       <label>Priority <input type="number" class="routing-priority" min="0" max="100" value="10"></label>
       <label><input type="checkbox" class="routing-fallback"> Fallback only</label>
     </div>`).join("");

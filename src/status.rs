@@ -578,7 +578,7 @@ pub(super) fn status_payload(runtime: &Runtime) -> Value {
             "quarantined": runtime.local_capacity_quarantine.count(
                 physical_route_index(&runtime.policy, idx).unwrap_or(idx)
             ),
-            "limit": cfg.safe_concurrency, "attempts_total": attempts[idx],
+            "limit": cfg.safe_concurrency, "lanes": cfg.safe_concurrency, "free_lanes": runtime.semaphores[idx].available_permits(), "attempts_total": attempts[idx],
             "attempts_5m": recent[idx],
             "traffic_percent_total": percent(attempts[idx], total),
             "traffic_percent_5m": percent(recent[idx], recent_total),

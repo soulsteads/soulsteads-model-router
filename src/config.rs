@@ -1436,8 +1436,13 @@ pub(crate) fn read(path: &Path) -> Result<Config, String> {
 pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
     if config.auto_alias.enabled && !config.aliases.contains_key(&config.auto_alias.name) {
         let context = config.auto_alias.context_limit;
-        let routes: Vec<AliasRoute> = config.routes.iter()
+        let mut fitting: Vec<_> = config.routes.iter()
             .filter(|route| route.enabled && route.context_limit >= context)
+            .collect();
+        // Prefer endpoints with more concurrent lanes; live occupancy ranking
+        // in route selection then balances within that order.
+        fitting.sort_by_key(|route| std::cmp::Reverse(route.safe_concurrency));
+        let routes: Vec<AliasRoute> = fitting.into_iter()
             .enumerate()
             .map(|(i, route)| AliasRoute { route: route.name.clone(), priority: (i as u32 + 1) * 10, fallback_only: i > 0, enabled: true })
             .collect();
