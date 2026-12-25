@@ -1447,6 +1447,8 @@ pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
         // Prefer endpoints with more concurrent lanes; live occupancy ranking
         // in route selection then balances within that order.
         fitting.sort_by_key(|route| std::cmp::Reverse(route.safe_concurrency));
+        // An alias may only stream when every one of its routes can.
+        let streaming = fitting.iter().all(|route| route.streaming);
         let routes: Vec<AliasRoute> = fitting.into_iter()
             .enumerate()
             .map(|(i, route)| AliasRoute { route: route.name.clone(), priority: (i as u32 + 1) * 10, fallback_only: i > 0, enabled: true })
@@ -1454,7 +1456,7 @@ pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
         if routes.is_empty() { return Err("auto_alias enabled but no route fits its context_limit".into()); }
         config.aliases.insert(config.auto_alias.name.clone(), Alias {
             passthrough_route: None, context_limit: context, tokenizer: None,
-            endpoint: Endpoint::default(), routes, capabilities: vec!["text".into()], streaming: true,
+            endpoint: Endpoint::default(), routes, capabilities: vec!["text".into()], streaming,
         });
     }
     validate_provider_identity(&config)?;
@@ -2152,5 +2154,35 @@ mod listener_tests {
         }
         config.listener_mode = ListenerMode::Tailnet;
         assert!(validate_listener(&config).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod auto_alias_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn auto_alias_leaves_out_embedding_routes() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = root.path().join("router");
+        crate::first_endpoint::init(&state).unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state.join("config.yaml")).unwrap()).unwrap();
+        let route = |name: &str, kind: &str, capability: &str| {
+            serde_json::json!({"name":name, "kind":kind, "base_url":"http://127.0.0.1:8000/v1",
+                "model":name, "safe_concurrency":1, "context_limit":32768,
+                "adapter_version":"test", "capabilities":[capability], "streaming":false, "enabled":true})
+        };
+        value["routes"] = serde_json::json!([
+            route("chat", "local", "text"),
+            route("vectors", "embedding", "text")
+        ]);
+        value["auto_alias"] = serde_json::json!({"enabled": true});
+        let policy = load_parsed(serde_json::from_value(value).unwrap()).unwrap();
+        let routes: Vec<_> = policy.config.aliases["auto"].routes.iter().map(|r| r.route.as_str()).collect();
+        assert_eq!(routes, ["chat"]);
+        assert!(!policy.config.aliases["auto"].streaming);
     }
 }

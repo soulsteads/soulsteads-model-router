@@ -2529,6 +2529,20 @@ impl io::Write for LogBuffer {
 }
 
 #[tokio::test]
+async fn full_route_is_queued_until_a_lane_frees() {
+    let reply = json!({"model":"fixture","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]});
+    let routes = vec![mock_route(reply).await];
+    let (_dir, runtime, headers) = fixture(&routes, "chat");
+    let lanes = runtime.semaphores[0].available_permits() as u32;
+    let held = runtime.semaphores[0].clone().try_acquire_many_owned(lanes).unwrap();
+    let request = tokio::spawn(invoke(runtime.clone(), headers, "chat", json!({})));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!request.is_finished(), "a full route should queue, not reject");
+    drop(held);
+    assert_eq!(request.await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn missing_capability_logs_exact_safe_enums_with_request_id() {
     let routes = vec![mock_route(json!({})).await];
     let (_dir, runtime, _headers) = fixture(&routes, "chat");

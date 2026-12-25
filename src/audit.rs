@@ -1,7 +1,7 @@
 use crate::{Runtime, audit_identity, audit_sink};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -211,6 +211,7 @@ pub(crate) struct RequestAudit {
     text_tail: Vec<String>,
     shingles: HashMap<u64, u16>,
     repetition_reported: bool,
+    loop_shingles: HashSet<u64>,
 }
 
 struct RouteSelection {
@@ -342,6 +343,7 @@ pub(crate) fn context(
         text_tail: Vec::new(),
         shingles: HashMap::new(),
         repetition_reported: false,
+        loop_shingles: HashSet::new(),
     }))
 }
 fn current(update: impl FnOnce(&mut RequestAudit)) {
@@ -515,6 +517,10 @@ impl Drop for Attempt<'_> {
         self.finish("cancelled", None);
     }
 }
+/// Distinct shared 8-word windows (about 31 consecutive words) before a
+/// request counts as looping, so a stock opening line does not.
+const LOOP_SHINGLES: usize = 24;
+
 fn output_text(value: &Value) -> Option<&str> {
     if let Some(text) = value.get("delta").and_then(Value::as_str) { return Some(text); }
     value.get("choices")?.as_array()?.iter().find_map(|choice| {
@@ -542,8 +548,13 @@ pub(crate) fn observe(value: &Value, output_kind: Option<&'static str>) {
                         request.repetition_reported = true;
                         telemetry(request, "repetition_detected", "same 8-word sequence repeated at least 3 times");
                     }
-                    if crate::realtime_telemetry::observe_shingle(request.request_id.as_deref(), hasher.finish()) {
-                        telemetry(request, "agent_loop_detected", "same output sequence in at least 3 requests within 5 minutes");
+                    let shingle = hasher.finish();
+                    if request.loop_shingles.len() < LOOP_SHINGLES
+                        && crate::realtime_telemetry::observe_shingle(request.request_id.as_deref(), shingle)
+                        && request.loop_shingles.insert(shingle)
+                        && request.loop_shingles.len() == LOOP_SHINGLES
+                    {
+                        telemetry(request, "agent_loop_detected", "long output passage shared by at least 3 requests within 5 minutes");
                     }
                 }
             }

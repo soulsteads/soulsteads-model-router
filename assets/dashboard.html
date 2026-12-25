@@ -168,7 +168,7 @@ input, select, textarea { color: var(--text); background: var(--surface); border
     </section>
     <section class="panel" aria-labelledby="routing-yaml-heading">
       <h2 id="routing-yaml-heading">Stored routing definitions (YAML)</h2>
-      <p class="section-note">Manually edit and store routing definitions. Allowed top-level keys: <code>aliases</code>, <code>routing_policies</code>, <code>auto_alias</code>. Saved definitions persist on the Router host; merge/reload to apply.</p>
+      <p class="section-note">Manually edit and store routing definitions. Allowed top-level keys: <code>aliases</code>, <code>routing_policies</code>, <code>auto_alias</code>. Saving keeps a draft on the Router host. Router does not read it: copy the definitions into <code>config.yaml</code>, then reload.</p>
       <textarea id="routing-yaml" rows="16" spellcheck="false" placeholder="auto_alias:&#10;  enabled: true&#10;  name: auto&#10;  context_limit: 32768"></textarea>
       <button id="routing-yaml-load" type="button">Load stored YAML</button>
       <button id="routing-yaml-save" type="button">Save YAML</button>

@@ -2073,7 +2073,7 @@ document.addEventListener("DOMContentLoaded", () => {
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Save failed");
-      status.textContent = "Saved. Merge/reload to apply.";
+      status.textContent = "Draft saved. Copy it into config.yaml and reload to apply.";
     } catch (error) { status.textContent = error.message; }
   });
 });

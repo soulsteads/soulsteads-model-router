@@ -2,7 +2,7 @@
 //! Events carry correlation and timing metadata only: never prompt/response text.
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     sync::{Mutex, OnceLock},
     time::Instant,
 };
@@ -49,6 +49,9 @@ pub(crate) fn record(
     store.seq = store.seq.saturating_add(1);
     if stage == "repetition_detected" {
         store.repetition_detected = store.repetition_detected.saturating_add(1);
+    }
+    if stage == "agent_loop_detected" {
+        store.agent_loop_detected = store.agent_loop_detected.saturating_add(1);
     }
     let seq = store.seq;
     store.events.push_back(Event {
@@ -108,6 +111,27 @@ mod tests {
         assert_eq!(value["events"][0]["stage"], "admission");
         assert_eq!(value["capacity"], CAPACITY);
     }
+
+    #[test]
+    fn shingle_is_shared_only_after_three_distinct_requests() {
+        let shingle = 0x5eed_0001;
+        assert!(!observe_shingle(Some("a"), shingle));
+        assert!(!observe_shingle(Some("a"), shingle));
+        assert!(!observe_shingle(Some("b"), shingle));
+        assert!(observe_shingle(Some("c"), shingle));
+    }
+
+    #[test]
+    fn breaker_opens_per_route_and_per_instance() {
+        let breaker = Breaker::default();
+        for _ in 1..breaker_threshold() {
+            assert!(!breaker.record_failure(0));
+        }
+        assert!(breaker.record_failure(0));
+        assert!(breaker.is_open(0));
+        assert!(!breaker.is_open(1));
+        assert!(!Breaker::default().is_open(0));
+    }
 }
 
 
@@ -122,13 +146,11 @@ pub(crate) fn observe_shingle(request_id: Option<&str>, shingle: u64) -> bool {
     if !entries.iter().any(|(_, id)| id == request_id) {
         entries.push((now, request_id.to_owned()));
     }
-    let distinct: HashSet<&str> = entries.iter().map(|(_, id)| id.as_str()).collect();
-    let detected = distinct.len() >= 3;
-    if detected { entries.clear(); }
-    let _ = entries;
-    if detected {
-        store.agent_loop_detected = store.agent_loop_detected.saturating_add(1);
+    // Three distinct request IDs are enough; keep only the newest three.
+    if entries.len() > 3 {
+        entries.remove(0);
     }
+    let shared = entries.len() >= 3;
     if store.shingle_requests.len() > 8192 {
         store.shingle_requests.retain(|_, entries| {
             entries.retain(|(at, _)| now.duration_since(*at).as_secs() <= 300);
@@ -139,7 +161,7 @@ pub(crate) fn observe_shingle(request_id: Option<&str>, shingle: u64) -> bool {
             store.shingle_requests.clear();
         }
     }
-    detected
+    shared
 }
 
 fn breaker_threshold() -> usize {

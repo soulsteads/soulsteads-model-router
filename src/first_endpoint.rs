@@ -460,7 +460,7 @@ fn write_managed(config: &Path, change: impl FnOnce(&mut Vec<FirstEndpoint>) -> 
     Ok(())
 }
 
-fn init(path: &Path) -> io::Result<()> {
+pub(super) fn init(path: &Path) -> io::Result<()> {
     let (root, parent) = trusted_directory(parent(path))?;
     let name = path
         .file_name()
