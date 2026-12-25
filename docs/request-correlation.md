@@ -47,3 +47,9 @@ For OpenTelemetry, build with the optional `otel` feature and set
 `http://127.0.0.1:4317`). Existing `tracing` request spans/events are then
 exported as `soulsteads-router` traces alongside the JSON audit log. Without
 the feature or endpoint, no exporter runs.
+
+Capacity queue: when no compatible route has a free slot, Router waits up to
+`SOULSTEADS_QUEUE_WAIT_MS` (default 3000 ms; 0 disables) before returning
+503 `no_serving_capacity` with `Retry-After`. Retry polling includes
+per-credential fairness jitter so one looping client does not win every freed
+slot. Queued waits appear in realtime telemetry as `queued_for_capacity`.

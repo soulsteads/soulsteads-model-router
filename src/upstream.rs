@@ -276,6 +276,7 @@ pub(super) async fn forward_validated(
 ) -> Result<(usize, Arc<OwnedSemaphorePermit>, ValidatedBody), Response> {
     let expected_choices = request["n"].as_u64().unwrap_or(1);
     let mut tried = Vec::new();
+    let mut queue_started: Option<Instant> = None;
     let mut last_failure: Option<UpstreamFailure> = None;
     let policy = &runtime.policy.config.retry_policy;
     let budget = runtime
@@ -322,6 +323,24 @@ pub(super) async fn forward_validated(
         ) {
             Some(candidate) => candidate,
             None => {
+                // Capacity queue: wait briefly for a slot instead of instant
+                // 503. Fairness jitter spreads retries by credential so one
+                // looping client does not win every freed slot.
+                let wait_ms: u64 = std::env::var("SOULSTEADS_QUEUE_WAIT_MS").ok()
+                    .and_then(|v| v.parse().ok()).unwrap_or(3000);
+                if tried.is_empty() && wait_ms > 0 {
+                    let since = *queue_started.get_or_insert_with(Instant::now);
+                    if since.elapsed() < Duration::from_millis(wait_ms) {
+                        crate::audit::rejection("queued_for_capacity");
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        use std::hash::{Hash, Hasher};
+                        credential.name.hash(&mut hasher);
+                        credential.class.hash(&mut hasher);
+                        let jitter = Duration::from_millis((hasher.finish() % 4) * 100);
+                        tokio::time::sleep(Duration::from_millis(250) + jitter).await;
+                        continue;
+                    }
+                }
                 return Err(last_failure.map_or_else(
                     || {
                         runtime.rejects.fetch_add(1, Ordering::Relaxed);
