@@ -137,3 +137,31 @@ pub(crate) fn observe_shingle(request_id: Option<&str>, shingle: u64) -> bool {
     }
     detected
 }
+
+static BREAKER: std::sync::OnceLock<Mutex<HashMap<String, Vec<Instant>>>> = std::sync::OnceLock::new();
+fn breaker_threshold() -> usize {
+    std::env::var("SOULSTEADS_BREAKER_THRESHOLD").ok().and_then(|v| v.parse().ok()).filter(|v| *v > 0).unwrap_or(3)
+}
+fn breaker() -> &'static Mutex<HashMap<String, Vec<Instant>>> {
+    BREAKER.get_or_init(|| Mutex::new(HashMap::new()))
+}
+/// Fallback-storm guard: 3 failures in 60s opens the breaker for that route.
+pub(crate) fn record_route_failure(route: &str) -> bool {
+    let mut map = breaker().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let entries = map.entry(route.to_owned()).or_default();
+    entries.retain(|at| now.duration_since(*at).as_secs() <= 60);
+    entries.push(now);
+    entries.len() >= breaker_threshold()
+}
+pub(crate) fn route_breaker_open(route: &str) -> bool {
+    let mut map = breaker().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    match map.get_mut(route) {
+        Some(entries) => {
+            entries.retain(|at| now.duration_since(*at).as_secs() <= 60);
+            entries.len() >= breaker_threshold()
+        }
+        None => false,
+    }
+}

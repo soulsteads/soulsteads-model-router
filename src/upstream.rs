@@ -357,6 +357,15 @@ pub(super) async fn forward_validated(
         };
         let idx = selected.idx;
         let candidate = &runtime.policy.routes[idx];
+        if crate::realtime_telemetry::route_breaker_open(&candidate.config.name) {
+            crate::audit::rejection("circuit_breaker_open");
+            tried.push(idx);
+            drop(selected.permit);
+            if last_failure.is_none() {
+                last_failure = Some(UpstreamFailure::Transport);
+            }
+            continue;
+        }
         let Some(timeout) =
             policy.attempt_timeout(candidate.config.timeout_seconds, budget, started)
         else {
@@ -561,6 +570,9 @@ pub(super) async fn forward_validated(
             || matches!(failure, UpstreamFailure::Timeout) && !stream)
         {
             mark_failure(runtime, idx);
+        }
+        if crate::realtime_telemetry::record_route_failure(&candidate.config.name) {
+            crate::audit::rejection("circuit_breaker_opened");
         }
         tried.push(idx);
         drop(permit);

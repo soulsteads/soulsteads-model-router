@@ -1935,7 +1935,7 @@ document.addEventListener("DOMContentLoaded", () => {
     event.preventDefault();
     const queue = byId("advanced-queue-wait").value;
     const otel = byId("advanced-otel").value.trim();
-    const lines = [`SOULSTEADS_QUEUE_WAIT_MS=${queue}`];
+    const lines = [`SOULSTEADS_QUEUE_WAIT_MS=${queue}`, `SOULSTEADS_BREAKER_THRESHOLD=${byId("advanced-breaker").value || 3}`];
     if (byId("advanced-auto-enabled").checked) {
       lines.push("", "auto_alias:", "  enabled: true", `  name: ${byId("advanced-auto-name").value.trim() || "auto"}`, `  context_limit: ${byId("advanced-auto-context").value || 32768}`);
     }
