@@ -143,6 +143,17 @@ input, select, textarea { color: var(--text); background: var(--surface); border
       <button id="routing-generate" type="button">Generate routing YAML</button>
       <pre id="routing-output" aria-live="polite"></pre>
     </section>
+    <section class="panel" aria-labelledby="routing-rules-heading">
+      <h2 id="routing-rules-heading">Custom routing rules</h2>
+      <p class="section-note">Build a routing policy visually: match on keywords, streaming, tools, image, or input size, and send matching requests to a target alias. Shadow mode logs decisions without changing routing.</p>
+      <label>Policy name <input id="rules-policy" placeholder="my-policy"></label>
+      <label>Mode <select id="rules-mode"><option value="active">Active</option><option value="shadow">Shadow (log only)</option></select></label>
+      <label>Default target alias <input id="rules-default" placeholder="auto"></label>
+      <div id="rules-rows"></div>
+      <button id="rules-add" type="button">Add rule</button>
+      <button id="rules-generate" type="button">Generate routing policy YAML</button>
+      <pre id="rules-output" aria-live="polite"></pre>
+    </section>
     <section id="summary" class="summary-grid" aria-label="Router summary"></section>
 
     <section class="panel routes-panel" aria-labelledby="routes-heading">

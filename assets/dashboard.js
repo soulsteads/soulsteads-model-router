@@ -1985,3 +1985,51 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 });
 function escapeHtml(value) { const d = document.createElement("div"); d.textContent = value; return d.innerHTML; }
+
+
+function addRoutingRuleRow() {
+  const row = document.createElement("div");
+  row.className = "rule-row";
+  row.innerHTML = `
+    <label>Rule id <input class="rule-id" placeholder="coding"></label>
+    <label>Target alias <input class="rule-target" placeholder="auto"></label>
+    <label>Keywords (comma separated) <input class="rule-keywords" placeholder="code, refactor, bug"></label>
+    <label>Stream <select class="rule-stream"><option value="">Any</option><option value="true">Yes</option><option value="false">No</option></select></label>
+    <label>Tools <select class="rule-tools"><option value="">Any</option><option value="true">Yes</option><option value="false">No</option></select></label>
+    <label>Image <select class="rule-image"><option value="">Any</option><option value="true">Yes</option><option value="false">No</option></select></label>
+    <label>Min input bytes <input class="rule-min" type="number" min="0"></label>
+    <label>Max input bytes <input class="rule-max" type="number" min="0"></label>
+    <button type="button" class="rule-remove">Remove rule</button>`;
+  row.querySelector(".rule-remove").addEventListener("click", () => row.remove());
+  byId("rules-rows").append(row);
+}
+document.addEventListener("DOMContentLoaded", () => {
+  if (!byId("rules-rows")) return;
+  addRoutingRuleRow();
+  byId("rules-add").addEventListener("click", addRoutingRuleRow);
+  byId("rules-generate").addEventListener("click", () => {
+    const policy = byId("rules-policy").value.trim();
+    if (!policy) { byId("rules-output").textContent = "Enter a policy name."; return; }
+    const lines = ["routing_policies:", `  ${policy}:`, `    mode: ${byId("rules-mode").value}`];
+    const def = byId("rules-default").value.trim();
+    if (def) lines.push(`    default_target: ${def}`);
+    lines.push("    rules:");
+    for (const row of document.querySelectorAll(".rule-row")) {
+      const id = row.querySelector(".rule-id").value.trim();
+      const target = row.querySelector(".rule-target").value.trim();
+      if (!id || !target) continue;
+      lines.push(`      - id: ${id}`, `        target: ${target}`, "        when:");
+      const keywords = row.querySelector(".rule-keywords").value.split(",").map((k) => k.trim()).filter(Boolean);
+      if (keywords.length) lines.push("          user_text:", `            keywords: [${keywords.map((k) => JSON.stringify(k)).join(", ")}]`);
+      for (const [cls, name] of [["rule-stream","stream"],["rule-tools","tools"],["rule-image","image"]]) {
+        const v = row.querySelector(`.${cls}`).value;
+        if (v) lines.push(`          ${name}: ${v}`);
+      }
+      const min = row.querySelector(".rule-min").value, max = row.querySelector(".rule-max").value;
+      if (min) lines.push(`          min_input_bytes: ${min}`);
+      if (max) lines.push(`          max_input_bytes: ${max}`);
+    }
+    lines.push("", "# Merge into policy YAML, then reload. Grant the policy name as a model/alias to credentials that may use it.");
+    byId("rules-output").textContent = lines.join("\n");
+  });
+});
