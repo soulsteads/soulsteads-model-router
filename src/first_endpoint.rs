@@ -1,6 +1,6 @@
 //! One-time authoring of the ordinary Router configuration, shared by CLI and console.
 use crate::{config, dashboard_accounts::random_token};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     ffi::{CStr, CString},
@@ -21,13 +21,13 @@ const ROUTER_PORT: u16 = 4011;
 const CONFIG: &CStr = c"config.yaml";
 const KEY: &CStr = c"client.key";
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct FirstEndpoint {
-    alias: String,
-    base_url: String,
-    model: String,
-    context_limit: u32,
+    pub(super) alias: String,
+    pub(super) base_url: String,
+    pub(super) model: String,
+    pub(super) context_limit: u32,
 }
 
 fn invalid(text: &'static str) -> io::Error {
@@ -142,29 +142,116 @@ fn policy(dir: &Path, endpoint: Option<&FirstEndpoint>) -> io::Result<Vec<u8>> {
     let key = key
         .to_str()
         .ok_or_else(|| invalid("Router setup path must be UTF-8"))?;
-    let mut value = json!({
+    let value = json!({
         "bind": "127.0.0.1", "listener_mode": "loopback", "port": ROUTER_PORT,
         "credentials": [{"name":"setup-client", "key_file":key, "aliases":[], "allowed_routes":[], "class":"interactive", "operator":false}],
         "routes": [], "aliases": {}
     });
     if let Some(e) = endpoint {
-        validate(e)?;
-        value["routes"] = json!([{
-            "name":"local-server", "kind":"local", "base_url":e.base_url, "model":e.model,
-            "safe_concurrency":1, "context_limit":e.context_limit, "adapter_version":"setup-local-text",
-            "capabilities":["text"], "streaming":false, "enabled":true
-        }]);
-        value["aliases"][e.alias.as_str()] = json!({
-            "context_limit":e.context_limit, "capabilities":["text"], "streaming":false,
-            "routes":[{"route":"local-server", "priority":10}]
-        });
-        value["credentials"][0]["allowed_routes"] = json!(["local-server"]);
-        value["credentials"][0]["aliases"] = json!([e.alias]);
+        return policy_many(dir, std::slice::from_ref(e));
     }
     // JSON is a subset of YAML; the normal config reader accepts these stable bytes.
     let mut bytes = serde_json::to_vec_pretty(&value)?;
     bytes.push(b'\n');
     Ok(bytes)
+}
+
+fn policy_many(dir: &Path, endpoints: &[FirstEndpoint]) -> io::Result<Vec<u8>> {
+    let key = dir.join("client.key");
+    let key = key.to_str().ok_or_else(|| invalid("Router setup path must be UTF-8"))?;
+    let mut routes = Vec::new();
+    let mut aliases = serde_json::Map::new();
+    let mut allowed_routes = Vec::new();
+    let mut allowed_aliases = Vec::new();
+    for e in endpoints {
+        validate(e)?;
+        if aliases.contains_key(&e.alias) { return Err(conflict()); }
+        let route = format!("setup-{}", e.alias);
+        routes.push(json!({
+            "name":route, "kind":"local", "base_url":e.base_url, "model":e.model,
+            "safe_concurrency":1, "context_limit":e.context_limit, "adapter_version":"setup-local-text",
+            "capabilities":["text"], "streaming":false, "enabled":true
+        }));
+        aliases.insert(e.alias.clone(), json!({
+            "context_limit":e.context_limit, "capabilities":["text"], "streaming":false,
+            "routes":[{"route":route, "priority":10}]
+        }));
+        allowed_routes.push(json!(route));
+        allowed_aliases.push(json!(e.alias));
+    }
+    let value = json!({
+        "bind": "127.0.0.1", "listener_mode": "loopback", "port": ROUTER_PORT,
+        "credentials": [{"name":"setup-client", "key_file":key, "aliases":allowed_aliases, "allowed_routes":allowed_routes, "class":"interactive", "operator":false}],
+        "routes": routes, "aliases": aliases
+    });
+    let mut bytes = serde_json::to_vec_pretty(&value)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn parse_managed(dir: &Path, bytes: &[u8]) -> io::Result<Vec<FirstEndpoint>> {
+    if bytes == policy(dir, None)? { return Ok(Vec::new()); }
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| conflict())?;
+    let routes = value.get("routes").and_then(|v| v.as_array()).ok_or_else(conflict)?;
+    let aliases = value.get("aliases").and_then(|v| v.as_object()).ok_or_else(conflict)?;
+    let mut endpoints = Vec::new();
+    for route in routes {
+        let route_name = route.get("name").and_then(|v| v.as_str()).ok_or_else(conflict)?;
+        let alias = aliases.iter().find_map(|(alias, spec)| {
+            spec.get("routes")?.as_array()?.iter().any(|r| r.get("route").and_then(|v| v.as_str()) == Some(route_name)).then(|| alias.clone())
+        }).ok_or_else(conflict)?;
+        endpoints.push(FirstEndpoint {
+            alias,
+            base_url: route.get("base_url").and_then(|v| v.as_str()).ok_or_else(conflict)?.into(),
+            model: route.get("model").and_then(|v| v.as_str()).ok_or_else(conflict)?.into(),
+            context_limit: route.get("context_limit").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok()).ok_or_else(conflict)?,
+        });
+    }
+    // Accept only configs this setup flow generated (including the legacy
+    // single local-server route), never arbitrary operator config.
+    if bytes == policy_many(dir, &endpoints)? { return Ok(endpoints); }
+    if endpoints.len() == 1 {
+        let e = &endpoints[0];
+        let key = dir.join("client.key");
+        let key = key.to_str().ok_or_else(|| invalid("Router setup path must be UTF-8"))?;
+        let legacy = json!({
+            "bind":"127.0.0.1","listener_mode":"loopback","port":ROUTER_PORT,
+            "credentials":[{"name":"setup-client","key_file":key,"aliases":[e.alias],"allowed_routes":["local-server"],"class":"interactive","operator":false}],
+            "routes":[{"name":"local-server","kind":"local","base_url":e.base_url,"model":e.model,"safe_concurrency":1,"context_limit":e.context_limit,"adapter_version":"setup-local-text","capabilities":["text"],"streaming":false,"enabled":true}],
+            "aliases":{e.alias.clone():{"context_limit":e.context_limit,"capabilities":["text"],"streaming":false,"routes":[{"route":"local-server","priority":10}]}}
+        });
+        let mut legacy_bytes = serde_json::to_vec_pretty(&legacy)?;
+        legacy_bytes.push(b'\n');
+        if bytes == legacy_bytes { return Ok(endpoints); }
+    }
+    Err(conflict())
+}
+
+pub(super) fn validate_url(base_url: &str) -> io::Result<()> {
+    validate(&FirstEndpoint { alias: "probe".into(), base_url: base_url.into(), model: "probe".into(), context_limit: 4096 })
+}
+
+pub(super) fn models_from_json(value: &serde_json::Value) -> Vec<serde_json::Value> {
+    fn context(item: &serde_json::Value) -> Option<u64> {
+        const KEYS: [&str; 8] = ["max_model_len", "context_length", "context_window", "max_context_length", "max_context_window", "context_limit", "n_ctx", "num_ctx"];
+        for key in KEYS {
+            if let Some(v) = item.get(key).and_then(|v| v.as_u64()).filter(|v| (256..=2_000_000).contains(v)) { return Some(v); }
+        }
+        for nested in ["meta", "metadata", "details", "parameters"] {
+            if let Some(v) = item.get(nested).and_then(context) { return Some(v); }
+        }
+        None
+    }
+    let mut models: Vec<serde_json::Value> = value.get("data").and_then(|v| v.as_array()).map(|items| items.iter()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(|v| v.as_str())?;
+            if id.is_empty() || id.len() > 128 || id.trim() != id || id.chars().any(char::is_control) { return None; }
+            Some(json!({"id": id, "context_limit": context(item)}))
+        }).collect()).unwrap_or_default();
+    models.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    models.dedup_by(|a, b| a["id"] == b["id"]);
+    models.truncate(200);
+    models
 }
 
 fn validate(e: &FirstEndpoint) -> io::Result<()> {
@@ -223,10 +310,32 @@ fn parent(path: &Path) -> &Path {
 
 pub(super) fn available(config: &Path) -> io::Result<bool> {
     let (path, dir) = config_directory(config)?;
-    Ok(snapshot(&dir, CONFIG, 4096)?.0 == policy(&path, None)?)
+    Ok(parse_managed(&path, &snapshot(&dir, CONFIG, 65536)?.0).is_ok())
+}
+
+pub(super) fn list(config: &Path) -> io::Result<Vec<FirstEndpoint>> {
+    let (path, dir) = config_directory(config)?;
+    parse_managed(&path, &snapshot(&dir, CONFIG, 65536)?.0)
 }
 
 pub(super) fn save(config: &Path, endpoint: &FirstEndpoint) -> io::Result<()> {
+    write_managed(config, |endpoints| {
+        if endpoints.iter().any(|e| e.alias == endpoint.alias) { return Err(conflict()); }
+        endpoints.push(endpoint.clone());
+        Ok(())
+    })
+}
+
+pub(super) fn remove(config: &Path, alias: &str) -> io::Result<()> {
+    write_managed(config, |endpoints| {
+        let before = endpoints.len();
+        endpoints.retain(|e| e.alias != alias);
+        if endpoints.len() == before { return Err(conflict()); }
+        Ok(())
+    })
+}
+
+fn write_managed(config: &Path, change: impl FnOnce(&mut Vec<FirstEndpoint>) -> io::Result<()>) -> io::Result<()> {
     let (path, dir) = config_directory(config)?;
     // SAFETY: flock acts on the live private directory FD. CLI and console share this lock.
     if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -237,12 +346,11 @@ pub(super) fn save(config: &Path, endpoint: &FirstEndpoint) -> io::Result<()> {
             error
         });
     }
-    let (before, original) = snapshot(&dir, CONFIG, 4096)?;
-    if before != policy(&path, None)? {
-        return Err(conflict());
-    }
+    let (before, original) = snapshot(&dir, CONFIG, 65536)?;
+    let mut endpoints = parse_managed(&path, &before)?;
+    change(&mut endpoints)?;
     let (_, key) = snapshot(&dir, KEY, 256)?;
-    let bytes = policy(&path, Some(endpoint))?;
+    let bytes = policy_many(&path, &endpoints)?;
     let parsed = serde_yaml::from_slice(&bytes).map_err(io::Error::other)?;
     config::load_parsed(parsed).map_err(io::Error::other)?;
     let name =
@@ -255,9 +363,9 @@ pub(super) fn save(config: &Path, endpoint: &FirstEndpoint) -> io::Result<()> {
     // rename; the directory lock serializes the supported CLI and web writers.
     if rebound_path != path
         || (rebound.dev(), rebound.ino()) != (held.dev(), held.ino())
-        || identity(&snapshot(&dir, CONFIG, 4096)?.1) != identity(&original)
+        || identity(&snapshot(&dir, CONFIG, 65536)?.1) != identity(&original)
         || identity(&snapshot(&dir, KEY, 256)?.1) != identity(&key)
-        || identity(&snapshot(&dir, &name, 4096)?.1) != identity(&staged)
+        || identity(&snapshot(&dir, &name, 65536)?.1) != identity(&staged)
     {
         return Err(conflict());
     }
@@ -268,7 +376,7 @@ pub(super) fn save(config: &Path, endpoint: &FirstEndpoint) -> io::Result<()> {
     }
     dir.sync_all()?;
     let (rebound_path, rebound) = config_directory(config)?;
-    let (published, m) = snapshot(&rebound, CONFIG, 4096)?;
+    let (published, m) = snapshot(&rebound, CONFIG, 65536)?;
     if rebound_path != path
         || published != bytes
         || (m.dev(), m.ino()) != (staged.dev(), staged.ino())

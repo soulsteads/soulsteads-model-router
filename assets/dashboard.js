@@ -1747,56 +1747,84 @@
   }
 
   function setupFirstEndpoint() {
-    const panel = byId("first-endpoint");
-    const endpointForm = byId("first-endpoint-form");
-    const message = byId("first-endpoint-status");
-    const submit = byId("first-endpoint-submit");
+    const panel = byId("first-endpoint"), endpointForm = byId("first-endpoint-form");
+    const message = byId("first-endpoint-status"), submit = byId("first-endpoint-submit");
+    const list = byId("first-endpoint-list"), discover = byId("first-endpoint-discover");
+    const urlInput = byId("first-endpoint-url"), modelSelect = byId("first-endpoint-model");
+    const aliasInput = byId("first-endpoint-alias");
     const path = "/dashboard/setup/endpoints";
     const options = { credentials: "same-origin", cache: "no-store", redirect: "error" };
     panel.hidden = false;
-    message.textContent = "Checking endpoint setup…";
-    const restart = "Stop Router with Ctrl+C, then start it again with the same config.yaml.";
+    const restart = "Restart Router to activate endpoint changes.";
     async function check() {
       const response = await fetch(path, options);
       if (!response.ok) throw new Error("Setup status unavailable");
       const result = await response.json();
       endpointForm.hidden = result.can_save !== true;
-      message.textContent = endpointForm.hidden
-        ? `The configuration changed on disk. Review config.yaml before restarting. ${restart}`
-        : "Enter the address and exact model ID of your running server.";
+      list.replaceChildren();
+      for (const endpoint of Array.isArray(result.endpoints) ? result.endpoints : []) {
+        const row = element("p", `${endpoint.alias} · ${endpoint.model} · ${endpoint.base_url} `);
+        const remove = element("button", "Remove");
+        remove.type = "button";
+        remove.addEventListener("click", async () => {
+          if (!window.confirm(`Remove endpoint ${endpoint.alias}?`)) return;
+          const response = await fetch(path, { ...options, method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ alias: endpoint.alias }) });
+          message.textContent = response.status === 204 ? `Endpoint removed. ${restart}` : "Could not remove endpoint.";
+          if (response.status === 204) await check();
+        });
+        row.append(remove); list.append(row);
+      }
+      if (!list.childElementCount) list.append(element("p", "No managed endpoints yet.", "empty"));
+      message.textContent = endpointForm.hidden ? "This config is not managed by endpoint setup. Review config.yaml." : "Enter a server URL, then check which models are live.";
     }
+    discover.addEventListener("click", async () => {
+      discover.disabled = true; message.textContent = "Checking live models…";
+      try {
+        const response = await fetch(`${path}/discover`, { ...options, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ base_url: urlInput.value.trim() }) });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Discovery failed");
+        modelSelect.replaceChildren();
+        for (const model of result.models || []) {
+          const id = typeof model === "string" ? model : model.id;
+          const context = typeof model === "object" ? model.context_limit : null;
+          const option = element("option", context ? `${id} · ${Number(context).toLocaleString()} context` : id);
+          option.value = id; if (context) option.dataset.context = context; modelSelect.append(option);
+        }
+        const applyContext = () => {
+          const context = modelSelect.selectedOptions[0]?.dataset.context;
+          if (context) byId("first-endpoint-context").value = context;
+        };
+        modelSelect.onchange = applyContext; applyContext();
+        if (!modelSelect.childElementCount) {
+          const option = element("option", "No live models found"); option.value = ""; modelSelect.append(option);
+        }
+        if (result.models?.length && !aliasInput.value) {
+          aliasInput.value = (typeof result.models[0] === "string" ? result.models[0] : result.models[0].id).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64) || "local-chat";
+        }
+        message.textContent = result.live ? `${result.models.length} live model(s) found. Choose one and save.` :
+          result.healthy ? "Server is healthy but advertises no models." : "Server did not answer health/model checks. It may be offline.";
+      } catch (error) { message.textContent = error.message || "Could not check live models."; }
+      finally { discover.disabled = false; }
+    });
     endpointForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (submit.disabled || endpointForm.hidden) return;
-      submit.disabled = true;
-      message.textContent = "Saving endpoint…";
+      submit.disabled = true; message.textContent = "Saving endpoint…";
       const endpoint = Object.fromEntries(new FormData(endpointForm));
       endpoint.context_limit = Number(endpoint.context_limit);
       try {
-        const response = await fetch(path, {
-          ...options, method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(endpoint),
-        });
+        const response = await fetch(path, { ...options, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(endpoint) });
         if (response.status === 201) {
-          endpointForm.reset();
-          endpointForm.hidden = true;
-          message.textContent = `Endpoint saved — restart to activate. ${restart}`;
-          message.focus();
-          return;
+          endpointForm.reset(); byId("first-endpoint-context").value = "32768";
+          modelSelect.replaceChildren(element("option", "Check live models first"));
+          message.textContent = `Endpoint saved. ${restart}`; await check(); return;
         }
         const result = await response.json();
-        if (response.status === 409) endpointForm.hidden = true;
         message.textContent = typeof result.error === "string" ? result.error : "Could not save endpoint.";
-      } catch {
-        endpointForm.hidden = true;
-        message.textContent = "Could not confirm the save. Reload this page to check whether the endpoint was saved.";
-      } finally {
-        submit.disabled = false;
-      }
+      } catch { message.textContent = "Could not confirm the save. Reload to check."; }
+      finally { submit.disabled = false; }
     });
-    void check().catch(() => {
-      message.textContent = "Could not check endpoint setup. Reload the page and sign in again if needed.";
-    });
+    void check().catch(() => { message.textContent = "Could not check endpoint setup. Reload and sign in again if needed."; });
   }
 
   form.addEventListener("submit", (event) => {

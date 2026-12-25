@@ -452,9 +452,9 @@ async fn first_endpoint_status(State(console): State<Shared>, headers: HeaderMap
         return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.");
     }
     let path = console.app.path.clone();
-    match tokio::task::spawn_blocking(move || crate::first_endpoint::available(&path)).await {
-        Ok(Ok(can_save)) => Json(json!({"can_save": can_save})).into_response(),
-        _ => unavailable(),
+    match tokio::task::spawn_blocking(move || crate::first_endpoint::list(&path)).await {
+        Ok(Ok(endpoints)) => Json(json!({"can_save": true, "endpoints": endpoints})).into_response(),
+        _ => Json(json!({"can_save": false, "endpoints": []})).into_response(),
     }
 }
 
@@ -491,7 +491,7 @@ async fn save_first_endpoint(
         Ok(Ok(())) => StatusCode::CREATED.into_response(),
         Ok(Err(error)) if error.kind() == io::ErrorKind::AlreadyExists => problem(
             StatusCode::CONFLICT,
-            "The configuration changed or already has an endpoint. Review config.yaml before restarting.",
+            "The configuration changed or that alias already exists. Review config.yaml before restarting.",
         ),
         Ok(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => {
             problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.")
@@ -503,6 +503,57 @@ async fn save_first_endpoint(
         _ => unavailable(),
     }
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscoverEndpoint { base_url: String }
+
+async fn discover_endpoint(State(console): State<Shared>, headers: HeaderMap, Json(input): Json<DiscoverEndpoint>) -> Response {
+    if !console.first_endpoint { return problem(StatusCode::NOT_FOUND, "Endpoint setup is disabled."); }
+    if setup_session(&console, &headers).is_none() { return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint."); }
+    if crate::first_endpoint::validate_url(&input.base_url).is_err() {
+        return problem(StatusCode::BAD_REQUEST, "Use a numeric loopback or Tailnet HTTP URL with an explicit port ending in /v1.");
+    }
+    let client = match reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).build() {
+        Ok(client) => client, Err(_) => return unavailable(),
+    };
+    let origin = input.base_url.trim_end_matches("/v1");
+    let health = client.get(format!("{origin}/health")).send().await;
+    let healthy = matches!(&health, Ok(response) if response.status().is_success());
+    let models = match client.get(format!("{}/models", input.base_url)).send().await {
+        Ok(response) if response.status().is_success() => match response.json::<serde_json::Value>().await {
+            Ok(value) => crate::first_endpoint::models_from_json(&value),
+            Err(_) => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    Json(json!({"healthy": healthy, "live": healthy && !models.is_empty(), "models": models})).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveEndpoint { alias: String }
+
+async fn remove_endpoint(State(console): State<Shared>, headers: HeaderMap, Json(input): Json<RemoveEndpoint>) -> Response {
+    if !console.first_endpoint { return problem(StatusCode::NOT_FOUND, "Endpoint setup is disabled."); }
+    let Some(session) = setup_session(&console, &headers) else {
+        return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.");
+    };
+    let removed = tokio::task::spawn_blocking(move || {
+        let sessions = console.sessions.lock().map_err(|_| io::Error::other("session state unavailable"))?;
+        if !sessions.get(&session).is_some_and(|deadline| *deadline > Instant::now()) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Expired session"));
+        }
+        crate::first_endpoint::remove(&console.app.path, &input.alias)
+    }).await;
+    match removed {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::AlreadyExists => problem(StatusCode::CONFLICT, "That endpoint is no longer in the managed setup config."),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint."),
+        _ => unavailable(),
+    }
+}
+
 
 pub(super) async fn from_env(
     app: Arc<AppState>,
@@ -558,7 +609,6 @@ pub(super) async fn from_env(
         && loopback_origin(&origin)
         && manager_origin.is_none()
         && routing_review.is_none()
-        && app.current().policy.config.routes.is_empty()
         && crate::first_endpoint::available(&app.path).unwrap_or(false);
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let listener = TcpListener::bind(address).await?;
@@ -607,8 +657,9 @@ pub(super) async fn from_env(
         .route("/dashboard/status", get(router_status))
         .route(
             "/dashboard/setup/endpoints",
-            get(first_endpoint_status).post(save_first_endpoint),
+            get(first_endpoint_status).post(save_first_endpoint).delete(remove_endpoint),
         )
+        .route("/dashboard/setup/endpoints/discover", post(discover_endpoint))
         .route("/dashboard/routing/reload", post(reload::handle))
         .route("/favicon.svg", get(dashboard::favicon))
         .route("/favicon.png", get(dashboard::product_tile))
