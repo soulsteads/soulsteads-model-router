@@ -1,10 +1,6 @@
 use crate::{auth_control::policy_control_path, config};
 use serde_json::Value;
-use std::{
-    fmt::Write as _,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{fmt::Write as _, path::Path, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
@@ -221,17 +217,6 @@ pub(crate) fn render(value: &Value) -> Result<String, String> {
         .unwrap();
     }
     Ok(out)
-}
-
-pub(crate) fn default_policy_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("SOULSTEADS_ROUTER_CONFIG") {
-        return PathBuf::from(path);
-    }
-    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
-        return PathBuf::from(dir).join("soulsteads-router/config.yaml");
-    }
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-        .join(".config/soulsteads-router/config.yaml")
 }
 
 pub(crate) async fn run(

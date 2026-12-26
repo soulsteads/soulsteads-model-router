@@ -82,8 +82,7 @@ below is illustrative; do not copy it unchanged unless it is yours.
 export SOULSTEADS_ROUTER_BIND=100.127.255.254
 ```
 
-This script creates `~/.config/soulsteads-router/config.yaml` and `operator.key` by default,
-or uses `XDG_CONFIG_HOME`. It refuses to overwrite either file. It never prints
+This script creates `~/.soulsteads/router/config.yaml` and `operator.key`. It refuses to overwrite either file. It never prints
 the generated key. Use a dedicated private directory; do not commit its contents.
 
 ```sh
@@ -97,7 +96,7 @@ address = ipaddress.IPv4Address(os.environ['SOULSTEADS_ROUTER_BIND'])
 if address not in ipaddress.IPv4Network('100.64.0.0/10'):
     raise SystemExit('SOULSTEADS_ROUTER_BIND must be your assigned Tailnet IPv4 address')
 os.umask(0o077)
-directory = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'soulsteads-router'
+directory = Path.home() / '.soulsteads' / 'router'
 directory.mkdir(parents=True, exist_ok=True)
 if directory.stat().st_mode & 0o077:
     raise SystemExit('Use a private configuration directory (mode 0700)')
@@ -140,7 +139,7 @@ rotation/revocation acknowledgments require that store mode.
 ## 3. Validate and start
 
 ```sh
-CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/soulsteads-router/config.yaml"
+CONFIG="$HOME/.soulsteads/router/config.yaml"
 target/release/soulsteads-router --check-config "$CONFIG"
 target/release/soulsteads-router "$CONFIG"
 ```
@@ -158,7 +157,7 @@ from disk without putting it in process command-line arguments or printing it.
 Do not enable shell tracing or paste the credential file into chat.
 
 ```sh
-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/soulsteads-router"
+CONFIG_DIR="$HOME/.soulsteads/router"
 export SOULSTEADS_ROUTER_BASE_URL="http://${SOULSTEADS_ROUTER_BIND}:4011"
 export SOULSTEADS_ROUTER_KEY_FILE="$CONFIG_DIR/operator.key"
 python3 - <<'PY'
@@ -198,25 +197,28 @@ ordinary text.
 ## 5. Optional background service
 
 Only do this after the foreground checks pass. The installer uses the current
-absolute executable and the XDG policy location
-`$XDG_CONFIG_HOME/soulsteads-router/config.yaml` (or `~/.config/soulsteads-router/config.yaml`).
+absolute executable and the new per-user policy location
+`~/.soulsteads/router/config.yaml` (or an explicit absolute `SOULSTEADS_ROUTER_CONFIG`).
+These service defaults apply to source builds containing this change; the
+published v0.4.0 CLI uses its version-matched setup guide. XDG still selects
+the OS unit directory, not the product configuration directory.
 The installer does not validate the policy or start or restart the service.
 On macOS, installing the LaunchAgent also sets it up to start at future logins.
 
 For a user service, first copy the reviewed executable somewhere stable on your
-`PATH` (for example `~/.local/bin/soulsteads-router`), then run the copy:
+`PATH` (for example `~/.soulsteads/bin/soulsteads-router`), then run the copy:
 
 ```sh
-install -d "$HOME/.local/bin"
-install -m 755 target/release/soulsteads-router "$HOME/.local/bin/soulsteads-router"
-"$HOME/.local/bin/soulsteads-router" service install --user --dry-run
-"$HOME/.local/bin/soulsteads-router" --check-config "${XDG_CONFIG_HOME:-$HOME/.config}/soulsteads-router/config.yaml"
+(umask 077; mkdir -p "$HOME/.soulsteads/bin")
+install -m 755 target/release/soulsteads-router "$HOME/.soulsteads/bin/soulsteads-router"
+"$HOME/.soulsteads/bin/soulsteads-router" service install --user --dry-run
+"$HOME/.soulsteads/bin/soulsteads-router" --check-config "$HOME/.soulsteads/router/config.yaml"
 ```
 
 Review the dry-run output and confirm the policy check passed before installing:
 
 ```sh
-"$HOME/.local/bin/soulsteads-router" service install --user
+"$HOME/.soulsteads/bin/soulsteads-router" service install --user
 ```
 
 The write refuses an existing or symlinked unit.
@@ -250,9 +252,17 @@ systemctl --user status soulsteads-router.service
 For a Linux system service, run the installer as an administrator and select an
 existing non-root account explicitly. It writes only the fixed
 `/etc/systemd/system/soulsteads-router.service` path; there is no directory
-override. It derives that account's absolute `~/.config/soulsteads-router/config.yaml`
-location, runs the service as that account, uses the system-service filesystem
-sandbox directives, and installs to `multi-user.target`:
+override. For new system services it uses the fixed
+`/etc/soulsteads/router/config.yaml`, runs as the explicitly selected account,
+and installs to `multi-user.target`. Prepare the policy and credentials as an
+administrator with only the required read access for that account. If you
+choose to permit dashboard policy editing, explicitly grant the service
+account access to its own configuration directory; do not make it generally
+writable. The system service creates private runtime and state directories
+at `/run/soulsteads-router` and `/var/lib/soulsteads/router`; use the latter
+for mutable key stores, dashboard state and explicit managed-auth file paths.
+Do not keep live sockets, databases or caches in /etc. The installer emits
+a unit only; it does not write a policy, create credentials or start the service:
 
 ```sh
 sudo /absolute/path/to/soulsteads-router service install --system --run-as router --dry-run

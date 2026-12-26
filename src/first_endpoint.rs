@@ -309,13 +309,43 @@ fn init(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn init_default() -> io::Result<()> {
+    if uid() == 0 {
+        return Err(invalid(
+            "Use an explicit directory for system configuration",
+        ));
+    }
+    let dir = crate::layout::current_user_config_dir().map_err(io::Error::other)?;
+    let suite = dir
+        .parent()
+        .ok_or_else(|| invalid("Invalid Router directory"))?;
+    let home = suite.parent().ok_or_else(|| invalid("Invalid user home"))?;
+    let (_, parent) = trusted_directory(home)?;
+    // Create the shared parent exclusively; never follow a symlink.
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), c".soulsteads".as_ptr(), 0o700) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    let (_, shared) = private_directory(suite)?;
+    parent.sync_all()?;
+    shared.sync_all()?;
+    init(&dir)
+}
+
 pub(super) fn run(args: &[String]) -> io::Result<()> {
     match args {
         [flag] if flag == "--help" || flag == "-h" => {
-            println!("Usage: soulsteads-router setup init DIR | setup add-endpoint DIR ALIAS BASE_URL MODEL CONTEXT");
-            println!("Initialize an empty private Router config, then connect a running model server when ready.");
+            println!(
+                "Usage: soulsteads-router setup init [DIR] | setup add-endpoint DIR ALIAS BASE_URL MODEL CONTEXT"
+            );
+            println!(
+                "Initialize an empty private Router config, then connect a running model server when ready."
+            );
             Ok(())
         }
+        [command] if command == "init" => init_default(),
         [command, dir] if command == "init" => init(Path::new(dir)),
         [command, dir, alias, base_url, model, context_limit] if command == "add-endpoint" => {
             save(
@@ -333,7 +363,7 @@ pub(super) fn run(args: &[String]) -> io::Result<()> {
             Ok(())
         }
         _ => Err(invalid(
-            "Usage: soulsteads-router setup init DIR | setup add-endpoint DIR ALIAS BASE_URL MODEL CONTEXT",
+            "Usage: soulsteads-router setup init [DIR] | setup add-endpoint DIR ALIAS BASE_URL MODEL CONTEXT",
         )),
     }
 }

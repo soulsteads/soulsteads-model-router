@@ -1140,6 +1140,20 @@ async fn reload_publishes_catalog_with_shared_admission() {
     assert!(new.semaphores[0].clone().try_acquire_owned().is_ok());
 }
 
+#[test]
+fn system_policy_control_uses_private_runtime_directory_not_etc() {
+    let path = Path::new(crate::layout::SYSTEM_CONFIG);
+    assert_eq!(
+        policy_control_path(path, None),
+        PathBuf::from(crate::layout::SYSTEM_CONTROL_SOCKET)
+    );
+    let store = Path::new("/var/lib/soulsteads/router/keys.sqlite3");
+    assert_eq!(
+        policy_control_path(path, Some(store)),
+        PathBuf::from("/var/lib/soulsteads/router/keys.sqlite3.policy.sock")
+    );
+}
+
 #[tokio::test]
 async fn policy_control_requires_private_directory() {
     let dir = tempfile::tempdir().unwrap();

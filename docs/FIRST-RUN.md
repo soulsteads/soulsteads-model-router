@@ -23,14 +23,12 @@ binary only, and the current pinned release cannot initialize an empty Router.
 With the source build on PATH as described above, run:
 
 ```bash
-config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
-state="$config_home/soulsteads-router"
-mkdir -p -- "$config_home"
-soulsteads-router setup init "$state"
+state="$HOME/.soulsteads/router"
+soulsteads-router setup init
 ```
 
 This creates a new private directory with an ordinary `config.yaml` and a
-private `client.key`. It refuses to replace an existing directory. Don't run
+private `client.key`. Pass an explicit new directory to `setup init DIR` to select another location. It refuses to replace an existing directory. Don't run
 `setup init` again on restart. The initial model catalog is empty.
 
 ## Use the web console

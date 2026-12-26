@@ -7,8 +7,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStartPre=%h/.local/bin/soulsteads-router --check-config %h/.config/soulsteads-router/config.yaml
-ExecStart=%h/.local/bin/soulsteads-router %h/.config/soulsteads-router/config.yaml
+ExecStartPre=%h/.soulsteads/bin/soulsteads-router --check-config %h/.soulsteads/router/config.yaml
+ExecStart=%h/.soulsteads/bin/soulsteads-router %h/.soulsteads/router/config.yaml
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=yes

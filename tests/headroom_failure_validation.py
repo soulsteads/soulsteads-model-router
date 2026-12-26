@@ -17,7 +17,7 @@ from mock_validation import Backend
 
 ROOT = Path(__file__).resolve().parents[1]
 SOULSTEADS_ROUTER = Path(os.environ.get("SOULSTEADS_ROUTER_TEST_BINARY", str(ROOT / "target/release/soulsteads-router")))
-HEADROOM = Path(os.environ.get("SOULSTEADS_ROUTER_HEADROOM_PROXY", str(Path.home() / ".local/bin/soulsteads-router-headroom-proxy")))
+HEADROOM = Path(os.environ.get("SOULSTEADS_ROUTER_HEADROOM_PROXY", str(Path.home() / ".soulsteads/bin/soulsteads-router-headroom-proxy")))
 HOST = os.environ.get("SOULSTEADS_ROUTER_TEST_HOST", "100.127.255.254")
 PORT = 4013
 REFRESH_SECONDS = 30
