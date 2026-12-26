@@ -592,56 +592,62 @@ async fn discover_endpoint(
         Err(_) => return unavailable(),
     };
     let origin = input.base_url.trim_end_matches("/v1");
-    let healthy = if openai {
-        true
-    } else {
-        let health = client.get(format!("{origin}/health")).send().await;
-        matches!(&health, Ok(response) if response.status().is_success())
-    };
+    if !openai
+        && !matches!(client.get(format!("{origin}/health")).send().await,
+            Ok(response) if response.status().is_success())
+    {
+        // A model catalog alone is not evidence that this chat endpoint can
+        // serve. Do not offer those models or send it capability requests.
+        return Json(json!({"healthy": false, "live": false, "models": [], "capabilities": null}))
+            .into_response();
+    }
     let mut models_request = client.get(format!("{}/models", input.base_url));
     let api_key = discovery_key(openai, input.api_key.as_deref());
     if let Some(key) = api_key {
         models_request = models_request.bearer_auth(key);
     }
-    let models = match models_request.send().await {
-        Ok(response) if response.status().is_success() => {
-            match response.json::<serde_json::Value>().await {
-                Ok(value) => {
-                    let models = crate::first_endpoint::models_from_json(&value);
-                    if openai {
-                        models
-                            .into_iter()
-                            .filter(|model| {
-                                let id = model["id"].as_str().unwrap_or_default();
-                                (id.starts_with("gpt-")
-                                    || id.starts_with("chatgpt-")
-                                    || ["o1", "o3", "o4"].iter().any(|prefix| {
-                                        id == *prefix || id.starts_with(&format!("{prefix}-"))
-                                    }))
-                                    && ![
-                                        "embedding",
-                                        "whisper",
-                                        "tts",
-                                        "dall-e",
-                                        "image",
-                                        "audio",
-                                        "realtime",
-                                        "transcribe",
-                                        "moderation",
-                                    ]
-                                    .iter()
-                                    .any(|part| id.contains(part))
-                            })
-                            .collect()
-                    } else {
-                        models
-                    }
-                }
-                Err(_) => Vec::new(),
-            }
-        }
-        _ => Vec::new(),
+    let listing = match models_request.send().await {
+        Ok(response) if response.status().is_success() => response
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .filter(|value| value.get("data").is_some_and(serde_json::Value::is_array)),
+        _ => None,
     };
+    let healthy = listing.is_some();
+    let models = listing
+        .map(|value| {
+            let models = crate::first_endpoint::models_from_json(&value);
+            if openai {
+                models
+                    .into_iter()
+                    .filter(|model| {
+                        let id = model["id"].as_str().unwrap_or_default();
+                        (id.starts_with("gpt-")
+                            || id.starts_with("chatgpt-")
+                            || ["o1", "o3", "o4"].iter().any(|prefix| {
+                                id == *prefix || id.starts_with(&format!("{prefix}-"))
+                            }))
+                            && ![
+                                "embedding",
+                                "whisper",
+                                "tts",
+                                "dall-e",
+                                "image",
+                                "audio",
+                                "realtime",
+                                "transcribe",
+                                "moderation",
+                            ]
+                            .iter()
+                            .any(|part| id.contains(part))
+                    })
+                    .collect()
+            } else {
+                models
+            }
+        })
+        .unwrap_or_default();
     let capabilities = if input.probe {
         let model = input.model.clone().or_else(|| {
             models
@@ -674,7 +680,7 @@ async fn discover_endpoint(
     } else {
         None
     };
-    Json(json!({"healthy": healthy && !models.is_empty(), "live": healthy && !models.is_empty(), "models": models, "capabilities": capabilities})).into_response()
+    Json(json!({"healthy": healthy, "live": healthy && !models.is_empty(), "models": models, "capabilities": capabilities})).into_response()
 }
 
 /// The key belongs to OpenAI. A local URL is operator-supplied, so it never
@@ -691,6 +697,58 @@ enum Reply {
     Refused,
     /// Timeout, transport error, rate limit or server error: nothing learned.
     Unknown,
+}
+
+/// A successful probe needs actual Chat SSE, not a body containing "data:".
+async fn complete_probe_stream(mut response: reqwest::Response) -> Option<bool> {
+    if !response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
+    {
+        return None;
+    }
+    let mut decoder = crate::sse::SseDecoder::default();
+    let mut total = 0usize;
+    let (mut text, mut stopped) = (false, false);
+    while let Some(chunk) = response.chunk().await.ok()? {
+        total += chunk.len();
+        if total > 256 * 1024 {
+            return None;
+        }
+        let mut bytes = chunk.as_ref();
+        while let Some(event) = decoder.next_event(&mut bytes).ok()? {
+            if event.event.as_deref() == Some("error") {
+                return None;
+            }
+            let Some(data) = event.data else { continue };
+            if data == b"[DONE]" {
+                return (text && stopped).then_some(true);
+            }
+            let value: serde_json::Value = serde_json::from_slice(&data).ok()?;
+            if value.get("error").is_some_and(|error| !error.is_null()) {
+                return None;
+            }
+            for choice in value.get("choices")?.as_array()? {
+                if stopped || choice["index"].as_u64() != Some(0) {
+                    return None;
+                }
+                let delta = choice.get("delta")?.as_object()?;
+                text |= delta
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| !v.trim().is_empty());
+                match choice.get("finish_reason").filter(|v| !v.is_null()) {
+                    None => {}
+                    Some(reason) if reason == "stop" => stopped = true,
+                    Some(_) => return None,
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Probes a model with four small requests and reports each capability as
@@ -746,6 +804,9 @@ async fn probe_capabilities(
         .iter()
         .any(|prefix| model == *prefix || model.starts_with(&format!("{prefix}-")));
     let budget = |base: u32| if reasoning { base.max(2048) } else { base };
+    // Local models can emit reasoning before their short answer without a
+    // reasoning-specific model name. Leave room without raising billed probes.
+    let text_budget = budget(if api_key.is_none() { 96 } else { 16 });
     let truncated = |v: &serde_json::Value| {
         v.pointer("/choices/0/finish_reason")
             .and_then(|r| r.as_str())
@@ -755,8 +816,8 @@ async fn probe_capabilities(
     let verdict =
         |reply: &Reply, check: &dyn Fn(&serde_json::Value) -> bool| -> serde_json::Value {
             match reply {
-                Reply::Body(v) if check(v) => json!(true),
                 Reply::Body(v) if truncated(v) => serde_json::Value::Null,
+                Reply::Body(v) if check(v) => json!(true),
                 Reply::Body(_) | Reply::Refused => json!(false),
                 Reply::Unknown => serde_json::Value::Null,
             }
@@ -766,7 +827,7 @@ async fn probe_capabilities(
     let text_request = post(
         client,
         &url,
-        json!({"model":model,"messages":[{"role":"user","content":"Reply with OK"}],"max_completion_tokens":budget(16)}),
+        json!({"model":model,"messages":[{"role":"user","content":"Reply with OK"}],"max_completion_tokens":text_budget}),
         api_key,
     );
     let tools_request = post(
@@ -785,7 +846,7 @@ async fn probe_capabilities(
         api_key,
     );
     let stream_request = async {
-        let body = json!({"model":model,"messages":[{"role":"user","content":"Reply with OK"}],"max_completion_tokens":budget(16),"stream":true});
+        let body = json!({"model":model,"messages":[{"role":"user","content":"Reply with OK"}],"max_completion_tokens":text_budget,"stream":true});
         let Some(response) = send(client.post(&url).json(&body), api_key).await else {
             return json!(null);
         };
@@ -796,10 +857,7 @@ async fn probe_capabilities(
                 json!(null)
             };
         }
-        response
-            .text()
-            .await
-            .map_or(json!(null), |t| json!(t.contains("data:")))
+        json!(complete_probe_stream(response).await)
     };
     // Independent requests run together, bounding the click to one timeout.
     let (text, tools, structured, streaming) = tokio::join!(
@@ -809,19 +867,28 @@ async fn probe_capabilities(
         stream_request
     );
     let text_ok = verdict(&text, &|v| {
-        v.get("choices")
-            .and_then(|c| c.as_array())
-            .is_some_and(|c| !c.is_empty())
+        v.pointer("/choices/0/message/content")
+            .and_then(|content| content.as_str())
+            .is_some_and(|content| content.trim().eq_ignore_ascii_case("OK"))
     });
     let tools_ok = verdict(&tools, &|v| {
         v.pointer("/choices/0/message/tool_calls")
             .and_then(|c| c.as_array())
-            .is_some_and(|c| !c.is_empty())
+            .is_some_and(|calls| {
+                matches!(calls.as_slice(), [call]
+                if call["type"] == "function"
+                && call["id"].as_str().is_some_and(|id| !id.is_empty() && id.len() <= 128)
+                && call["function"]["name"] == "ping"
+                && call["function"]["arguments"].as_str()
+                    .and_then(|args| serde_json::from_str::<serde_json::Value>(args).ok())
+                    .is_some_and(|args| args == json!({})))
+            })
     });
     let structured_ok = verdict(&structured, &|v| {
         v.pointer("/choices/0/message/content")
             .and_then(|c| c.as_str())
-            .is_some_and(|c| serde_json::from_str::<serde_json::Value>(c).is_ok())
+            .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
+            .is_some_and(|c| c == json!({"ok": true}))
     });
     json!({"model":model,"text":text_ok,"tools":tools_ok,"structured_output":structured_ok,"streaming":streaming,
         "latency_ms":started.elapsed().as_millis() as u64})
@@ -1319,6 +1386,23 @@ mod capability_probe_tests {
     async fn serve(
         behaviour: fn(&serde_json::Value) -> (StatusCode, serde_json::Value),
     ) -> (String, Arc<StdMutex<Vec<(Option<String>, u64)>>>) {
+        serve_with_stream(
+            behaviour,
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+            "Text/Event-Stream; charset=utf-8",
+        )
+        .await
+    }
+
+    async fn serve_with_stream(
+        behaviour: fn(&serde_json::Value) -> (StatusCode, serde_json::Value),
+        stream: &'static str,
+        media_type: &'static str,
+    ) -> (String, Arc<StdMutex<Vec<(Option<String>, u64)>>>) {
         let seen = Arc::new(StdMutex::new(Vec::new()));
         let log = seen.clone();
         let app = Router::new().route(
@@ -1335,11 +1419,7 @@ mod capability_probe_tests {
                             .unwrap()
                             .push((auth, body["max_completion_tokens"].as_u64().unwrap_or(0)));
                         if body["stream"] == true {
-                            return (
-                                StatusCode::OK,
-                                "data: {\"choices\":[]}\n\ndata: [DONE]\n\n".to_string(),
-                            )
-                                .into_response();
+                            return ([(header::CONTENT_TYPE, media_type)], stream).into_response();
                         }
                         let (status, payload) = behaviour(&body);
                         (status, Json(payload)).into_response()
@@ -1378,6 +1458,100 @@ mod capability_probe_tests {
             StatusCode::OK,
             json!({"choices":[{"finish_reason":"stop","message":{"content":"OK"}}]}),
         )
+    }
+
+    #[tokio::test]
+    async fn incomplete_or_non_sse_responses_do_not_prove_streaming() {
+        for (media_type, frames) in [
+            ("text/plain", "data: [DONE]\n\n"),
+            (
+                "text/event-stream",
+                "data: {\"error\":{\"message\":\"not streaming\"}}\n\ndata: [DONE]\n\n",
+            ),
+            (
+                "text/event-stream",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\n",
+            ),
+            (
+                "text/event-stream",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            ),
+        ] {
+            let (base, _) = serve_with_stream(capable, frames, media_type).await;
+            let result = probe_capabilities(&client(), &base, "qwen", None).await;
+            assert!(result["streaming"].is_null(), "{result}");
+            assert_eq!(result["text"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn mismatched_probe_outputs_do_not_prove_capabilities() {
+        fn wrong(body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+            let message = if body.get("tools").is_some() {
+                json!({"tool_calls":[{"type":"function","function":{"name":"wrong","arguments":"{}"}}]})
+            } else if body.get("response_format").is_some() {
+                json!({"content":"{\"ok\":\"true\"}"})
+            } else {
+                json!({"content":"","reasoning_content":"still thinking"})
+            };
+            (
+                StatusCode::OK,
+                json!({"choices":[{"finish_reason":"stop","message":message}]}),
+            )
+        }
+        let (base, _) = serve(wrong).await;
+        let result = probe_capabilities(&client(), &base, "qwen", None).await;
+        for feature in ["text", "tools", "structured_output"] {
+            assert_eq!(result[feature], false, "{result}");
+        }
+        assert_eq!(result["streaming"], true);
+    }
+
+    #[tokio::test]
+    async fn incomplete_text_is_unknown_and_wrong_completed_text_is_not_a_pass() {
+        fn partial(body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+            if body.get("tools").is_none() && body.get("response_format").is_none() {
+                return (
+                    StatusCode::OK,
+                    json!({"choices":[{"finish_reason":"length","message":{"content":"O"}}]}),
+                );
+            }
+            capable(body)
+        }
+        fn unrelated(_: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+            (
+                StatusCode::OK,
+                json!({"choices":[{"finish_reason":"stop","message":{"content":"unrelated"}}]}),
+            )
+        }
+        let (base, _) = serve(partial).await;
+        assert!(probe_capabilities(&client(), &base, "qwen", None).await["text"].is_null());
+        let (base, _) = serve(unrelated).await;
+        assert_eq!(
+            probe_capabilities(&client(), &base, "qwen", None).await["text"],
+            false
+        );
+    }
+
+    #[tokio::test]
+    async fn short_local_probes_leave_room_for_reasoning_before_text() {
+        let (base, seen) = serve(capable).await;
+        probe_capabilities(&client(), &base, "qwen", None).await;
+        assert!(seen.lock().unwrap().iter().all(|(_, budget)| *budget >= 64));
+    }
+
+    #[tokio::test]
+    async fn tool_probe_requires_a_usable_call_id() {
+        fn without_id(body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+            let (status, mut reply) = capable(body);
+            if let Some(call) = reply.pointer_mut("/choices/0/message/tool_calls/0") {
+                call.as_object_mut().unwrap().remove("id");
+            }
+            (status, reply)
+        }
+        let (base, _) = serve(without_id).await;
+        let result = probe_capabilities(&client(), &base, "qwen", None).await;
+        assert_eq!(result["tools"], false, "{result}");
     }
 
     #[tokio::test]

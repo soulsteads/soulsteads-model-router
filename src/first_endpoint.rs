@@ -464,43 +464,30 @@ pub(super) fn list(config: &Path) -> io::Result<Vec<FirstEndpoint>> {
 
 pub(super) fn save(config: &Path, endpoint: &FirstEndpoint) -> io::Result<()> {
     validate(endpoint)?;
-    if endpoint.provider == "openai" {
-        let key = endpoint
-            .api_key
-            .as_deref()
-            .ok_or_else(|| invalid("An OpenAI API key is required"))?;
-        if list(config)?.iter().any(|e| e.alias == endpoint.alias) {
-            return Err(conflict());
-        }
-        let (_, dir) = config_directory(config)?;
-        let name =
-            CString::new(format!("openai-{}.key", endpoint.alias)).map_err(io::Error::other)?;
-        // The alias is not registered, so a key file under its name is left over
-        // from a removal that could not delete it. Replace it instead of
-        // reporting a conflict that only a manual delete could clear.
-        remove_key_file(&dir, &endpoint.alias)?;
-        write_new(&dir, &name, format!("{key}\n").as_bytes())?;
-        let result = write_managed(config, |endpoints| {
-            if endpoints.iter().any(|e| e.alias == endpoint.alias) {
-                return Err(conflict());
-            }
-            let mut stored = endpoint.clone();
-            stored.api_key = None;
-            endpoints.push(stored);
-            Ok(())
-        });
-        if result.is_err() {
-            // Best effort: the next save of this alias replaces a surviving file.
-            let _ = remove_key_file(&dir, &endpoint.alias);
-        }
-        return result;
-    }
-    write_managed(config, |endpoints| {
+    write_managed(config, |dir, endpoints| {
         if endpoints.iter().any(|e| e.alias == endpoint.alias) {
             return Err(conflict());
         }
-        endpoints.push(endpoint.clone());
-        Ok(())
+        if endpoint.provider == "openai" {
+            let key = endpoint
+                .api_key
+                .as_deref()
+                .ok_or_else(|| invalid("An OpenAI API key is required"))?;
+            let name =
+                CString::new(format!("openai-{}.key", endpoint.alias)).map_err(io::Error::other)?;
+            // Only the lock-held config can establish that an old key has
+            // no endpoint. Keep the new key on an uncertain config write;
+            // a later locked save can replace it if the alias is still absent.
+            remove_key_file(dir, &endpoint.alias)?;
+            write_new(dir, &name, format!("{key}\n").as_bytes())?;
+            // Make the key's directory entry durable before any config can
+            // refer to it, even if the later config directory sync fails.
+            dir.sync_all()?;
+        }
+        let mut stored = endpoint.clone();
+        stored.api_key = None;
+        endpoints.push(stored);
+        Ok(None)
     })
 }
 
@@ -519,31 +506,19 @@ fn remove_key_file(dir: &File, alias: &str) -> io::Result<()> {
 }
 
 pub(super) fn remove(config: &Path, alias: &str) -> io::Result<()> {
-    let was_openai = list(config)?
-        .iter()
-        .any(|e| e.alias == alias && e.provider == "openai");
-    write_managed(config, |endpoints| {
-        let before = endpoints.len();
-        endpoints.retain(|e| e.alias != alias);
-        if endpoints.len() == before {
-            return Err(conflict());
-        }
-        Ok(())
-    })?;
-    if was_openai {
-        // The endpoint is already gone. A key file that survives is replaced the
-        // next time this alias is saved, so report it rather than fail the removal.
-        let (_, dir) = config_directory(config)?;
-        if let Err(error) = remove_key_file(&dir, alias) {
-            tracing::warn!(%error, "removed endpoint but could not delete its key file");
-        }
-    }
-    Ok(())
+    write_managed(config, |_, endpoints| {
+        let index = endpoints
+            .iter()
+            .position(|e| e.alias == alias)
+            .ok_or_else(conflict)?;
+        let removed = endpoints.remove(index);
+        Ok((removed.provider == "openai").then_some(removed.alias))
+    })
 }
 
 fn write_managed(
     config: &Path,
-    change: impl FnOnce(&mut Vec<FirstEndpoint>) -> io::Result<()>,
+    change: impl FnOnce(&File, &mut Vec<FirstEndpoint>) -> io::Result<Option<String>>,
 ) -> io::Result<()> {
     let (path, dir) = config_directory(config)?;
     // SAFETY: flock acts on the live private directory FD. CLI and console share this lock.
@@ -557,8 +532,8 @@ fn write_managed(
     }
     let (before, original) = snapshot(&dir, CONFIG, 65536)?;
     let mut endpoints = parse_managed(&path, &before)?;
-    change(&mut endpoints)?;
     let (_, key) = snapshot(&dir, KEY, 256)?;
+    let delete_key_after_publish = change(&dir, &mut endpoints)?;
     let bytes = policy_many(&path, &endpoints)?;
     let parsed = serde_yaml::from_slice(&bytes).map_err(io::Error::other)?;
     config::load_parsed(parsed).map_err(io::Error::other)?;
@@ -591,6 +566,13 @@ fn write_managed(
         || (m.dev(), m.ino()) != (staged.dev(), staged.ino())
     {
         return Err(io::Error::other("Could not confirm the saved config"));
+    }
+    // Keep cleanup inside the same transaction so it cannot delete a key
+    // installed by a successful re-add of this alias.
+    if let Some(alias) = delete_key_after_publish
+        && let Err(error) = remove_key_file(&dir, &alias).and_then(|()| dir.sync_all())
+    {
+        tracing::warn!(%error, "removed endpoint but could not confirm key file deletion");
     }
     Ok(())
 }
@@ -748,6 +730,29 @@ mod openai_endpoint_tests {
         assert_eq!(
             fs::metadata(&stale).unwrap().permissions().mode() & 0o077,
             0
+        );
+    }
+
+    #[test]
+    fn losing_the_directory_lock_leaves_cloud_key_and_config_unchanged() {
+        let (_root, state) = managed_state();
+        let config = state.join("config.yaml");
+        let original_policy = fs::read(&config).unwrap();
+        let key_name = c"openai-cloud-chat.key";
+        let original_key = b"unregistered synthetic key file\n";
+        let (_, locked_dir) = config_directory(&config).unwrap();
+        write_new(&locked_dir, key_name, original_key).unwrap();
+        // Another managed operation owns the directory transaction.
+        assert_eq!(
+            unsafe { libc::flock(locked_dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let error = save(&config, &openai("cloud-chat")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&config).unwrap(), original_policy);
+        assert_eq!(
+            fs::read(state.join("openai-cloud-chat.key")).unwrap(),
+            original_key
         );
     }
 

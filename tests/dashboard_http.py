@@ -30,7 +30,8 @@ MODEL = "qwen-fixture"
 
 
 @contextmanager
-def fixture_backend(*, complete_chat=False, on_chat=None):
+def fixture_backend(*, complete_chat=False, on_chat=None, health_status=200,
+                    advertise=True, on_post=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -45,9 +46,9 @@ def fixture_backend(*, complete_chat=False, on_chat=None):
 
         def do_GET(self):
             if self.path == "/v1/models":
-                self.reply({"data": [{"id": MODEL}]})
+                self.reply({"data": [{"id": MODEL}] if advertise else []})
             elif self.path == "/health":
-                self.reply({"status": "ok"})
+                self.reply({}, health_status)
             elif self.path == "/metrics":
                 self.reply({}, 501)
             elif self.path == "/slots":
@@ -56,6 +57,8 @@ def fixture_backend(*, complete_chat=False, on_chat=None):
                 self.reply({}, 404)
 
         def do_POST(self):
+            if on_post is not None:
+                on_post(self.path)
             length = int(self.headers.get("Content-Length", 0))
             if self.path != "/v1/chat/completions" or not 0 < length < 4096:
                 self.reply({}, 400)

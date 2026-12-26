@@ -1770,6 +1770,24 @@
     const aliasInput = byId("first-endpoint-alias");
     const providerSelect = byId("first-endpoint-provider"), apiKeyInput = byId("first-endpoint-api-key");
     const lanesInput = byId("first-endpoint-lanes");
+    const contextInput = byId("first-endpoint-context");
+    let discoveryRevision = 0, saving = false, probing = false;
+    const syncSelection = () => {
+      submit.disabled = saving || probing || !modelSelect.value;
+      probe.disabled = probing || !modelSelect.value;
+    };
+    const clearDiscovery = () => {
+      discoveryRevision += 1;
+      const option = element("option", "Check live models first");
+      option.value = "";
+      modelSelect.replaceChildren(option);
+      contextInput.value = "";
+      syncSelection();
+    };
+    const endpointChanged = () => {
+      clearDiscovery();
+      message.textContent = "Endpoint changed. Check live models again.";
+    };
     const syncProvider = () => {
       const openai = providerSelect.value === "openai";
       byId("first-endpoint-openai-key-wrap").hidden = !openai;
@@ -1777,9 +1795,13 @@
       urlInput.readOnly = openai;
       urlInput.value = openai ? "https://api.openai.com/v1" : (urlInput.value === "https://api.openai.com/v1" ? "" : urlInput.value);
       if (openai && lanesInput.value === "1") lanesInput.value = "4";
+      clearDiscovery();
       message.textContent = openai ? "Enter your OpenAI API key, then check live models." : "Enter a server URL, then check which models are live.";
     };
     providerSelect.addEventListener("change", syncProvider);
+    urlInput.addEventListener("input", endpointChanged);
+    apiKeyInput.addEventListener("input", endpointChanged);
+    clearDiscovery();
     const path = "/dashboard/setup/endpoints";
     const options = { credentials: "same-origin", cache: "no-store", redirect: "error" };
     panel.hidden = false;
@@ -1807,13 +1829,17 @@
       message.textContent = notice || (endpointForm.hidden ? "This config is not managed by endpoint setup. Review config.yaml." : "Enter a server URL, then check which models are live.");
     }
     discover.addEventListener("click", async () => {
+      clearDiscovery();
+      const revision = discoveryRevision;
       discover.disabled = true; message.textContent = "Checking live models…";
       try {
         const response = await fetch(`${path}/discover`, { ...options, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ base_url: urlInput.value.trim(), provider: providerSelect.value, api_key: apiKeyInput.value.trim() || null }) });
         const result = await response.json();
+        if (revision !== discoveryRevision) return;
         if (!response.ok) throw new Error(result.error || "Discovery failed");
-        modelSelect.replaceChildren();
-        for (const model of result.models || []) {
+        const models = result.live && Array.isArray(result.models) ? result.models : [];
+        if (models.length) modelSelect.replaceChildren();
+        for (const model of models) {
           const id = typeof model === "string" ? model : model.id;
           const context = typeof model === "object" ? model.context_limit : null;
           const option = element("option", context ? `${id} · ${Number(context).toLocaleString()} context` : id);
@@ -1821,39 +1847,45 @@
         }
         const applyContext = () => {
           const context = modelSelect.selectedOptions[0]?.dataset.context;
-          if (context) byId("first-endpoint-context").value = context;
+          contextInput.value = context || "";
+          syncSelection();
         };
         modelSelect.onchange = applyContext; applyContext();
-        if (!modelSelect.childElementCount) {
-          const option = element("option", "No live models found"); option.value = ""; modelSelect.append(option);
+        if (models.length && !aliasInput.value) {
+          aliasInput.value = (typeof models[0] === "string" ? models[0] : models[0].id).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64) || "local-chat";
         }
-        if (result.models?.length && !aliasInput.value) {
-          aliasInput.value = (typeof result.models[0] === "string" ? result.models[0] : result.models[0].id).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64) || "local-chat";
-        }
-        message.textContent = result.live ? `${result.models.length} live model(s) found. Choose one and save.` :
+        message.textContent = result.live ? `${models.length} live model(s) found. Choose one and save.` :
           result.healthy ? "Server is healthy but advertises no models." : "Server did not answer health/model checks. It may be offline.";
-      } catch (error) { message.textContent = error.message || "Could not check live models."; }
+      } catch (error) { if (revision === discoveryRevision) message.textContent = error.message || "Could not check live models."; }
       finally { discover.disabled = false; }
     });
     probe.addEventListener("click", async () => {
-      probe.disabled = true; message.textContent = "Probing text, tools, structured output, and streaming…";
+      const revision = discoveryRevision, model = modelSelect.value;
+      probing = true; syncSelection(); message.textContent = "Probing text, tools, structured output, and streaming…";
       try {
         const response = await fetch(`${path}/discover`, { ...options, method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ base_url: urlInput.value.trim(), provider: providerSelect.value, api_key: apiKeyInput.value.trim() || null, model: modelSelect.value || null, probe: true }) });
+          body: JSON.stringify({ base_url: urlInput.value.trim(), provider: providerSelect.value, api_key: apiKeyInput.value.trim() || null, model, probe: true }) });
         const result = await response.json();
+        if (revision !== discoveryRevision) return;
         if (!response.ok) throw new Error(result.error || "Probe failed");
+        if (!result.live || !result.models?.some(item => item.id === modelSelect.value)) {
+          clearDiscovery();
+          message.textContent = "No live model to probe. Check live models first.";
+          return;
+        }
+        if (model !== modelSelect.value) return;
         const c = result.capabilities;
         // A null result means the test was inconclusive (timeout, rate limit, or an exhausted reasoning budget).
         const verdict = (value) => value === true ? "yes" : value === false ? "no" : "unknown";
         message.textContent = c ? `Capabilities for ${c.model}: text ${verdict(c.text)}, tools ${verdict(c.tools)}, structured output ${verdict(c.structured_output)}, streaming ${verdict(c.streaming)} (${c.latency_ms} ms).`
           : "No live model to probe. Check live models first.";
-      } catch (error) { message.textContent = error.message || "Could not probe capabilities."; }
-      finally { probe.disabled = false; }
+      } catch (error) { if (revision === discoveryRevision && model === modelSelect.value) message.textContent = error.message || "Could not probe capabilities."; }
+      finally { probing = false; syncSelection(); }
     });
     endpointForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (submit.disabled || endpointForm.hidden) return;
-      submit.disabled = true; message.textContent = "Saving endpoint…";
+      saving = true; syncSelection(); message.textContent = "Saving endpoint…";
       const endpoint = Object.fromEntries(new FormData(endpointForm));
       endpoint.context_limit = Number(endpoint.context_limit);
       endpoint.lanes = Number(endpoint.lanes);
@@ -1861,14 +1893,13 @@
       try {
         const response = await fetch(path, { ...options, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(endpoint) });
         if (response.status === 201) {
-          endpointForm.reset(); byId("first-endpoint-context").value = "32768"; lanesInput.value = "1"; syncProvider();
-          modelSelect.replaceChildren(element("option", "Check live models first"));
+          endpointForm.reset(); lanesInput.value = "1"; syncProvider();
           await check(`Endpoint saved. ${restart}`); return;
         }
         const result = await response.json();
         message.textContent = typeof result.error === "string" ? result.error : "Could not save endpoint.";
       } catch { message.textContent = "Could not confirm the save. Reload to check."; }
-      finally { submit.disabled = false; }
+      finally { saving = false; syncSelection(); }
     });
     void check().catch(() => { message.textContent = "Could not check endpoint setup. Reload and sign in again if needed."; });
   }

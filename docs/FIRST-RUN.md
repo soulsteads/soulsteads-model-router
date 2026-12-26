@@ -50,8 +50,12 @@ operator account. On later sign-ins use your operator credential, not that
 code or the inference key.
 
 In **Model endpoints**, choose **Local / Tailnet server** or **OpenAI cloud**,
-then enter the public alias, exact model ID, tested context limit, and
-concurrent lanes. For OpenAI, enter your API key and use **Check live models**;
+then use **Check live models**. Local chat discovery requires a healthy
+`GET /health` and a model advertised by `GET /v1/models`. Choose a model,
+confirm the discovered context limit (or enter the tested limit if not
+advertised), and set its public alias and concurrent lanes. If you change
+the server URL, provider, or API key, check live models again before saving.
+For OpenAI, enter your API key before checking live models;
 Router verifies the key and model against `GET https://api.openai.com/v1/models`
 before saving. The key is stored in a private `openai-<alias>.key` file beside
 `config.yaml`, never in the config, status, or telemetry. The managed client
@@ -79,7 +83,8 @@ Router sends inference only after the server passes its health check. The
 default is `GET /health` on the same server, outside `/v1`. If your server uses
 a different readiness path (for example, `/ready`), save the endpoint first,
 then set `health_path` on its entry under `routes` in `config.yaml` before
-starting Router. The setup form and CLI do not probe the server.
+starting Router. The CLI does not probe the server; use it to register a
+local chat server whose health check is not `/health`.
 
 To add more routes or configure credentials or tools, edit a
 [normal Router config](SETUP.md#prerequisites).

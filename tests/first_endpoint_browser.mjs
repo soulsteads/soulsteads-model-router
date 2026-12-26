@@ -30,7 +30,51 @@ try {
     await panel.getByLabel("Server URL").fill(endpoint.base_url);
     await panel.getByRole("button", { name: "Check live models", exact: true }).click();
     await panel.getByText(/live model\(s\) found/).waitFor();
-    await panel.getByLabel("Live model").selectOption(endpoint.model);
+    const liveModel = panel.getByLabel("Live model");
+    await liveModel.selectOption(endpoint.model);
+    await panel.getByLabel("Server URL").fill(`${endpoint.base_url}/changed`);
+    assert.equal(await liveModel.inputValue(), "", "editing the URL invalidates the selected model");
+    assert.ok(await panel.getByRole("button", { name: "Save endpoint", exact: true }).isDisabled());
+    await panel.getByLabel("Server URL").fill(endpoint.base_url);
+    await panel.getByRole("button", { name: "Check live models", exact: true }).click();
+    await panel.getByText(/live model\(s\) found/).waitFor();
+    await liveModel.selectOption(endpoint.model);
+    const discoveryPath = `${origin}/dashboard/setup/endpoints/discover`;
+    let releaseProbe, observeProbe, earlySaves = 0;
+    const hold = new Promise(resolve => { releaseProbe = resolve; });
+    const probeSent = new Promise(resolve => { observeProbe = resolve; });
+    const savePath = `${origin}/dashboard/setup/endpoints`;
+    await page.route(savePath, route => {
+      if (route.request().method() !== "POST") return route.continue();
+      earlySaves++;
+      return route.fulfill({ status: 409, json: { error: "unexpected save during probe" } });
+    });
+    await page.route(discoveryPath, async route => {
+      if (!route.request().postDataJSON().probe) return route.continue();
+      observeProbe();
+      await hold;
+      await route.fulfill({ json: { healthy: false, live: false, models: [], capabilities: null } });
+    });
+    await panel.getByLabel("Tested context limit").fill(String(endpoint.context_limit));
+    await panel.getByRole("button", { name: "Probe capabilities", exact: true }).click();
+    await probeSent;
+    try {
+      const save = panel.getByRole("button", { name: "Save endpoint", exact: true });
+      await save.evaluate(button => button.click());
+      assert.ok(await save.isDisabled(), "saving must wait for the in-flight readiness probe");
+    } finally {
+      releaseProbe();
+    }
+    await panel.getByText(/No live model to probe/).waitFor();
+    assert.equal(earlySaves, 0);
+    assert.equal(await liveModel.inputValue(), "", "a failed readiness recheck invalidates the model");
+    assert.equal(await panel.getByLabel("Tested context limit").inputValue(), "");
+    assert.ok(await panel.getByRole("button", { name: "Save endpoint", exact: true }).isDisabled());
+    await page.unroute(discoveryPath);
+    await page.unroute(savePath);
+    await panel.getByRole("button", { name: "Check live models", exact: true }).click();
+    await panel.getByText(/live model\(s\) found/).waitFor();
+    await liveModel.selectOption(endpoint.model);
     await panel.getByLabel("Tested context limit").fill(String(endpoint.context_limit));
     const [response] = await Promise.all([
       page.waitForResponse(r => r.url() === `${origin}/dashboard/setup/endpoints` && r.request().method() === "POST"),

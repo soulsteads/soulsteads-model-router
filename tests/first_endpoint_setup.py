@@ -80,6 +80,25 @@ def catalog(key):
     return [item["id"] for item in json.loads(data)["data"]]
 
 
+def discovery_readiness(cookie):
+    attempted = []
+    with fixture_backend(health_status=503, on_post=attempted.append) as unready:
+        code, _, body = manage(FORM + "/discover", {
+            "base_url": f"http://127.0.0.1:{unready}/v1", "model": MODEL, "probe": True,
+        }, cookie)
+        assert code == 200
+        result = json.loads(body)
+        assert (result, attempted) == ({"healthy": False, "live": False, "models": [],
+                                        "capabilities": None}, [])
+    with fixture_backend(advertise=False) as empty:
+        code, _, body = manage(FORM + "/discover", {
+            "base_url": f"http://127.0.0.1:{empty}/v1",
+        }, cookie)
+        assert code == 200
+        assert json.loads(body) == {"healthy": True, "live": False, "models": [],
+                                    "capabilities": None}
+
+
 def run(binary, parent, port):
     state = parent / "browser-router"
     endpoint = {"alias": "local-chat", "base_url": f"http://127.0.0.1:{port}/v1",
@@ -125,6 +144,7 @@ def run(binary, parent, port):
         status, headers, _ = manage("/dashboard/setup", account | {"code": code})
         assert status == 204
         cookie = headers["Set-Cookie"].split(";", 1)[0]
+        discovery_readiness(cookie)
         h = {"Cookie": cookie}
         assert b"data-first-endpoint" in request(4012, "/dashboard", headers=h)[2]
         assert json.loads(request(4012, FORM, headers=h)[2]) == {"can_save": True, "endpoints": []}

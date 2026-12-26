@@ -112,14 +112,14 @@ input, select, textarea { color: var(--text); background: var(--surface); border
           <input id="first-endpoint-api-key" name="api_key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="sk-…">
         </div>
         <button id="first-endpoint-discover" type="button">Check live models</button>
-        <button id="first-endpoint-probe" type="button">Probe capabilities</button>
+        <button id="first-endpoint-probe" type="button" disabled>Probe capabilities</button>
         <label class="filter-label" for="first-endpoint-model">Live model</label>
         <select id="first-endpoint-model" name="model" required><option value="">Check live models first</option></select>
         <label class="filter-label" for="first-endpoint-context">Tested context limit</label>
-        <input id="first-endpoint-context" name="context_limit" type="number" min="256" max="2000000" value="32768" required>
+        <input id="first-endpoint-context" name="context_limit" type="number" min="256" max="2000000" required>
         <label class="filter-label" for="first-endpoint-lanes">Concurrent lanes</label>
         <input id="first-endpoint-lanes" name="lanes" type="number" min="1" max="64" value="1" required>
-        <button id="first-endpoint-submit" type="submit">Save endpoint</button>
+        <button id="first-endpoint-submit" type="submit" disabled>Save endpoint</button>
       </form>
       <div id="first-endpoint-list"></div>
       <p id="first-endpoint-status" class="section-note" role="status" tabindex="-1"></p>
