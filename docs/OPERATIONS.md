@@ -8,7 +8,7 @@ Set `CONFIG` to the policy used by the **running** listener, not an example or a
 old deployment copy.
 
 ```sh
-CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/soulsteads-router/config.yaml"
+CONFIG="$HOME/.soulsteads/router/config.yaml"
 ```
 
 ## Inspect live status
@@ -25,7 +25,9 @@ policy directory to be private and writable. Verifier-store policies put the
 socket in the private store directory.
 
 Without an explicit policy path, `soulsteads-router status` uses `SOULSTEADS_ROUTER_CONFIG`, then
-`$XDG_CONFIG_HOME/soulsteads-router/config.yaml` or `~/.config/soulsteads-router/config.yaml`.
+`~/.soulsteads/router/config.yaml` in source builds with the new default.
+For a Linux system service use `soulsteads-router status /etc/soulsteads/router/config.yaml`
+with the service account (or an administrator authorized to inspect it).
 Remote clients can use operator-authenticated HTTP `/status` instead. See the
 [setup request example](SETUP.md#4-check-from-another-terminal) for reading a key
 from disk without putting its value into command-line arguments.

@@ -13,7 +13,7 @@ its configuration and telemetry interfaces. Before deploying it:
 
 - Back up the existing policy and provider credential stores. Move or copy
   them securely to the `soulsteads-router` configuration directory (normally
-  `${XDG_CONFIG_HOME:-$HOME/.config}/soulsteads-router`), preserving ownership and
+  `$HOME/.soulsteads/router`), preserving ownership and
   permissions, or keep explicit paths. Check absolute paths in the policy and
   generated or hand-written units. Validate the new policy path with
   `soulsteads-router --check-config` before switching services.

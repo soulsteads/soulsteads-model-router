@@ -49,7 +49,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             (Some(account), config_home)
         }
     };
-    let config = absolute_clean(&config_home.join("soulsteads-router/config.yaml"))?;
+    let config = match install.scope {
+        Scope::User => absolute_clean(&crate::layout::user_policy()?)?,
+        Scope::System => PathBuf::from(crate::layout::SYSTEM_CONFIG),
+    };
     let (directory, name, unit) = if cfg!(target_os = "macos") {
         if install.scope == Scope::System {
             return Err("macOS service install supports a per-user LaunchAgent; use --user".into());
@@ -282,6 +285,10 @@ fn unit_text(
     text.push_str(&format!("ExecStart={executable} {config}\n"));
     if scope == Scope::System {
         text.push_str(&format!("ReadWritePaths={config_state}\n"));
+        text.push_str("RuntimeDirectory=soulsteads-router\nRuntimeDirectoryMode=0700\nStateDirectory=soulsteads/router\nStateDirectoryMode=0700\n");
+        // Config may contain private provider/key references. Runtime files
+        // must use the service's private runtime/state directories.
+        text.push_str("UMask=0077\n");
     }
     text.push_str("Restart=on-failure\nRestartSec=3\nNoNewPrivileges=yes\n");
     if scope == Scope::System {
@@ -441,7 +448,7 @@ mod tests {
     fn generated_units_keep_environment_and_exec_quoting_context_specific() {
         let executable = Path::new("/opt/router $cash%/soulsteads-router");
         let config_home = Path::new("/var/lib/router $cash%");
-        let config = config_home.join("soulsteads-router/config.yaml");
+        let config = PathBuf::from("/home/router $cash%/.soulsteads/router/config.yaml");
         let account = Account {
             name: "router".into(),
             home: PathBuf::from("/var/lib/router-home $cash%"),
@@ -449,7 +456,7 @@ mod tests {
 
         let user = unit_text(executable, &config, Scope::User, None, config_home).unwrap();
         assert!(user.contains("Environment=\"XDG_CONFIG_HOME=/var/lib/router $cash%%\""));
-        assert!(user.contains("ExecStart=\"/opt/router $$cash%%/soulsteads-router\" \"/var/lib/router $$cash%%/soulsteads-router/config.yaml\""));
+        assert!(user.contains("ExecStart=\"/opt/router $$cash%%/soulsteads-router\" \"/home/router $$cash%%/.soulsteads/router/config.yaml\""));
         assert!(user.contains("RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX"));
         assert!(user.contains("WantedBy=default.target"));
         assert!(!user.contains("ProtectSystem="));
@@ -459,7 +466,7 @@ mod tests {
 
         let system = unit_text(
             executable,
-            &config,
+            Path::new(crate::layout::SYSTEM_CONFIG),
             Scope::System,
             Some(&account),
             config_home,
@@ -467,7 +474,12 @@ mod tests {
         .unwrap();
         assert!(system.contains("User=router"));
         assert!(system.contains("Environment=\"HOME=/var/lib/router-home $cash%%\""));
-        assert!(system.contains("ReadWritePaths=\"/var/lib/router $cash%%/soulsteads-router\""));
+        assert!(system.contains("ReadWritePaths=\"/etc/soulsteads/router\""));
+        assert!(system.contains("RuntimeDirectory=soulsteads-router"));
+        assert!(system.contains("RuntimeDirectoryMode=0700"));
+        assert!(system.contains("StateDirectory=soulsteads/router"));
+        assert!(system.contains("StateDirectoryMode=0700"));
+        assert!(system.contains("ExecStartPre=") && system.contains(crate::layout::SYSTEM_CONFIG));
         assert!(system.contains("ProtectSystem=strict"));
         assert!(system.contains("ProtectHome=read-only"));
         assert!(system.contains("PrivateTmp=yes"));

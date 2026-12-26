@@ -17,6 +17,7 @@ mod dashboard_onboard;
 mod embedding_audio;
 mod first_endpoint;
 mod key_manager;
+mod layout;
 mod status;
 mod status_cli;
 
@@ -712,7 +713,7 @@ const CLI_HELP: &str = "Route OpenAI-compatible requests across your own inferen
   soulsteads-router reload CONFIG.yaml
   soulsteads-router status [CONFIG.yaml] [--json]
   soulsteads-router dashboard onboard PORT SETUP_CODE_FILE NEW_KEY_FILE
-  soulsteads-router setup init DIR
+  soulsteads-router setup init [DIR]
   soulsteads-router setup add-endpoint DIR ALIAS BASE_URL MODEL CONTEXT
   soulsteads-router <keys|routing|service|hindsight|codex|copilot> ...
   soulsteads-router --help
@@ -780,15 +781,14 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         return key_manager::run(&args[1..]);
     }
     if args.first().is_some_and(|arg| arg == "status") {
-        let default = status_cli::default_policy_path();
         let (policy, json) = match &args[1..] {
-            [] => (default.as_path(), false),
-            [flag] if flag == "--json" => (default.as_path(), true),
-            [path] => (Path::new(path), false),
-            [path, flag] if flag == "--json" => (Path::new(path), true),
+            [] => (layout::user_policy()?, false),
+            [flag] if flag == "--json" => (layout::user_policy()?, true),
+            [path] => (PathBuf::from(path), false),
+            [path, flag] if flag == "--json" => (PathBuf::from(path), true),
             _ => return Err("usage: soulsteads-router status [CONFIG.yaml] [--json]".into()),
         };
-        return status_cli::run(policy, json).await;
+        return status_cli::run(&policy, json).await;
     }
     if let [command, config_path] = args.as_slice()
         && command == "reload"

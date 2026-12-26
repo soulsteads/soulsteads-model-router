@@ -110,6 +110,11 @@ pub(super) fn bind_auth_control(store: &Path) -> io::Result<(UnixListener, PathB
 pub(super) fn policy_control_path(policy: &Path, store: Option<&Path>) -> PathBuf {
     // A policy may live in a shared/read-only repository directory. With a
     // verifier store, use its existing private, service-writable directory.
+    if store.is_none() && policy == Path::new(crate::layout::SYSTEM_CONFIG) {
+        // Systemd creates this private runtime directory for the non-root
+        // service. Read-only system config does not contain a live socket.
+        return PathBuf::from(crate::layout::SYSTEM_CONTROL_SOCKET);
+    }
     let mut path = store.unwrap_or(policy).as_os_str().to_os_string();
     path.push(".policy.sock");
     PathBuf::from(path)
