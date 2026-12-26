@@ -44,6 +44,7 @@
     method.querySelector('[value="both"]').disabled = !(setup && modes.key && modes.password);
     method.querySelector('[value="both"]').hidden = !setup;
     byId("operator-method-wrap").hidden = !(modes.key && modes.password);
+    byId("operator-toggle").hidden = !(modes.key && modes.password);
     method.value = modes.key ? "key" : "password";
     update();
     fields.disabled = false;
@@ -53,6 +54,11 @@
     return;
   }
   method.addEventListener("change", update);
+  byId("operator-toggle").addEventListener("click", () => {
+    method.value = method.value === "key" ? "password" : "key";
+    byId("operator-toggle").textContent = method.value === "key" ? "Use username and password instead" : "Use a key instead";
+    update();
+  });
   const confirm = byId("operator-continue");
   const revealNotice = byId("operator-reveal-notice");
   const revealKey = byId("operator-generated-key");

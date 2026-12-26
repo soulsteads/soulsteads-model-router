@@ -1,7 +1,7 @@
 use crate::{Runtime, audit_identity, audit_sink};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -208,6 +208,14 @@ pub(crate) struct RequestAudit {
     requested_alias: Option<String>,
     policy_reason: Option<&'static str>,
     selected: Option<RouteSelection>,
+    /// Hashes of the last 8 output words, as a ring indexed by `words_seen`.
+    tail: [u64; 8],
+    words_seen: u64,
+    shingles: HashMap<u64, u16>,
+    repetition_reported: bool,
+    /// Fingerprint of the request input, so identical prompts count once.
+    input_fingerprint: Option<u64>,
+    loop_shingles: HashSet<u64>,
 }
 
 struct RouteSelection {
@@ -246,7 +254,9 @@ impl RouteReceipt {
         if age > Duration::from_secs(300) {
             return None;
         }
-        let address_scope = if route.kind == crate::RouteKind::Systemone {
+        let address_scope = if route.kind == crate::RouteKind::Cloud {
+            Some("cloud")
+        } else if route.kind == crate::RouteKind::Systemone {
             route.private_http_ip.map(|ip| {
                 let [first, second, ..] = ip.octets();
                 if ip.is_loopback() {
@@ -334,12 +344,42 @@ pub(crate) fn context(
         requested_alias: None,
         policy_reason: None,
         selected: None,
+        tail: [0; 8],
+        words_seen: 0,
+        shingles: HashMap::new(),
+        repetition_reported: false,
+        input_fingerprint: None,
+        loop_shingles: HashSet::new(),
     }))
 }
 fn current(update: impl FnOnce(&mut RequestAudit)) {
     if let Some(context) = request_context() {
         update(&mut context.lock().unwrap_or_else(|error| error.into_inner()));
     }
+}
+fn telemetry(request: &RequestAudit, stage: &'static str, detail: impl Into<String>) {
+    telemetry_for_route(request, &request.route, stage, detail);
+}
+
+fn telemetry_for_route(
+    request: &RequestAudit,
+    route: &str,
+    stage: &'static str,
+    detail: impl Into<String>,
+) {
+    crate::realtime_telemetry::record(
+        request.request_id.as_deref(),
+        stage,
+        request.endpoint,
+        route,
+        request
+            .selected
+            .as_ref()
+            .map(|s| s.alias.as_str())
+            .or(request.requested_alias.as_deref()),
+        request.started.elapsed().as_millis() as u64,
+        detail,
+    );
 }
 pub(crate) fn bind(runtime: &Arc<Runtime>) {
     current(|request| {
@@ -364,6 +404,9 @@ pub(crate) fn category(class: &str) {
     });
 }
 
+pub(crate) fn rejection(reason: &'static str) {
+    current(|request| telemetry(request, "rejected", reason));
+}
 pub(crate) fn requested_alias(alias: &str) {
     current(|request| request.requested_alias = Some(label(alias).to_owned()));
 }
@@ -383,6 +426,14 @@ pub(crate) fn route_selection(alias: &str, selected: &crate::routing::SelectedRo
             status_at_attempt: None,
             prior_attempt: (request.attempts > 0).then_some(request.last_attempt_outcome),
         });
+        // The attempt has not started yet, so request.route still identifies
+        // the previous attempt (or is unselected on the first attempt).
+        let route = request
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.policy.routes.get(selected.idx))
+            .map_or("unknown", |route| label(&route.config.name));
+        telemetry_for_route(request, route, "route_selected", selected.reason);
     });
 }
 
@@ -441,6 +492,11 @@ impl<'runtime> Attempt<'runtime> {
                 route_status,
                 "upstream attempt started"
             );
+            telemetry(
+                &request,
+                "attempt_started",
+                format!("attempt {}", request.attempts),
+            );
             request.attempts
         } else {
             0
@@ -486,6 +542,7 @@ impl<'runtime> Attempt<'runtime> {
                 http_status,
                 "upstream attempt finished"
             );
+            telemetry(&request, "attempt_finished", outcome);
         }
     }
 }
@@ -494,8 +551,132 @@ impl Drop for Attempt<'_> {
         self.finish("cancelled", None);
     }
 }
+/// Distinct sampled 8-word windows shared with other prompts before a request
+/// counts as looping. Windows are sampled one in `SHINGLE_SAMPLE`, so six
+/// samples are about 24 windows (roughly 31 consecutive words), which keeps a
+/// stock opening line from counting.
+const LOOP_SHINGLES: usize = 6;
+const SHINGLE_SAMPLE: u64 = 4;
+
+fn output_text(value: &Value) -> Option<&str> {
+    if let Some(text) = value.get("delta").and_then(Value::as_str) {
+        return Some(text);
+    }
+    value.get("choices")?.as_array()?.iter().find_map(|choice| {
+        let delta = choice.get("delta")?;
+        delta
+            .get("content")
+            .and_then(Value::as_str)
+            .or_else(|| delta.get("reasoning_content").and_then(Value::as_str))
+            .or_else(|| delta.get("reasoning").and_then(Value::as_str))
+    })
+}
+
+/// Case-folded hash of a word without its surrounding punctuation, computed
+/// without allocating. `None` when nothing alphanumeric remains.
+fn word_hash(word: &str) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut any = false;
+    for c in word
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .chars()
+        .flat_map(char::to_lowercase)
+    {
+        c.hash(&mut hasher);
+        any = true;
+    }
+    any.then(|| hasher.finish())
+}
+
+fn hash_input(value: &Value, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    match value {
+        Value::Null => 0u8.hash(hasher),
+        Value::Bool(b) => b.hash(hasher),
+        Value::Number(n) => n.to_string().hash(hasher),
+        Value::String(text) => text.hash(hasher),
+        Value::Array(items) => items.iter().for_each(|item| hash_input(item, hasher)),
+        Value::Object(map) => map.iter().for_each(|(key, item)| {
+            key.hash(hasher);
+            hash_input(item, hasher);
+        }),
+    }
+}
+
+/// Records which prompt this request answers. Cross-request loop detection
+/// counts distinct prompts, so a retry or a temperature-0 replay of the same
+/// prompt, which legitimately repeats its output, never raises an alert.
+pub(crate) fn input_fingerprint(request: &Value) {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut found = false;
+    for key in ["messages", "input", "instructions", "prompt"] {
+        if let Some(part) = request.get(key) {
+            found = true;
+            hash_input(part, &mut hasher);
+        }
+    }
+    if found {
+        let fingerprint = hasher.finish();
+        current(|request| request.input_fingerprint = Some(fingerprint));
+    }
+}
+
 pub(crate) fn observe(value: &Value, output_kind: Option<&'static str>) {
     current(|request| {
+        if let Some(text) = output_text(value) {
+            let mut sampled: Vec<u64> = Vec::new();
+            for word in text.split_whitespace() {
+                let Some(hash) = word_hash(word) else {
+                    continue;
+                };
+                request.tail[(request.words_seen % 8) as usize] = hash;
+                request.words_seen += 1;
+                if request.words_seen < 8 {
+                    continue;
+                }
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                for offset in 0..8 {
+                    request.tail[((request.words_seen + offset) % 8) as usize].hash(&mut hasher);
+                }
+                let shingle = hasher.finish();
+                let count = request.shingles.entry(shingle).or_insert(0);
+                *count = count.saturating_add(1);
+                if *count >= 3 && !request.repetition_reported {
+                    request.repetition_reported = true;
+                    telemetry(
+                        request,
+                        "repetition_detected",
+                        "same 8-word sequence repeated at least 3 times",
+                    );
+                }
+                if shingle.is_multiple_of(SHINGLE_SAMPLE)
+                    && request.loop_shingles.len() < LOOP_SHINGLES
+                {
+                    sampled.push(shingle);
+                }
+            }
+            if request.shingles.len() > 4096 {
+                request.shingles.clear();
+            }
+            // One lock acquisition per output chunk, and none at all for
+            // requests without a prompt fingerprint or after reporting.
+            if let Some(fingerprint) = request.input_fingerprint.filter(|_| !sampled.is_empty()) {
+                for shared in crate::realtime_telemetry::observe_shingles(fingerprint, &sampled) {
+                    if request.loop_shingles.insert(shared)
+                        && request.loop_shingles.len() == LOOP_SHINGLES
+                    {
+                        telemetry(
+                            request,
+                            "agent_loop_detected",
+                            "long output passage shared by at least 3 different prompts within 5 minutes",
+                        );
+                    }
+                }
+            }
+        }
         request.usage.merge(Usage::read(value));
         request.reported_model |= value.get("model").is_some()
             || (request.endpoint == "responses"
@@ -512,6 +693,7 @@ pub(crate) fn observe(value: &Value, output_kind: Option<&'static str>) {
                 output_kind = kind,
                 "request first output"
             );
+            telemetry(request, "first_output", kind);
         }
     });
 }
@@ -609,6 +791,7 @@ pub(crate) fn meaningful(value: &Value, responses: bool) -> Option<&'static str>
 }
 pub(crate) fn headers(context: &Context, elapsed: u64) {
     let request = context.lock().unwrap_or_else(|error| error.into_inner());
+    telemetry(&request, "headers", format!("{elapsed} ms to headers"));
     if request.endpoint != "other"
         && let Some(runtime) = &request.runtime
     {
@@ -700,12 +883,101 @@ pub(crate) fn terminal(context: &Context, status: u16, message: &'static str) {
                 }
             });
     }
+    telemetry(&request, "terminal", outcome);
     tracing::info!(message,status,elapsed_ms=elapsed,outcome,attempts=request.attempts,failed_attempts=request.failed_attempts,last_attempt_outcome=request.last_attempt_outcome,last_attempt_status=request.last_attempt_status,retries=request.attempts.saturating_sub(1),route=%request.route,class=%request.class,build_source_sha256=audit_identity::BUILD,policy_sha256=request.runtime.as_ref().map(|runtime|runtime.policy_digest.as_str()),policy_generation=request.runtime.as_ref().map(|runtime|runtime.policy_generation),first_output_ms=request.first_output,input_tokens=request.usage.input,output_tokens=request.usage.output,total_tokens=request.usage.total,backend_outcome=request.backend);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn realtime_route_selection_tracks_primary_and_fallback_through_completion() {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("client.key");
+        fs::write(&key, b"synthetic-audit-fixture-key-12345").unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        let path = dir.path().join("policy.yaml");
+        fs::write(
+            &path,
+            format!(
+                r#"
+bind: 127.0.0.1
+port: 4012
+listener_mode: loopback
+credentials:
+  - {{name: fixture, key_file: {}, aliases: [fixture-model], class: test, operator: true}}
+routes:
+  - {{name: primary, kind: local, base_url: 'http://127.0.0.1:18104/v1', model: fixture-model, safe_concurrency: 1, context_limit: 4096, adapter_version: mock-v1, capabilities: [text], enabled: true}}
+  - {{name: fallback, kind: local, base_url: 'http://127.0.0.1:18105/v1', model: fixture-model, safe_concurrency: 1, context_limit: 4096, adapter_version: mock-v1, capabilities: [text], enabled: true}}
+aliases:
+  fixture-model: {{context_limit: 4096, capabilities: [text], routes: [{{route: primary, priority: 10}}, {{route: fallback, priority: 20}}]}}
+"#,
+                key.display()
+            ),
+        )
+        .unwrap();
+        let runtime = crate::make_runtime(crate::config::load(&path).unwrap(), None).unwrap();
+        let request_id = "realtime-primary-fallback-fixture";
+        let context = context(Instant::now(), "chat", Some(request_id.into()));
+        CURRENT
+            .scope(context.clone(), async {
+                bind(&runtime);
+                requested_alias("fixture-model");
+                for (idx, reason, result, status) in [
+                    (0, "priority_tie", "invalid_body", 200),
+                    (1, "only_eligible", "validated", 200),
+                ] {
+                    let selected = crate::routing::SelectedRoute {
+                        idx,
+                        permit: runtime.semaphores[idx].clone().try_acquire_owned().unwrap(),
+                        reason,
+                        fallback_reason: (idx != 0).then_some("invalid_body"),
+                    };
+                    route_selection("fixture-model", &selected);
+                    Attempt::new(&runtime, idx).finish(result, Some(status));
+                }
+                observe(&json!({"model": "fixture-model"}), Some("text"));
+                backend("complete");
+                headers(&context, 1);
+                terminal(&context, 200, "request body completed");
+            })
+            .await;
+
+        let snapshot = crate::realtime_telemetry::snapshot(500);
+        let events: Vec<_> = snapshot["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter(|event| event["request_id"] == request_id)
+            .map(|event| {
+                assert_eq!(event["alias"], "fixture-model");
+                assert_eq!(event["endpoint"], "chat");
+                (
+                    event["stage"].as_str().unwrap(),
+                    event["route"].as_str().unwrap(),
+                    event["detail"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            events,
+            [
+                ("route_selected", "primary", "priority_tie"),
+                ("attempt_started", "primary", "attempt 1"),
+                ("attempt_finished", "primary", "invalid_body"),
+                ("route_selected", "fallback", "only_eligible"),
+                ("attempt_started", "fallback", "attempt 2"),
+                ("attempt_finished", "fallback", "validated"),
+                ("first_output", "fallback", "text"),
+                ("headers", "fallback", "1 ms to headers"),
+                ("terminal", "fallback", "recovered_after_retry"),
+            ]
+        );
+    }
 
     #[test]
     fn metrics_are_bounded_and_histogram_buckets_are_cumulative() {
@@ -736,6 +1008,85 @@ mod tests {
         assert_eq!(metrics.snapshot()["observations_dropped"], 1);
         for invalid in ["", "\n", "quoted\"", "ユニコード", &"x".repeat(65)] {
             assert_eq!(label(invalid), "unknown");
+        }
+    }
+}
+
+#[cfg(test)]
+mod loop_detection_tests {
+    use super::*;
+
+    /// A passage unique to one test, so parallel tests never share shingles.
+    fn passage(salt: &str) -> String {
+        (0..200)
+            .map(|i| format!("{salt}w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    async fn answer(id: &str, prompt: Option<&str>, text: &str) {
+        let context = context(Instant::now(), "chat", Some(id.into()));
+        CURRENT
+            .scope(context, async {
+                if let Some(prompt) = prompt {
+                    input_fingerprint(&json!({"messages":[{"role":"user","content":prompt}]}));
+                }
+                // Stream the passage in several chunks, as an upstream would.
+                for chunk in text.split(' ').collect::<Vec<_>>().chunks(25) {
+                    observe(&json!({"choices":[{"delta":{"content": format!("{} ", chunk.join(" "))}}]}), None);
+                }
+            })
+            .await;
+    }
+
+    fn flagged(id: &str) -> bool {
+        crate::realtime_telemetry::snapshot(500)["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["request_id"] == id && event["stage"] == "agent_loop_detected")
+    }
+
+    #[tokio::test]
+    async fn the_same_passage_for_three_different_prompts_is_a_loop() {
+        let text = passage("distinct");
+        answer("loop-distinct-1", Some("prompt one"), &text).await;
+        answer("loop-distinct-2", Some("prompt two"), &text).await;
+        assert!(!flagged("loop-distinct-1") && !flagged("loop-distinct-2"));
+        answer("loop-distinct-3", Some("prompt three"), &text).await;
+        assert!(flagged("loop-distinct-3"));
+    }
+
+    #[tokio::test]
+    async fn replaying_one_prompt_is_not_a_loop() {
+        let text = passage("replay");
+        for n in 0..5 {
+            answer(&format!("loop-replay-{n}"), Some("the same prompt"), &text).await;
+            assert!(!flagged(&format!("loop-replay-{n}")));
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_without_a_prompt_fingerprint_are_never_flagged() {
+        let text = passage("anonymous");
+        for n in 0..4 {
+            answer(&format!("loop-anonymous-{n}"), None, &text).await;
+            assert!(!flagged(&format!("loop-anonymous-{n}")));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_short_shared_opening_is_not_a_loop() {
+        let opening = "Sure, here is what I found about that topic for you today";
+        for n in 0..4 {
+            let text = format!("{opening} {}", passage(&format!("tail{n}")));
+            answer(
+                &format!("loop-opening-{n}"),
+                Some(&format!("prompt {n}")),
+                &text,
+            )
+            .await;
+            assert!(!flagged(&format!("loop-opening-{n}")));
         }
     }
 }

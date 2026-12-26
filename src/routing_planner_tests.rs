@@ -147,6 +147,150 @@ fn chat_value(text: &str) -> Value {
     json!({"model":"smart","messages":[{"role":"user","content":text}]})
 }
 
+fn add_managed_cloud(config: &mut config::Config) -> config::AliasRoute {
+    let mut route = config.routes[0].clone();
+    route.name = "managed-cloud-route".into();
+    route.kind = config::RouteKind::Cloud;
+    route.base_url = "https://api.openai.com/v1".into();
+    config.routes.push(route);
+
+    let mut alias = config.aliases["small"].clone();
+    alias.routes[0].route = "managed-cloud-route".into();
+    let entry = alias.routes[0].clone();
+    config.aliases.insert("managed-cloud".into(), alias);
+    entry
+}
+
+#[test]
+fn cloud_policy_filters_managed_cloud_decision_targets_by_the_route_grant() {
+    let mut config = pure_config(json!({
+        "decision_model":"judge","decision_targets":["small","managed-cloud"]
+    }));
+    add_managed_cloud(&mut config);
+    let endpoint = config::RoutingEndpoint::Chat;
+    let request = chat_value("hello");
+    let inspection = routing_plan::inspect(&request, endpoint, request.to_string().len()).unwrap();
+    for (opt_in, routes, cloud_granted) in [
+        (false, vec!["local", "managed-cloud-route"], false),
+        (true, vec![], false),
+        (true, vec!["local"], false),
+        (true, vec!["local", "managed-cloud-route"], true),
+    ] {
+        let mut credential = grants();
+        credential.aliases.push("managed-cloud".into());
+        credential.allowed_routes = routes.into_iter().map(str::to_owned).collect();
+        credential.cloud_allowed = opt_in;
+        let candidates = if cloud_granted {
+            vec!["small".into(), "managed-cloud".into()]
+        } else {
+            vec!["small".into()]
+        };
+        assert_eq!(
+            routing_plan::eligible_candidates(&config, &credential, "smart", endpoint),
+            candidates
+        );
+        assert_eq!(
+            routing_plan::plan(&config, &credential, "smart", &inspection, |target| {
+                routing_plan::request_fits(&config, &credential, target, endpoint, &request, None)
+            }),
+            Ok(routing_plan::Plan::Judge { candidates })
+        );
+    }
+}
+
+#[test]
+fn cloud_policy_denied_cloud_route_cannot_supply_request_fit_for_mixed_alias() {
+    let mut config = pure_config(json!({"default_target":"small"}));
+    let mut fallback = add_managed_cloud(&mut config);
+    fallback.fallback_only = true;
+    config
+        .aliases
+        .get_mut("small")
+        .unwrap()
+        .routes
+        .push(fallback);
+    config.routes[0].capabilities.retain(|cap| cap != "tools");
+
+    let endpoint = config::RoutingEndpoint::Chat;
+    let mut request = chat_value("hello");
+    request["tools"] = json!([{"type":"function","function":{
+        "name":"check","parameters":{"type":"object","properties":{}}
+    }}]);
+    for (opt_in, routes, fits) in [
+        (false, vec!["local", "managed-cloud-route"], false),
+        (true, vec![], false),
+        (true, vec!["local"], false),
+        (true, vec!["local", "managed-cloud-route"], true),
+    ] {
+        let mut credential = grants();
+        credential.allowed_routes = routes.into_iter().map(str::to_owned).collect();
+        credential.cloud_allowed = opt_in;
+        assert!(routing_plan::target_usable(
+            &config,
+            &credential,
+            "small",
+            endpoint
+        ));
+        assert_eq!(
+            routing_plan::request_fits(&config, &credential, "small", endpoint, &request, None),
+            fits
+        );
+        assert_eq!(
+            routing_plan::request_fits_offline(&config, &credential, "small", endpoint, &request),
+            fits
+        );
+    }
+}
+
+#[test]
+fn cloud_policy_provider_kind_distinguishes_cloud_and_mixed_managed_targets() {
+    let mut config = pure_config(json!({"default_target":"small"}));
+    let mut fallback = add_managed_cloud(&mut config);
+    fallback.fallback_only = true;
+    config
+        .aliases
+        .get_mut("small")
+        .unwrap()
+        .routes
+        .push(fallback);
+
+    assert_eq!(routing_plan::kind_of(&config, "judge"), "local");
+    assert_eq!(routing_plan::kind_of(&config, "cloud"), "codex");
+    assert_eq!(routing_plan::kind_of(&config, "copilot-chat"), "copilot");
+    assert_eq!(routing_plan::kind_of(&config, "managed-cloud"), "cloud");
+    assert_eq!(routing_plan::kind_of(&config, "small"), "mixed");
+
+    config.routes[1].enabled = false;
+    assert_eq!(routing_plan::kind_of(&config, "small"), "local");
+}
+
+#[test]
+fn cloud_policy_planner_refuses_a_judge_with_a_cloud_candidate_even_when_granted() {
+    let mut config = pure_config(json!({"decision_model":"judge","decision_targets":["small"]}));
+    let mut fallback = add_managed_cloud(&mut config);
+    fallback.fallback_only = true;
+    let mut credential = grants();
+    credential.allowed_routes.push(fallback.route.clone());
+    let endpoint = config::RoutingEndpoint::Chat;
+    let inspection = routing_plan::inspect(&chat_value("hello"), endpoint, 80).unwrap();
+    assert_eq!(
+        routing_plan::plan(&config, &credential, "smart", &inspection, |_| true),
+        Ok(routing_plan::Plan::Judge {
+            candidates: vec!["small".into()]
+        })
+    );
+    config
+        .aliases
+        .get_mut("judge")
+        .unwrap()
+        .routes
+        .push(fallback);
+    assert_eq!(
+        routing_plan::plan(&config, &credential, "smart", &inspection, |_| true),
+        Err("decision_not_allowed")
+    );
+}
+
 #[test]
 fn routing_additions_user_text_only_schema_and_bounds() {
     let valid = serde_json::from_value::<config::RoutingPredicate>(

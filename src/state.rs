@@ -119,6 +119,10 @@ pub(crate) struct Runtime {
     pub(crate) affinity_rebinds: Arc<AtomicU64>,
     pub(crate) affinity_expired: Arc<AtomicU64>,
     pub(crate) pins: Arc<Mutex<crate::session_pin::PinStore>>,
+    pub(crate) breaker: Arc<crate::realtime_telemetry::Breaker>,
+    /// Milliseconds a request waits for a saturated route before a 503. Read from
+    /// `SOULSTEADS_QUEUE_WAIT_MS` once at startup; 0 (the default) rejects immediately.
+    pub(crate) queue_wait_ms: Arc<AtomicU64>,
 }
 
 pub(crate) struct AppState {

@@ -23,12 +23,13 @@
   const aliasFilter = byId("alias-filter");
   const routingNode = byId("routing-policies");
   const routingFilter = byId("routing-policy-filter");
+  const telemetryFilter = byId("telemetry-filter");
   const draftMount = byId("routing-draft");
   const newDraft = byId("new-routing-draft");
   const navigation = [...byId("operator-nav").querySelectorAll("a[href]")];
 
   function syncNavigation() {
-    const active = navigation.find((link) => link.hash === location.hash) ?? navigation[0];
+    const active = navigation.find((link) => !link.hidden && link.hash === location.hash) ?? navigation[0];
     for (const link of navigation) {
       if (link === active) link.setAttribute("aria-current", "location");
       else link.removeAttribute("aria-current");
@@ -86,7 +87,7 @@
   }
 
   function setConnection(label, state) {
-    connection.textContent = label;
+    if (connection.textContent !== label) connection.textContent = label;
     connection.className = `badge ${state}`;
   }
 
@@ -98,6 +99,7 @@
     downloadButton.disabled = !connected || !payload;
     aliasFilter.disabled = !connected || !payload;
     routingFilter.disabled = !connected || !payload;
+    telemetryFilter.disabled = !connected || !Array.isArray(payload?.realtime_telemetry?.events);
   }
 
   function empty(node, message) {
@@ -113,7 +115,7 @@
     routingDisclosures.clear();
     closeRoutingDraft();
     newDraft.hidden = true;
-    empty(summary, "No router status loaded.");
+    empty(summary, "No router status loaded."); empty(byId("realtime-telemetry"), "No telemetry loaded.");
     empty(routesNode, "No route data loaded.");
     empty(probesNode, "No probe data loaded.");
     empty(policyNode, "No policy context loaded.");
@@ -121,6 +123,7 @@
     aliasFilter.value = "";
     empty(routingNode, "No routing policy data loaded.");
     routingFilter.value = "";
+    telemetryFilter.value = "";
     resultCount.textContent = "No route status loaded.";
     empty(routeDetail, "Select a route to inspect its status snapshot.");
     selectedRoute = null;
@@ -144,6 +147,36 @@
     return list;
   }
 
+  function renderTelemetry(data) {
+    const node = byId("realtime-telemetry"); clear(node);
+    const telemetry = data.realtime_telemetry;
+    if (!Array.isArray(telemetry?.events)) return empty(node, "Request telemetry is unavailable in this status snapshot.");
+    if (!telemetry.events.length) return empty(node, "No request lifecycle events yet.");
+    node.append(element("p", `Repetition detected: ${number(telemetry.repetition_detected_total)} · Agent loops: ${number(telemetry.agent_loop_detected_total)} · retained events: ${number(telemetry.retained)}`, "section-note"));
+    const query = telemetryFilter.value.trim().toLowerCase();
+    const matching = telemetry.events.filter(event => !query || [event.request_id, event.stage, event.alias, event.route]
+      .some(field => typeof field === "string" && field.toLowerCase().includes(query)));
+    const shown = matching.slice(0, 30);
+    node.append(element("p", `Showing ${shown.length} of ${matching.length} ${query ? "matching events" : "recent events"} in this snapshot.`, "section-note"));
+    if (!shown.length) {
+      node.append(element("p", "No events in this snapshot match your search.", "empty"));
+      return;
+    }
+    const list = element("ol", undefined, "telemetry-events");
+    for (const event of shown) {
+      const item = element("li");
+      item.append(element("strong", `${value(event.stage).replaceAll("_", " ")} · ${number(event.elapsed_ms)} ms`));
+      const routing = [event.alias && `Alias: ${event.alias}`, event.route && `Route: ${event.route}`].filter(Boolean);
+      if (routing.length) item.append(element("span", routing.join(" · ")));
+      if (event.detail) item.append(element("span", event.detail));
+      if (event.request_id) {
+        const identity = element("span", "Request ID: ");
+        identity.append(element("code", event.request_id)); item.append(identity);
+      }
+      list.append(item);
+    }
+    node.append(list);
+  }
   function renderSummary(data) {
     clear(summary);
     const hasRoutes = data.routes && typeof data.routes === "object" && !Array.isArray(data.routes);
@@ -472,13 +505,18 @@
   }
 
   const routingEndpoints = new Set(["chat", "responses"]);
+  const routingProviders = {
+    local: "Local", cloud: "Cloud · OpenAI", mixed: "Mixed · local and cloud",
+    codex: "Cloud · Codex", copilot: "Cloud · Copilot",
+  };
+  const managedRoutingKinds = new Set(["local", "cloud", "mixed"]);
+  const cloudRoutingKinds = new Set(["cloud", "codex", "copilot"]);
 
   function targetChip(data, policy, name) {
     const target = policy.targets && typeof policy.targets === "object" ? policy.targets[name] : undefined;
-    const provider = { local: "Local", codex: "Cloud · Codex", copilot: "Cloud · Copilot" };
-    const kind = Object.hasOwn(provider, target?.kind) ? target.kind : "unknown";
+    const kind = Object.hasOwn(routingProviders, target?.kind) ? target.kind : "unknown";
     const node = element("span", undefined, `routing-target ${kind}`);
-    node.append(element("strong", value(name)), element("span", provider[kind] || "Unreported provider", "target-kind"));
+    node.append(element("strong", value(name)), element("span", routingProviders[kind] || "Unreported provider", "target-kind"));
     const routes = Array.isArray(target?.routes) ? target.routes.filter((route) => typeof route === "string") : [];
     if (routes.length) {
       for (const route of routes) {
@@ -575,7 +613,7 @@
   function selectionTargets(data, catalog) {
     return Object.fromEntries(Object.entries(catalog).map(([name, kind]) => {
       const routes = namedEntry(data.alias_catalog, name)?.routes;
-      const enabled = kind === "local" && Array.isArray(routes) ? routes.filter((entry) =>
+      const enabled = managedRoutingKinds.has(kind) && Array.isArray(routes) ? routes.filter((entry) =>
         entry?.enabled === true && namedEntry(data.routes, entry.name)?.enabled === true).map((entry) => entry.name) : [];
       return [name, { kind, routes: enabled }];
     }));
@@ -662,7 +700,10 @@
     const targetControls = new Map();
     const knownProviders = new Map(Object.entries(catalog));
     const providerChanges = new Map();
-    const providerLabel = (kind) => kind === "local" ? "Local" : `Cloud / ${kind}`;
+    const providerLabel = (kind) => {
+      if (kind === "codex" || kind === "copilot") return `Cloud / ${kind}`;
+      return Object.hasOwn(routingProviders, kind) ? routingProviders[kind] : "Unreported provider";
+    };
     function fillTargets(control, placeholder, localOnly) {
       const selected = new Set([...control.selectedOptions].map((option) => option.value).filter(Boolean));
       const entries = Object.entries(catalog).filter(([, kind]) => !localOnly || kind === "local");
@@ -1221,11 +1262,11 @@
         judge.append(chip(`Timeout ${projection.decision_timeout_seconds}s`));
       }
       decisionStep.append(judge);
-      const lane = (label, cloud) => {
+      const lane = (label, matchesKind) => {
         const node = element("div", undefined, "candidate-lane");
         const aliases = candidates.filter((target) => {
           const kind = policy.targets?.[target]?.kind;
-          return cloud ? kind === "codex" || kind === "copilot" : kind === "local";
+          return matchesKind(kind);
         });
         node.append(element("h5", label));
         if (!aliases.length) node.append(element("p", "None configured", "section-note"));
@@ -1233,10 +1274,14 @@
         return node;
       };
       const lanes = element("div", undefined, "candidate-lanes");
-      lanes.append(lane("Local candidates", false), lane("Cloud candidates", true));
+      lanes.append(lane("Local candidates", (kind) => kind === "local"),
+        lane("Cloud candidates", (kind) => cloudRoutingKinds.has(kind)));
+      if (candidates.some((target) => policy.targets?.[target]?.kind === "mixed")) {
+        lanes.append(lane("Mixed candidates", (kind) => kind === "mixed"));
+      }
       decisionStep.append(lanes);
       for (const target of candidates) {
-        if (!["local", "codex", "copilot"].includes(policy.targets?.[target]?.kind)) {
+        if (!Object.hasOwn(routingProviders, policy.targets?.[target]?.kind)) {
           decisionStep.append(targetChip(data, policy, target));
         }
       }
@@ -1660,7 +1705,7 @@
   }
 
   function render(data) {
-    renderSummary(data);
+    renderSummary(data); renderTelemetry(data);
     renderRoutes(data);
     renderRouteDetail(data);
     renderProbes(data);
@@ -1689,15 +1734,18 @@
     keyInput.focus();
   }
 
-  async function loadStatus() {
-    if (!sessionMode && !bearerKey) return;
+  async function loadStatus(background = false) {
+    if ((!sessionMode && !bearerKey) || (background && activeController)) return;
     generation += 1;
     const ownGeneration = generation;
     if (activeController) activeController.abort();
     const controller = new AbortController();
     activeController = controller;
-    setNotice("Loading current router status…", "pending");
-    setConnection("Loading", "muted");
+    const deadline = window.setTimeout(() => controller.abort(new DOMException("Status request timed out", "TimeoutError")), 15000);
+    if (!background) {
+      setNotice("Loading current router status…", "pending");
+      setConnection("Loading", "muted");
+    }
     try {
       const response = await fetch(sessionMode ? "/dashboard/status" : "/status", {
         method: "GET",
@@ -1725,7 +1773,7 @@
       refreshButton.textContent = "Refresh";
       setConnection("Connected", "serving");
       lastUpdated.textContent = `Updated ${new Date().toLocaleTimeString()}`;
-      setNotice("Current status loaded. Refresh is read-only.");
+      if (!background || notice.classList.contains("error")) setNotice("Current status loaded. Refresh is read-only.");
       return data;
     } catch (error) {
       if (error.name === "AbortError" || ownGeneration !== generation || (!sessionMode && !bearerKey)) return;
@@ -1742,61 +1790,269 @@
       signOut();
       setNotice("Status request failed. Status data and the operator key were cleared.", "error");
     } finally {
+      window.clearTimeout(deadline);
       if (ownGeneration === generation) activeController = null;
     }
   }
 
   function setupFirstEndpoint() {
-    const panel = byId("first-endpoint");
-    const endpointForm = byId("first-endpoint-form");
-    const message = byId("first-endpoint-status");
-    const submit = byId("first-endpoint-submit");
+    const panel = byId("first-endpoint"), form = byId("first-endpoint-form");
+    const fields = byId("first-endpoint-fields"), modelFields = byId("first-endpoint-model-fields");
+    const message = byId("first-endpoint-status"), activation = byId("first-endpoint-activation");
+    const discoveryMessage = byId("first-endpoint-discovery-status");
+    const list = byId("first-endpoint-list"), refresh = byId("first-endpoint-refresh");
+    const discover = byId("first-endpoint-discover"), probe = byId("first-endpoint-probe");
+    const submit = byId("first-endpoint-submit"), model = byId("first-endpoint-model");
+    const provider = byId("first-endpoint-provider"), url = byId("first-endpoint-url");
+    const apiKey = byId("first-endpoint-api-key"), alias = byId("first-endpoint-alias");
+    const lanes = byId("first-endpoint-lanes"), context = byId("first-endpoint-context");
     const path = "/dashboard/setup/endpoints";
     const options = { credentials: "same-origin", cache: "no-store", redirect: "error" };
-    panel.hidden = false;
-    message.textContent = "Checking endpoint setup…";
-    const restart = "Stop Router with Ctrl+C, then start it again with the same config.yaml.";
-    async function check() {
-      const response = await fetch(path, options);
-      if (!response.ok) throw new Error("Setup status unavailable");
-      const result = await response.json();
-      endpointForm.hidden = result.can_save !== true;
-      message.textContent = endpointForm.hidden
-        ? `The configuration changed on disk. Review config.yaml before restarting. ${restart}`
-        : "Enter the address and exact model ID of your running server.";
+    const restart = "Restart Router to apply the saved configuration.";
+    let phase = null, snapshot = null, needsReview = false, localUrl = "", suggestion = "";
+    const laneDraft = { local: "1", openai: "4" };
+    const openai = () => provider.value === "openai";
+
+    function syncControls() {
+      fields.disabled = !snapshot?.can_save || needsReview || phase === "write" || phase === "read";
+      discover.disabled = phase !== null;
+      model.disabled = modelFields.hidden || phase === "probe";
+      submit.disabled = phase !== null || !model.value;
+      probe.disabled = phase !== null || !model.value;
+      refresh.disabled = phase !== null;
+      for (const remove of list.querySelectorAll("button")) remove.disabled = !snapshot?.can_save || needsReview || phase !== null;
     }
-    endpointForm.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      if (submit.disabled || endpointForm.hidden) return;
-      submit.disabled = true;
-      message.textContent = "Saving endpoint…";
-      const endpoint = Object.fromEntries(new FormData(endpointForm));
-      endpoint.context_limit = Number(endpoint.context_limit);
-      try {
-        const response = await fetch(path, {
-          ...options, method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(endpoint),
+
+    function placeholder(label) {
+      const option = element("option", label);
+      option.value = "";
+      return option;
+    }
+
+    function clearDiscovery() {
+      modelFields.hidden = true;
+      model.replaceChildren(placeholder("Check live models first"));
+      context.value = "";
+      if (alias.value === suggestion) alias.value = "";
+      suggestion = "";
+      syncControls();
+    }
+
+    function syncProvider() {
+      byId("first-endpoint-openai-key-wrap").hidden = !openai();
+      byId("first-endpoint-cloud-help").hidden = !openai();
+      byId("first-endpoint-local-help").hidden = openai();
+      byId("first-endpoint-url-help").hidden = openai();
+      apiKey.required = openai();
+      apiKey.disabled = !openai();
+      if (!openai()) apiKey.value = "";
+      url.readOnly = openai();
+      url.value = openai() ? "https://api.openai.com/v1" : localUrl;
+      lanes.value = laneDraft[provider.value];
+      clearDiscovery();
+    }
+
+    function endpointChanged() {
+      clearDiscovery();
+      discoveryMessage.textContent = "Endpoint changed. Check live models again.";
+    }
+    provider.addEventListener("change", () => { syncProvider(); endpointChanged(); });
+    url.addEventListener("input", () => { localUrl = url.value; endpointChanged(); });
+    apiKey.addEventListener("input", endpointChanged);
+    lanes.addEventListener("input", () => { laneDraft[provider.value] = lanes.value; });
+    model.addEventListener("change", () => {
+      const option = model.selectedOptions[0];
+      const limit = option?.dataset.context;
+      context.value = limit || "";
+      if (model.value && (!alias.value || alias.value === suggestion)) {
+        suggestion = model.value.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[^a-z0-9]+/, "").slice(0, 58) || "local-chat";
+        alias.value = suggestion;
+      }
+      discoveryMessage.textContent = model.value && !limit
+        ? "The server did not report a context limit. Enter a limit you have tested."
+        : "Review the alias and limits before saving. Probing capabilities is optional.";
+      syncControls();
+    });
+
+    function request(method, body, suffix = "") {
+      return fetch(path + suffix, { ...options, method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+        // The server can run four sequential 30-second probes after discovery.
+        signal: AbortSignal.timeout(body.probe ? 135000 : 20000) });
+    }
+    async function readConfig() {
+      const response = await fetch(path, { ...options, signal: AbortSignal.timeout(10000) });
+      if (!response.ok) throw new Error("Endpoint list unavailable");
+      const result = await response.json();
+      if (typeof result.can_save !== "boolean" || !Array.isArray(result.endpoints)) throw new Error("Invalid endpoint list");
+      snapshot = result;
+      form.hidden = !result.can_save;
+      activation.textContent = !result.can_save
+        ? "This config is no longer managed by endpoint setup. Review config.yaml; this form will not overwrite it."
+        : result.pending_restart === true ? `Restart required. ${restart}`
+          : result.pending_restart === false ? "Saved endpoints match the running configuration. See Routes for current health."
+            : "Could not compare saved endpoints with the running configuration.";
+      list.replaceChildren();
+      for (const endpoint of result.endpoints) {
+        const row = element("div", undefined, "endpoint-row");
+        const detail = element("div");
+        detail.append(element("strong", endpoint.alias), element("span", `${endpoint.provider === "openai" ? "OpenAI cloud" : "Local"} · ${endpoint.model}`),
+          element("small", `${endpoint.base_url} · ${number(endpoint.context_limit)} tokens · ${number(endpoint.lanes)} concurrent`));
+        const remove = element("button", `Remove ${endpoint.alias}`);
+        remove.type = "button";
+        remove.addEventListener("click", () => {
+          if (phase !== null || needsReview || !snapshot?.can_save) return;
+          if (window.confirm(`Remove ${endpoint.alias} from the saved configuration? The running Router needs a restart to apply the change.`)) {
+            void mutate("DELETE", { alias: endpoint.alias });
+          }
         });
-        if (response.status === 201) {
-          endpointForm.reset();
-          endpointForm.hidden = true;
-          message.textContent = `Endpoint saved — restart to activate. ${restart}`;
-          message.focus();
+        row.append(detail, remove); list.append(row);
+      }
+      if (result.can_save && !result.endpoints.length) list.append(element("p", "No saved endpoints yet.", "empty"));
+      return result;
+    }
+
+    async function reloadEndpoints() {
+      if (phase !== null) return;
+      phase = "read"; syncControls();
+      message.textContent = "Checking saved endpoints…";
+      try {
+        await readConfig();
+        needsReview = false;
+        message.textContent = "";
+      } catch {
+        snapshot = null;
+        activation.textContent = "Saved configuration unavailable.";
+        message.textContent = "Could not check saved endpoints. Select Refresh endpoints to try again.";
+      } finally { phase = null; syncControls(); }
+    }
+
+    async function runDiscovery(isProbe) {
+      if (phase !== null || needsReview || !snapshot?.can_save || (isProbe && !model.value)) return;
+      if (!url.reportValidity() || (openai() && !apiKey.reportValidity())) return;
+      const selected = model.value;
+      const input = { base_url: url.value.trim(), provider: provider.value, api_key: openai() ? apiKey.value.trim() : null };
+      if (isProbe) Object.assign(input, { model: selected, probe: true });
+      phase = isProbe ? "probe" : "discover";
+      if (!isProbe) clearDiscovery();
+      for (const control of [url, provider]) control.disabled = true;
+      if (openai()) apiKey.disabled = true;
+      syncControls();
+      discoveryMessage.textContent = isProbe ? "Probing the upstream model for text, tools, structured output, and streaming…" : "Checking live models…";
+      try {
+        const response = await request("POST", input, "/discover");
+        const result = await response.json();
+        if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : "Model check failed.");
+        const models = result.live && Array.isArray(result.models) ? result.models : [];
+        if (isProbe) {
+          if (!models.some(item => item.id === selected)) {
+            clearDiscovery();
+            discoveryMessage.textContent = "No live model to probe. Check live models first.";
+          } else {
+            const c = result.capabilities;
+            const verdict = value => value === true ? "yes" : value === false ? "no" : "inconclusive";
+            discoveryMessage.textContent = c
+              ? `Upstream capability check for ${selected}: text ${verdict(c.text)}, tools ${verdict(c.tools)}, structured output ${verdict(c.structured_output)}, streaming ${verdict(c.streaming)}. This check does not change what the saved alias supports.`
+              : "The model is listed, but the capability check did not finish. Try the probe again if needed.";
+          }
           return;
         }
-        const result = await response.json();
-        if (response.status === 409) endpointForm.hidden = true;
-        message.textContent = typeof result.error === "string" ? result.error : "Could not save endpoint.";
-      } catch {
-        endpointForm.hidden = true;
-        message.textContent = "Could not confirm the save. Reload this page to check whether the endpoint was saved.";
+        if (!models.length) {
+          discoveryMessage.textContent = result.healthy ? "The model list is reachable but has no selectable chat models."
+            : openai() ? "OpenAI did not return a model list. Check your API key, network access, and project permissions."
+              : "Could not check this server. Confirm the URL and that /health and /v1/models respond from the Router host.";
+          return;
+        }
+        model.replaceChildren(placeholder("Choose a live model"));
+        for (const entry of models) {
+          const option = element("option", entry.context_limit ? `${entry.id} · ${number(entry.context_limit)} tokens` : entry.id);
+          option.value = entry.id;
+          if (entry.context_limit) option.dataset.context = entry.context_limit;
+          model.append(option);
+        }
+        modelFields.hidden = false;
+        if (models.length === 1) {
+          model.value = models[0].id;
+          model.dispatchEvent(new Event("change"));
+        }
+        discoveryMessage.textContent = models.length === 1
+          ? `1 live model found. ${context.value ? "Confirm the settings before saving." : "Enter a context limit you have tested."}`
+          : `${number(models.length)} live models found. Choose a model to continue.`;
+      } catch (error) {
+        discoveryMessage.textContent = error instanceof TypeError || error instanceof SyntaxError
+          ? "Could not complete the model check. Try again." : error.message;
       } finally {
-        submit.disabled = false;
+        url.disabled = false; provider.disabled = false; apiKey.disabled = !openai();
+        phase = null; syncControls();
       }
+    }
+
+    async function mutate(method, endpoint) {
+      const adding = method === "POST";
+      const label = adding ? "save" : "removal";
+      phase = "write"; syncControls();
+      message.textContent = adding ? "Saving endpoint…" : "Removing endpoint…";
+      let confirmed = false, refusal = "";
+      try {
+        const response = await request(method, endpoint);
+        confirmed = response.status === (adding ? 201 : 204);
+        if (!confirmed && response.status >= 400 && response.status < 500) {
+          const body = await response.json().catch(() => ({}));
+          refusal = typeof body.error === "string" ? body.error : `Endpoint ${label} was rejected. Check your session and settings.`;
+        }
+      } catch { /* Reconcile an unknown outcome by reading config, never by replaying. */ }
+      if (adding && confirmed) {
+        form.reset();
+        provider.value = endpoint.provider;
+        syncProvider();
+        discoveryMessage.textContent = "";
+      }
+      const unconfirmed = `Could not confirm the ${label}.`;
+      const review = "Select Refresh endpoints to check before making another change.";
+      needsReview = !confirmed && !refusal;
+      try {
+        const result = await readConfig();
+        const row = result.endpoints.find(item => item.alias === endpoint.alias);
+        if (refusal) {
+          message.textContent = refusal;
+        } else if (confirmed) {
+          message.textContent = `${endpoint.alias} ${adding ? "saved" : "removed"}. ${result.pending_restart === true ? restart : "Review the current saved configuration above."}`;
+        } else {
+          const observed = !result.can_save ? "The config is no longer managed."
+            : row ? `The latest read shows ${endpoint.alias} is ${adding ? "listed" : "still saved"}.`
+              : `The latest read does not list ${endpoint.alias}.`;
+          message.textContent = `${unconfirmed} ${observed} ${review}`;
+        }
+      } catch {
+        snapshot = null;
+        activation.textContent = "Saved configuration unavailable.";
+        message.textContent = refusal || (confirmed
+          ? `Endpoint ${adding ? "saved" : "removed"}, but the list could not refresh. Select Refresh endpoints before making another change.`
+          : `Could not confirm the ${label}. Select Refresh endpoints to check before trying again.`);
+      } finally {
+        phase = null; syncControls();
+        message.focus();
+      }
+    }
+
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      if (submit.disabled || phase !== null || needsReview || !snapshot?.can_save || !form.reportValidity()) return;
+      const endpoint = Object.fromEntries(new FormData(form));
+      endpoint.context_limit = Number(endpoint.context_limit);
+      endpoint.lanes = Number(endpoint.lanes);
+      endpoint.base_url = endpoint.base_url.trim();
+      if (openai()) endpoint.api_key = apiKey.value.trim();
+      void mutate("POST", endpoint);
     });
-    void check().catch(() => {
-      message.textContent = "Could not check endpoint setup. Reload the page and sign in again if needed.";
-    });
+    discover.addEventListener("click", () => void runDiscovery(false));
+    probe.addEventListener("click", () => void runDiscovery(true));
+    refresh.addEventListener("click", () => void reloadEndpoints());
+    panel.hidden = false;
+    navigation.find(link => link.hash === "#first-endpoint-heading").hidden = false;
+    document.querySelector(".masthead .subtitle").textContent = "Operator dashboard · endpoint setup enabled";
+    syncNavigation();
+    syncProvider();
+    void reloadEndpoints();
   }
 
   form.addEventListener("submit", (event) => {
@@ -1813,7 +2069,7 @@
     setActions(true);
     loadStatus();
   });
-  refreshButton.addEventListener("click", loadStatus);
+  refreshButton.addEventListener("click", () => void loadStatus());
   signoutButton.addEventListener("click", async () => {
     if (!sessionMode) {
       signOut();
@@ -1845,6 +2101,7 @@
   });
   downloadButton.addEventListener("click", downloadDiagnostics);
   aliasFilter.addEventListener("input", () => { if (payload) renderAliasCatalog(payload); });
+  telemetryFilter.addEventListener("input", () => { if (payload) renderTelemetry(payload); });
   routingFilter.addEventListener("input", () => { if (payload) renderRoutingPolicies(payload); });
   newDraft.addEventListener("click", () => openRoutingDraft("", newDraft));
   clearData();
@@ -1857,10 +2114,11 @@
     byId("access-heading").textContent = "Operator session";
     byId("access-heading").nextElementSibling.textContent = "Signed in to the local operator console.";
     signoutButton.disabled = false;
-    void loadStatus();
+    void loadStatus(); window.setInterval(() => { if (!document.hidden) void loadStatus(true); }, 5000);
     if (document.body.hasAttribute("data-first-endpoint")) setupFirstEndpoint();
     window.addEventListener("pageshow", (event) => {
       if (event.persisted) window.location.reload();
     });
   }
+
 })();

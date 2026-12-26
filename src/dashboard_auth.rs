@@ -452,9 +452,17 @@ async fn first_endpoint_status(State(console): State<Shared>, headers: HeaderMap
         return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.");
     }
     let path = console.app.path.clone();
-    match tokio::task::spawn_blocking(move || crate::first_endpoint::available(&path)).await {
-        Ok(Ok(can_save)) => Json(json!({"can_save": can_save})).into_response(),
-        _ => unavailable(),
+    let runtime = console.app.current();
+    match tokio::task::spawn_blocking(move || {
+        crate::first_endpoint::setup_status(&path, &runtime.policy)
+    })
+    .await
+    {
+        Ok(Ok((endpoints, pending_restart))) => Json(
+            json!({"can_save": true, "endpoints": endpoints, "pending_restart": pending_restart}),
+        )
+        .into_response(),
+        _ => Json(json!({"can_save": false, "endpoints": []})).into_response(),
     }
 }
 
@@ -469,6 +477,39 @@ async fn save_first_endpoint(
     let Some(session) = setup_session(&console, &headers) else {
         return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.");
     };
+    if crate::first_endpoint::validate_for_save(&endpoint).is_err() {
+        return invalid_endpoint_fields();
+    }
+    let openai = endpoint.provider == "openai";
+    let api_key = discovery_key(openai, endpoint.api_key.as_deref());
+    let client = match discovery_client(Duration::from_secs(if openai { 10 } else { 5 })) {
+        Ok(client) => client,
+        Err(_) => return unavailable(),
+    };
+    // Discovery is advisory. Recheck the selected model before any write.
+    let ready = if openai {
+        api_key.is_some()
+    } else {
+        local_endpoint_ready(&client, &endpoint.base_url).await
+    };
+    if !ready
+        || !endpoint_models(&client, &endpoint.base_url, api_key)
+            .await
+            .is_some_and(|models| {
+                models
+                    .iter()
+                    .any(|model| model["id"].as_str() == Some(endpoint.model.as_str()))
+            })
+    {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            if openai {
+                "OpenAI key or model could not be verified. Check live models first."
+            } else {
+                "The local server is not ready or no longer advertises the selected model. Check live models again."
+            },
+        );
+    }
     let saved = tokio::task::spawn_blocking(move || {
         // Keep session revocation and file publication ordered.
         let sessions = console
@@ -491,15 +532,433 @@ async fn save_first_endpoint(
         Ok(Ok(())) => StatusCode::CREATED.into_response(),
         Ok(Err(error)) if error.kind() == io::ErrorKind::AlreadyExists => problem(
             StatusCode::CONFLICT,
-            "The configuration changed or already has an endpoint. Review config.yaml before restarting.",
+            "The configuration changed or that alias already exists. Review config.yaml before restarting.",
         ),
         Ok(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => {
             problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.")
         }
-        Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => problem(
+        Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => invalid_endpoint_fields(),
+        _ => unavailable(),
+    }
+}
+
+fn invalid_endpoint_fields() -> Response {
+    problem(
+        StatusCode::BAD_REQUEST,
+        "Check the endpoint fields. A model alias starts with a lowercase letter or digit and can contain up to 58 lowercase letters, digits, hyphens, or underscores.",
+    )
+}
+
+fn discovery_client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+}
+
+async fn local_endpoint_ready(client: &reqwest::Client, base_url: &str) -> bool {
+    let origin = base_url.trim_end_matches("/v1");
+    matches!(client.get(format!("{origin}/health")).send().await,
+        Ok(response) if response.status().is_success())
+}
+
+async fn endpoint_models(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Option<Vec<serde_json::Value>> {
+    let mut request = client.get(format!("{base_url}/models"));
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let value = response.json::<serde_json::Value>().await.ok()?;
+    value.get("data")?.as_array()?;
+    Some(crate::first_endpoint::models_from_json(&value))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscoverEndpoint {
+    base_url: String,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    probe: bool,
+}
+
+async fn discover_endpoint(
+    State(console): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<DiscoverEndpoint>,
+) -> Response {
+    if !console.first_endpoint {
+        return problem(StatusCode::NOT_FOUND, "Endpoint setup is disabled.");
+    }
+    if setup_session(&console, &headers).is_none() {
+        return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.");
+    }
+    let openai = input.provider.as_deref() == Some("openai");
+    if openai {
+        if input.base_url != crate::first_endpoint::OPENAI_BASE_URL
+            || input
+                .api_key
+                .as_deref()
+                .is_none_or(|key| !key.starts_with("sk-") || key.len() < 20)
+        {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "Enter an OpenAI API key to check live models.",
+            );
+        }
+    } else if crate::first_endpoint::validate_url(&input.base_url).is_err() {
+        return problem(
             StatusCode::BAD_REQUEST,
-            "Check the alias, model, context limit, and numeric loopback or Tailnet URL ending in /v1.",
+            "Use a numeric loopback or Tailnet HTTP URL with an explicit port ending in /v1.",
+        );
+    }
+    let client = match discovery_client(Duration::from_secs(5)) {
+        Ok(client) => client,
+        Err(_) => return unavailable(),
+    };
+    if !openai && !local_endpoint_ready(&client, &input.base_url).await {
+        // A model catalog alone is not evidence that this chat endpoint can
+        // serve. Do not offer those models or send it capability requests.
+        return Json(json!({"healthy": false, "live": false, "models": [], "capabilities": null}))
+            .into_response();
+    }
+    let api_key = discovery_key(openai, input.api_key.as_deref());
+    let listing = endpoint_models(&client, &input.base_url, api_key).await;
+    let healthy = listing.is_some();
+    let models = listing
+        .map(|models| {
+            if openai {
+                models
+                    .into_iter()
+                    .filter(|model| {
+                        let id = model["id"].as_str().unwrap_or_default();
+                        (id.starts_with("gpt-")
+                            || id.starts_with("chatgpt-")
+                            || ["o1", "o3", "o4"].iter().any(|prefix| {
+                                id == *prefix || id.starts_with(&format!("{prefix}-"))
+                            }))
+                            && ![
+                                "embedding",
+                                "whisper",
+                                "tts",
+                                "dall-e",
+                                "image",
+                                "audio",
+                                "realtime",
+                                "transcribe",
+                                "moderation",
+                            ]
+                            .iter()
+                            .any(|part| id.contains(part))
+                    })
+                    .collect()
+            } else {
+                models
+            }
+        })
+        .unwrap_or_default();
+    let capabilities = if input.probe {
+        let model = input.model.clone().or_else(|| {
+            models
+                .first()
+                .and_then(|m| m.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        });
+        match model {
+            Some(model)
+                if models
+                    .iter()
+                    .any(|m| m.get("id").and_then(|v| v.as_str()) == Some(model.as_str())) =>
+            {
+                // Probes run real completions that can run past the short discovery timeout.
+                match discovery_client(Duration::from_secs(30)) {
+                    Ok(probe_client) => Some(
+                        probe_capabilities(&probe_client, &input.base_url, &model, api_key).await,
+                    ),
+                    Err(_) => return unavailable(),
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Json(json!({"healthy": healthy, "live": healthy && !models.is_empty(), "models": models, "capabilities": capabilities})).into_response()
+}
+
+/// The key belongs to OpenAI. A local URL is operator-supplied, so it never
+/// receives one, even if the request carries a key.
+fn discovery_key(openai: bool, key: Option<&str>) -> Option<&str> {
+    key.filter(|_| openai)
+}
+
+/// Result of one capability test request.
+enum Reply {
+    /// The endpoint answered with a body.
+    Body(serde_json::Value),
+    /// The endpoint refused the feature request: the feature is unsupported.
+    Refused,
+    /// Auth failure, timeout, transport error, rate limit or server error: nothing learned.
+    Unknown,
+}
+
+/// A successful probe needs actual Chat SSE, not a body containing "data:".
+async fn complete_probe_stream(mut response: reqwest::Response) -> Option<bool> {
+    if !response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
+    {
+        return None;
+    }
+    let mut decoder = crate::sse::SseDecoder::default();
+    let mut total = 0usize;
+    let (mut text, mut stopped) = (false, false);
+    while let Some(chunk) = response.chunk().await.ok()? {
+        total += chunk.len();
+        if total > 256 * 1024 {
+            return None;
+        }
+        let mut bytes = chunk.as_ref();
+        while let Some(event) = decoder.next_event(&mut bytes).ok()? {
+            if event.event.as_deref() == Some("error") {
+                return None;
+            }
+            let Some(data) = event.data else { continue };
+            if data == b"[DONE]" {
+                return (text && stopped).then_some(true);
+            }
+            let value: serde_json::Value = serde_json::from_slice(&data).ok()?;
+            if value.get("error").is_some_and(|error| !error.is_null()) {
+                return None;
+            }
+            for choice in value.get("choices")?.as_array()? {
+                if stopped || choice["index"].as_u64() != Some(0) {
+                    return None;
+                }
+                let delta = choice.get("delta")?.as_object()?;
+                text |= delta
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| !v.trim().is_empty());
+                match choice.get("finish_reason").filter(|v| !v.is_null()) {
+                    None => {}
+                    Some(reason) if reason == "stop" => stopped = true,
+                    Some(_) => return None,
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Probes a model with four small requests and reports each capability as
+/// `true`, `false`, or `null` when the test could not decide (auth failure,
+/// timeout, rate limit, or a reasoning model that spent its token budget).
+async fn probe_capabilities(
+    client: &reqwest::Client,
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+) -> serde_json::Value {
+    async fn send(
+        request: reqwest::RequestBuilder,
+        api_key: Option<&str>,
+    ) -> Option<reqwest::Response> {
+        let request = match api_key {
+            Some(key) => request.bearer_auth(key),
+            None => request,
+        };
+        request.send().await.ok()
+    }
+    fn classify(status: reqwest::StatusCode) -> Option<Reply> {
+        if status.is_success() {
+            None
+        } else if status.is_client_error()
+            && !matches!(
+                status,
+                StatusCode::UNAUTHORIZED
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::REQUEST_TIMEOUT
+            )
+        {
+            Some(Reply::Refused)
+        } else {
+            Some(Reply::Unknown)
+        }
+    }
+    async fn post(
+        client: &reqwest::Client,
+        url: &str,
+        body: serde_json::Value,
+        api_key: Option<&str>,
+    ) -> Reply {
+        let Some(response) = send(client.post(url).json(&body), api_key).await else {
+            return Reply::Unknown;
+        };
+        if let Some(reply) = classify(response.status()) {
+            return reply;
+        }
+        response
+            .json::<serde_json::Value>()
+            .await
+            .map_or(Reply::Unknown, Reply::Body)
+    }
+    // Reasoning models spend completion tokens thinking before they answer.
+    let reasoning = ["o1", "o3", "o4", "gpt-5"]
+        .iter()
+        .any(|prefix| model == *prefix || model.starts_with(&format!("{prefix}-")));
+    let budget = |base: u32| if reasoning { base.max(2048) } else { base };
+    // Local models can emit reasoning before their short answer without a
+    // reasoning-specific model name. Leave room without raising billed probes.
+    let text_budget = budget(if api_key.is_none() { 96 } else { 16 });
+    let truncated = |v: &serde_json::Value| {
+        v.pointer("/choices/0/finish_reason")
+            .and_then(|r| r.as_str())
+            == Some("length")
+    };
+    // true/false when decided, null when the test could not tell.
+    let verdict =
+        |reply: &Reply, check: &dyn Fn(&serde_json::Value) -> bool| -> serde_json::Value {
+            match reply {
+                Reply::Body(v) if truncated(v) => serde_json::Value::Null,
+                Reply::Body(v) if check(v) => json!(true),
+                Reply::Body(_) | Reply::Refused => json!(false),
+                Reply::Unknown => serde_json::Value::Null,
+            }
+        };
+    let url = format!("{base_url}/chat/completions");
+    let started = Instant::now();
+    let text_request = post(
+        client,
+        &url,
+        json!({"model":model,"messages":[{"role":"user","content":"Reply with OK"}],"max_completion_tokens":text_budget}),
+        api_key,
+    );
+    let tools_request = post(
+        client,
+        &url,
+        json!({"model":model,"messages":[{"role":"user","content":"Call ping"}],"max_completion_tokens":budget(128),
+        "tools":[{"type":"function","function":{"name":"ping","description":"Ping","parameters":{"type":"object","properties":{}}}}],
+        "tool_choice":"required"}),
+        api_key,
+    );
+    let structured_request = post(
+        client,
+        &url,
+        json!({"model":model,"messages":[{"role":"user","content":"Return {\"ok\":true}"}],"max_completion_tokens":budget(64),
+        "response_format":{"type":"json_schema","json_schema":{"name":"ok","strict":true,"schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}}),
+        api_key,
+    );
+    let stream_request = async {
+        let body = json!({"model":model,"messages":[{"role":"user","content":"Reply with OK"}],"max_completion_tokens":text_budget,"stream":true});
+        let Some(response) = send(client.post(&url).json(&body), api_key).await else {
+            return json!(null);
+        };
+        if let Some(reply) = classify(response.status()) {
+            return if matches!(reply, Reply::Refused) {
+                json!(false)
+            } else {
+                json!(null)
+            };
+        }
+        json!(complete_probe_stream(response).await)
+    };
+    // Independent requests run together, bounding the click to one timeout.
+    let (text, tools, structured, streaming) = tokio::join!(
+        text_request,
+        tools_request,
+        structured_request,
+        stream_request
+    );
+    let text_ok = verdict(&text, &|v| {
+        v.pointer("/choices/0/message/content")
+            .and_then(|content| content.as_str())
+            .is_some_and(|content| content.trim().eq_ignore_ascii_case("OK"))
+    });
+    let tools_ok = verdict(&tools, &|v| {
+        v.pointer("/choices/0/message/tool_calls")
+            .and_then(|c| c.as_array())
+            .is_some_and(|calls| {
+                matches!(calls.as_slice(), [call]
+                if call["type"] == "function"
+                && call["id"].as_str().is_some_and(|id| !id.is_empty() && id.len() <= 128)
+                && call["function"]["name"] == "ping"
+                && call["function"]["arguments"].as_str()
+                    .and_then(|args| serde_json::from_str::<serde_json::Value>(args).ok())
+                    .is_some_and(|args| args == json!({})))
+            })
+    });
+    let structured_ok = verdict(&structured, &|v| {
+        v.pointer("/choices/0/message/content")
+            .and_then(|c| c.as_str())
+            .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
+            .is_some_and(|c| c == json!({"ok": true}))
+    });
+    json!({"model":model,"text":text_ok,"tools":tools_ok,"structured_output":structured_ok,"streaming":streaming,
+        "latency_ms":started.elapsed().as_millis() as u64})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveEndpoint {
+    alias: String,
+}
+
+async fn remove_endpoint(
+    State(console): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<RemoveEndpoint>,
+) -> Response {
+    if !console.first_endpoint {
+        return problem(StatusCode::NOT_FOUND, "Endpoint setup is disabled.");
+    }
+    let Some(session) = setup_session(&console, &headers) else {
+        return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.");
+    };
+    let removed = tokio::task::spawn_blocking(move || {
+        let sessions = console
+            .sessions
+            .lock()
+            .map_err(|_| io::Error::other("session state unavailable"))?;
+        if !sessions
+            .get(&session)
+            .is_some_and(|deadline| *deadline > Instant::now())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Expired session",
+            ));
+        }
+        crate::first_endpoint::remove(&console.app.path, &input.alias)
+    })
+    .await;
+    match removed {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::AlreadyExists => problem(
+            StatusCode::CONFLICT,
+            "That endpoint is no longer in the managed setup config.",
         ),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => {
+            problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.")
+        }
         _ => unavailable(),
     }
 }
@@ -558,7 +1017,6 @@ pub(super) async fn from_env(
         && loopback_origin(&origin)
         && manager_origin.is_none()
         && routing_review.is_none()
-        && app.current().policy.config.routes.is_empty()
         && crate::first_endpoint::available(&app.path).unwrap_or(false);
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let listener = TcpListener::bind(address).await?;
@@ -607,7 +1065,13 @@ pub(super) async fn from_env(
         .route("/dashboard/status", get(router_status))
         .route(
             "/dashboard/setup/endpoints",
-            get(first_endpoint_status).post(save_first_endpoint),
+            get(first_endpoint_status)
+                .post(save_first_endpoint)
+                .delete(remove_endpoint),
+        )
+        .route(
+            "/dashboard/setup/endpoints/discover",
+            post(discover_endpoint),
         )
         .route("/dashboard/routing/reload", post(reload::handle))
         .route("/favicon.svg", get(dashboard::favicon))
@@ -924,5 +1388,302 @@ mod manager_launch_tests {
         ] {
             assert!(!loopback_origin(bad), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod capability_probe_tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn only_openai_discovery_carries_a_key() {
+        assert_eq!(discovery_key(true, Some("sk-x")), Some("sk-x"));
+        assert_eq!(discovery_key(false, Some("sk-x")), None);
+        assert_eq!(discovery_key(true, None), None);
+    }
+
+    /// Serves canned chat completions and records the Authorization header and
+    /// the completion-token budget of every request.
+    async fn serve(
+        behaviour: fn(&serde_json::Value) -> (StatusCode, serde_json::Value),
+    ) -> (String, Arc<StdMutex<Vec<(Option<String>, u64)>>>) {
+        serve_with_stream(
+            behaviour,
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+            "Text/Event-Stream; charset=utf-8",
+        )
+        .await
+    }
+
+    async fn serve_with_stream(
+        behaviour: fn(&serde_json::Value) -> (StatusCode, serde_json::Value),
+        stream: &'static str,
+        media_type: &'static str,
+    ) -> (String, Arc<StdMutex<Vec<(Option<String>, u64)>>>) {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let log = seen.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(
+                move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                    let log = log.clone();
+                    async move {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        log.lock()
+                            .unwrap()
+                            .push((auth, body["max_completion_tokens"].as_u64().unwrap_or(0)));
+                        let (status, payload) = behaviour(&body);
+                        if body["stream"] == true && status.is_success() {
+                            return ([(header::CONTENT_TYPE, media_type)], stream).into_response();
+                        }
+                        (status, Json(payload)).into_response()
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{address}/v1"), seen)
+    }
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+    }
+
+    fn capable(body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+        if body.get("tools").is_some() {
+            return (
+                StatusCode::OK,
+                json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"1","type":"function","function":{"name":"ping","arguments":"{}"}}]}}]}),
+            );
+        }
+        if body.get("response_format").is_some() {
+            return (
+                StatusCode::OK,
+                json!({"choices":[{"finish_reason":"stop","message":{"content":"{\"ok\":true}"}}]}),
+            );
+        }
+        (
+            StatusCode::OK,
+            json!({"choices":[{"finish_reason":"stop","message":{"content":"OK"}}]}),
+        )
+    }
+
+    #[tokio::test]
+    async fn incomplete_or_non_sse_responses_do_not_prove_streaming() {
+        for (media_type, frames) in [
+            ("text/plain", "data: [DONE]\n\n"),
+            (
+                "text/event-stream",
+                "data: {\"error\":{\"message\":\"not streaming\"}}\n\ndata: [DONE]\n\n",
+            ),
+            (
+                "text/event-stream",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\n",
+            ),
+            (
+                "text/event-stream",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            ),
+        ] {
+            let (base, _) = serve_with_stream(capable, frames, media_type).await;
+            let result = probe_capabilities(&client(), &base, "qwen", None).await;
+            assert!(result["streaming"].is_null(), "{result}");
+            assert_eq!(result["text"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn mismatched_probe_outputs_do_not_prove_capabilities() {
+        fn wrong(body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+            let message = if body.get("tools").is_some() {
+                json!({"tool_calls":[{"type":"function","function":{"name":"wrong","arguments":"{}"}}]})
+            } else if body.get("response_format").is_some() {
+                json!({"content":"{\"ok\":\"true\"}"})
+            } else {
+                json!({"content":"","reasoning_content":"still thinking"})
+            };
+            (
+                StatusCode::OK,
+                json!({"choices":[{"finish_reason":"stop","message":message}]}),
+            )
+        }
+        let (base, _) = serve(wrong).await;
+        let result = probe_capabilities(&client(), &base, "qwen", None).await;
+        for feature in ["text", "tools", "structured_output"] {
+            assert_eq!(result[feature], false, "{result}");
+        }
+        assert_eq!(result["streaming"], true);
+    }
+
+    #[tokio::test]
+    async fn incomplete_text_is_unknown_and_wrong_completed_text_is_not_a_pass() {
+        fn partial(body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+            if body.get("tools").is_none() && body.get("response_format").is_none() {
+                return (
+                    StatusCode::OK,
+                    json!({"choices":[{"finish_reason":"length","message":{"content":"O"}}]}),
+                );
+            }
+            capable(body)
+        }
+        fn unrelated(_: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+            (
+                StatusCode::OK,
+                json!({"choices":[{"finish_reason":"stop","message":{"content":"unrelated"}}]}),
+            )
+        }
+        let (base, _) = serve(partial).await;
+        assert!(probe_capabilities(&client(), &base, "qwen", None).await["text"].is_null());
+        let (base, _) = serve(unrelated).await;
+        assert_eq!(
+            probe_capabilities(&client(), &base, "qwen", None).await["text"],
+            false
+        );
+    }
+
+    #[tokio::test]
+    async fn short_local_probes_leave_room_for_reasoning_before_text() {
+        let (base, seen) = serve(capable).await;
+        probe_capabilities(&client(), &base, "qwen", None).await;
+        assert!(seen.lock().unwrap().iter().all(|(_, budget)| *budget >= 64));
+    }
+
+    #[tokio::test]
+    async fn tool_probe_requires_a_usable_call_id() {
+        fn without_id(body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+            let (status, mut reply) = capable(body);
+            if let Some(call) = reply.pointer_mut("/choices/0/message/tool_calls/0") {
+                call.as_object_mut().unwrap().remove("id");
+            }
+            (status, reply)
+        }
+        let (base, _) = serve(without_id).await;
+        let result = probe_capabilities(&client(), &base, "qwen", None).await;
+        assert_eq!(result["tools"], false, "{result}");
+    }
+
+    #[tokio::test]
+    async fn a_capable_model_reports_every_capability() {
+        let (base, seen) = serve(capable).await;
+        let result = probe_capabilities(&client(), &base, "gpt-4o", Some("sk-test")).await;
+        assert_eq!(
+            (
+                &result["text"],
+                &result["tools"],
+                &result["structured_output"],
+                &result["streaming"]
+            ),
+            (&json!(true), &json!(true), &json!(true), &json!(true))
+        );
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|(auth, _)| auth.as_deref() == Some("Bearer sk-test"))
+        );
+    }
+
+    #[tokio::test]
+    async fn no_credential_is_sent_when_none_is_given() {
+        let (base, seen) = serve(capable).await;
+        probe_capabilities(&client(), &base, "qwen", None).await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert!(seen.iter().all(|(auth, _)| auth.is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_unsupported_but_a_server_error_is_unknown() {
+        fn refuses_tools(body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+            if body.get("tools").is_some() {
+                return (StatusCode::BAD_REQUEST, json!({"error":"no tools"}));
+            }
+            if body.get("response_format").is_some() {
+                return (StatusCode::TOO_MANY_REQUESTS, json!({"error":"slow down"}));
+            }
+            capable(body)
+        }
+        let (base, _) = serve(refuses_tools).await;
+        let result = probe_capabilities(&client(), &base, "qwen", None).await;
+        assert_eq!(result["text"], true);
+        assert_eq!(
+            result["tools"], false,
+            "a 400 means the feature is unsupported"
+        );
+        assert!(
+            result["structured_output"].is_null(),
+            "a rate limit says nothing about support"
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_failures_leave_capability_probes_inconclusive() {
+        fn denied(body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+            let status = if body["stream"] == true || body.get("response_format").is_some() {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            (status, json!({"error": "access denied"}))
+        }
+        let (base, seen) = serve(denied).await;
+        let result = probe_capabilities(&client(), &base, "gpt-4o", Some("sk-test")).await;
+        assert_eq!(seen.lock().unwrap().len(), 4);
+        for feature in ["text", "tools", "structured_output", "streaming"] {
+            assert_eq!(
+                result.get(feature),
+                Some(&json!(null)),
+                "{feature}: {result}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reasoning_model_that_runs_out_of_budget_is_unknown_not_unsupported() {
+        fn thinks_too_long(body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+            if body.get("tools").is_some() || body.get("response_format").is_some() {
+                return (
+                    StatusCode::OK,
+                    json!({"choices":[{"finish_reason":"length","message":{"content":""}}]}),
+                );
+            }
+            capable(body)
+        }
+        let (base, seen) = serve(thinks_too_long).await;
+        let result = probe_capabilities(&client(), &base, "o3-mini", None).await;
+        assert!(
+            result["tools"].is_null() && result["structured_output"].is_null(),
+            "{result}"
+        );
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|(_, budget)| *budget >= 2048),
+            "reasoning models need room to think"
+        );
+        let (base, seen) = serve(capable).await;
+        probe_capabilities(&client(), &base, "gpt-4o", None).await;
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|(_, budget)| *budget <= 128),
+            "other models keep the small, cheap budget"
+        );
     }
 }

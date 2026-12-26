@@ -8,6 +8,9 @@ license = "Apache-2.0"
 name = "soulsteads-router"
 path = "src/main.rs"
 
+[features]
+otel = ["dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry"]
+
 [dependencies]
 axum = { version = "0.8", features = ["macros", "multipart"] }
 async-stream = "0.3"
@@ -30,6 +33,10 @@ argon2 = "0.5"
 getrandom = "0.3"
 rusqlite = { version = "0.32", features = ["backup", "bundled"] }
 libc = "0.2"
+opentelemetry = { version = "0.31", optional = true }
+opentelemetry-otlp = { version = "0.31", optional = true, features = ["grpc-tonic"] }
+opentelemetry_sdk = { version = "0.31", optional = true, features = ["rt-tokio"] }
+tracing-opentelemetry = { version = "0.32", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

@@ -24,7 +24,13 @@ impl ResponseContract {
         }
     }
 
-    fn valid(self, payload: &Value, model: &str, expected_choices: u64) -> bool {
+    fn valid<'a>(
+        self,
+        payload: &Value,
+        model: impl Into<ExpectedModel<'a>>,
+        expected_choices: u64,
+    ) -> bool {
+        let model = model.into();
         match self {
             Self::Chat => {
                 valid_chat(payload, model)
@@ -276,6 +282,7 @@ pub(super) async fn forward_validated(
 ) -> Result<(usize, Arc<OwnedSemaphorePermit>, ValidatedBody), Response> {
     let expected_choices = request["n"].as_u64().unwrap_or(1);
     let mut tried = Vec::new();
+    let mut queue_started: Option<Instant> = None;
     let mut last_failure: Option<UpstreamFailure> = None;
     let policy = &runtime.policy.config.retry_policy;
     let budget = runtime
@@ -319,12 +326,64 @@ pub(super) async fn forward_validated(
             &tried,
             affinity,
             &credential.allowed_routes,
+            credential.cloud_allowed,
         ) {
             Some(candidate) => candidate,
             None => {
+                // Capacity queue: wait briefly for a slot instead of instant
+                // 503. Fairness jitter spreads retries by credential so one
+                // looping client does not win every freed slot.
+                let wait_ms = runtime.queue_wait_ms.load(Ordering::Relaxed);
+                let at_capacity = alias.routes.iter().any(|entry| {
+                    entry.enabled
+                        && (credential.allowed_routes.is_empty()
+                            || credential.allowed_routes.contains(&entry.route))
+                        && runtime
+                            .policy
+                            .routes
+                            .iter()
+                            .enumerate()
+                            .any(|(idx, route)| {
+                                route.config.name == entry.route
+                                    && cloud_route_permitted(
+                                        route.config.kind,
+                                        credential.cloud_allowed,
+                                        &credential.allowed_routes,
+                                    )
+                                    && route_ineligibility(
+                                        runtime,
+                                        idx,
+                                        stream,
+                                        required_context,
+                                        needs,
+                                    ) == Some("full")
+                            })
+                });
+                if tried.is_empty() && at_capacity && wait_ms > 0 {
+                    let first_poll = queue_started.is_none();
+                    let since = *queue_started.get_or_insert_with(Instant::now);
+                    if since.elapsed() < Duration::from_millis(wait_ms) {
+                        if first_poll {
+                            crate::audit::rejection("queued_for_capacity");
+                        }
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        use std::hash::{Hash, Hasher};
+                        credential.name.hash(&mut hasher);
+                        credential.class.hash(&mut hasher);
+                        let jitter = Duration::from_millis((hasher.finish() % 4) * 100);
+                        let pause = Duration::from_millis(250) + jitter;
+                        // Never queue past the request's total deadline.
+                        let pause = policy
+                            .remaining(budget, started)
+                            .map_or(pause, |left| pause.min(left));
+                        tokio::time::sleep(pause).await;
+                        continue;
+                    }
+                }
                 return Err(last_failure.map_or_else(
                     || {
                         runtime.rejects.fetch_add(1, Ordering::Relaxed);
+                        crate::audit::rejection("no_serving_capacity");
                         json_error(
                             StatusCode::SERVICE_UNAVAILABLE,
                             "no_serving_capacity",
@@ -348,6 +407,18 @@ pub(super) async fn forward_validated(
         };
         let mut body = request.clone();
         body["model"] = Value::String(candidate.config.model.clone());
+        if candidate.config.kind == config::RouteKind::Cloud
+            && let Some(object) = body.as_object_mut()
+        {
+            if matches!(contract, ResponseContract::Responses) {
+                // Managed Responses is stateless; OpenAI stores responses by default.
+                object.insert("store".into(), Value::Bool(false));
+            }
+            if let Some(max_tokens) = object.remove("max_tokens") {
+                object.entry("max_completion_tokens").or_insert(max_tokens);
+            }
+            object.remove("chat_template_kwargs");
+        }
         if matches!(contract, ResponseContract::Embeddings { .. }) {
             body.as_object_mut().unwrap().remove("metadata");
         } else if candidate.config.disable_thinking && body.get("chat_template_kwargs").is_none() {
@@ -501,7 +572,7 @@ pub(super) async fn forward_validated(
                         Ok(payload)
                             if contract.valid(
                                 &payload,
-                                &candidate.config.model,
+                                ExpectedModel::new(&candidate.config.model, candidate.config.kind),
                                 expected_choices,
                             ) =>
                         {
@@ -541,6 +612,9 @@ pub(super) async fn forward_validated(
             || matches!(failure, UpstreamFailure::Timeout) && !stream)
         {
             mark_failure(runtime, idx);
+            if runtime.breaker.record_failure(idx) {
+                crate::audit::rejection("circuit_breaker_opened");
+            }
         }
         tried.push(idx);
         drop(permit);
@@ -548,11 +622,92 @@ pub(super) async fn forward_validated(
     }
 }
 
-pub(super) fn valid_envelope(payload: &Value, model: &str, require_model: bool) -> bool {
+/// The model identity a route is expected to report in its responses.
+///
+/// OpenAI may answer an unpinned model request with a `-YYYY-MM-DD` snapshot,
+/// e.g. `gpt-4o-2024-08-06` for `gpt-4o`. Already dated IDs and non-Cloud
+/// models are exact-match only.
+#[derive(Clone, Copy)]
+pub(super) struct ExpectedModel<'a> {
+    pub(super) name: &'a str,
+    pub(super) snapshots: bool,
+}
+
+impl<'a> ExpectedModel<'a> {
+    pub(super) fn new(name: &'a str, kind: RouteKind) -> Self {
+        Self {
+            name,
+            snapshots: kind == RouteKind::Cloud,
+        }
+    }
+
+    pub(super) fn matches(self, actual: &str) -> bool {
+        actual == self.name
+            || (self.snapshots
+                && actual
+                    .strip_prefix(self.name)
+                    .is_some_and(is_dated_snapshot_suffix)
+                && !self
+                    .name
+                    .get(self.name.len().saturating_sub(11)..)
+                    .is_some_and(is_dated_snapshot_suffix))
+    }
+}
+
+fn is_dated_snapshot_suffix(suffix: &str) -> bool {
+    fn number(part: Option<&str>, width: usize) -> Option<u16> {
+        part.filter(|p| p.len() == width && p.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|p| p.parse().ok())
+    }
+    let Some(date) = suffix.strip_prefix('-') else {
+        return false;
+    };
+    let mut parts = date.split('-');
+    let (Some(year), Some(month), Some(day), None) = (
+        number(parts.next(), 4),
+        number(parts.next(), 2),
+        number(parts.next(), 2),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
+            29
+        }
+        2 => 28,
+        _ => return false,
+    };
+    year != 0 && (1..=days).contains(&day)
+}
+
+impl<'a> From<&'a str> for ExpectedModel<'a> {
+    fn from(name: &'a str) -> Self {
+        Self {
+            name,
+            snapshots: false,
+        }
+    }
+}
+
+impl<'a> From<&'a String> for ExpectedModel<'a> {
+    fn from(name: &'a String) -> Self {
+        name.as_str().into()
+    }
+}
+
+pub(super) fn valid_envelope<'a>(
+    payload: &Value,
+    model: impl Into<ExpectedModel<'a>>,
+    require_model: bool,
+) -> bool {
+    let model = model.into();
     payload.is_object()
         && payload.get("error").is_none_or(Value::is_null)
         && match payload.get("model") {
-            Some(value) => value.as_str() == Some(model),
+            Some(value) => value.as_str().is_some_and(|actual| model.matches(actual)),
             None => !require_model,
         }
 }
@@ -640,7 +795,8 @@ fn managed_choice_indexes_allow_a_legacy_single_choice() {
     assert!(!valid_choice_indexes(&[json!({}), json!({"index": 1})]));
 }
 
-pub(super) fn valid_chat(payload: &Value, model: &str) -> bool {
+pub(super) fn valid_chat<'a>(payload: &Value, model: impl Into<ExpectedModel<'a>>) -> bool {
+    let model = model.into();
     valid_envelope(payload, model, true)
         && payload
             .get("usage")
@@ -772,7 +928,11 @@ fn valid_incomplete_details(payload: &Value) -> bool {
     })
 }
 
-pub(super) fn valid_responses(payload: &Value, model: &str, require_output: bool) -> bool {
+pub(super) fn valid_responses<'a>(
+    payload: &Value,
+    model: impl Into<ExpectedModel<'a>>,
+    require_output: bool,
+) -> bool {
     valid_envelope(payload, model, true)
         && valid_responses_usage(payload)
         && !responses_semantic_error(payload)
@@ -881,9 +1041,9 @@ pub(super) fn valid_responses_usage(payload: &Value) -> bool {
     })
 }
 
-fn valid_embeddings(
+fn valid_embeddings<'a>(
     payload: &Value,
-    model: &str,
+    model: impl Into<ExpectedModel<'a>>,
     count: usize,
     base64: bool,
     requested_dimensions: Option<u64>,
@@ -1016,5 +1176,87 @@ mod managed_embedding_usage_contract_tests {
                 "accepted malformed usage: {malformed}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod expected_model_tests {
+    use super::*;
+
+    fn chat(model: &str) -> Value {
+        json!({"model":model,"object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]})
+    }
+
+    #[test]
+    fn cloud_routes_accept_only_exact_or_dated_model_ids() {
+        let cloud = ExpectedModel::new("gpt-4o", RouteKind::Cloud);
+        assert!(cloud.matches("gpt-4o"));
+        assert!(cloud.matches("gpt-4o-2024-08-06"));
+        assert!(cloud.matches("gpt-4o-2024-11-20"));
+        for wrong in [
+            "gpt-4o-mini",
+            "gpt-4o-mini-2024-07-18",
+            "gpt-4o-2024-08-06-preview",
+            "gpt-4o-2024-8-06",
+            "gpt-4o-2024-08",
+            "gpt-4o-2024-13-01",
+            "gpt-4o-2024-11-31",
+            "gpt-4o-2025-02-29",
+            "gpt-4o-",
+            "gpt-4ox",
+            "gpt-4",
+            "xgpt-4o",
+        ] {
+            assert!(!cloud.matches(wrong), "incorrectly accepted {wrong}");
+        }
+
+        let pinned = ExpectedModel::new("gpt-4o-2024-08-06", RouteKind::Cloud);
+        assert!(pinned.matches("gpt-4o-2024-08-06"));
+        assert!(!pinned.matches("gpt-4o-2024-08-06-2024-11-20"));
+        assert!(!pinned.matches("gpt-4o-2024-11-20"));
+    }
+
+    #[test]
+    fn non_cloud_routes_stay_exact() {
+        for kind in [
+            RouteKind::Local,
+            RouteKind::Headroom,
+            RouteKind::Embedding,
+            RouteKind::Systemone,
+        ] {
+            let expected = ExpectedModel::new("qwen", kind);
+            assert!(expected.matches("qwen"));
+            assert!(!expected.matches("qwen-2024-08-06"));
+        }
+    }
+
+    #[test]
+    fn a_dated_cloud_response_is_a_valid_body() {
+        let cloud = ExpectedModel::new("gpt-4o", RouteKind::Cloud);
+        let dated = chat("gpt-4o-2024-08-06");
+        assert!(valid_chat(&dated, cloud));
+        assert!(ResponseContract::Chat.valid(&dated, cloud, 1));
+        assert!(
+            !valid_chat(&dated, "gpt-4o"),
+            "a local route must reject it"
+        );
+        assert!(!ResponseContract::Chat.valid(&chat("gpt-3.5-turbo"), cloud, 1));
+    }
+
+    #[test]
+    fn cloud_responses_and_embeddings_use_the_same_identity_rule() {
+        let cloud = ExpectedModel::new("gpt-4o", RouteKind::Cloud);
+        let mut response = json!({"model":"gpt-4o-2024-08-06","object":"response","status":"completed",
+            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]});
+        assert!(ResponseContract::Responses.valid(&response, cloud, 1));
+        assert!(!ResponseContract::Responses.valid(&response, "gpt-4o", 1));
+        response["model"] = json!("gpt-4o-mini-2024-07-18");
+        assert!(!ResponseContract::Responses.valid(&response, cloud, 1));
+
+        let mut embedding = json!({"model":"text-embedding-3-small","object":"list","data":[{"object":"embedding","index":0,"embedding":[1.0]}]});
+        let expected = ExpectedModel::new("text-embedding-3-small", RouteKind::Cloud);
+        assert!(valid_embeddings(&embedding, expected, 1, false, None));
+        embedding["model"] = json!("text-embedding-3-small-2024");
+        assert!(!valid_embeddings(&embedding, expected, 1, false, None));
     }
 }

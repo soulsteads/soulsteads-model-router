@@ -120,6 +120,18 @@ pub(crate) fn inspect(
     })
 }
 
+pub(crate) fn managed_route_granted(
+    credential: &config::Credential,
+    route: &config::Route,
+) -> bool {
+    (credential.allowed_routes.is_empty() || credential.allowed_routes.contains(&route.name))
+        && crate::routing::cloud_route_permitted(
+            route.kind,
+            credential.cloud_allowed,
+            &credential.allowed_routes,
+        )
+}
+
 pub(crate) fn target_usable(
     config: &config::Config,
     credential: &config::Credential,
@@ -150,25 +162,34 @@ pub(crate) fn target_usable(
             && alias.passthrough_route.is_none()
             && (endpoint != config::RoutingEndpoint::Responses
                 || alias.capabilities.iter().any(|c| c == "responses"))
-            && alias.routes.iter().any(|entry| {
-                entry.enabled
-                    && (credential.allowed_routes.is_empty()
-                        || credential.allowed_routes.contains(&entry.route))
-                    && config
-                        .routes
-                        .iter()
-                        .any(|route| route.name == entry.route && route.enabled)
-            })
+            && alias
+                .enabled_routes(config.routes.iter())
+                .any(|route| managed_route_granted(credential, route))
     })
 }
 
-fn provider_kind(config: &config::Config, target: &str) -> &'static str {
+/// Classifies configured targets independently of any single credential's grants.
+pub(crate) fn kind_of(config: &config::Config, target: &str) -> &'static str {
     if config.codex.alias.as_deref() == Some(target) {
-        "codex"
-    } else if config.copilot.model_for_alias(target).is_some() {
-        "copilot"
-    } else {
-        "local"
+        return "codex";
+    }
+    if config.copilot.model_for_alias(target).is_some() {
+        return "copilot";
+    }
+    let (mut local, mut cloud) = (false, false);
+    if let Some(alias) = config.aliases.get(target) {
+        for route in alias.enabled_routes(config.routes.iter()) {
+            if route.kind == config::RouteKind::Cloud {
+                cloud = true;
+            } else {
+                local = true;
+            }
+        }
+    }
+    match (local, cloud) {
+        (true, true) => "mixed",
+        (false, true) => "cloud",
+        (_, false) => "local",
     }
 }
 
@@ -282,11 +303,6 @@ pub(crate) fn eligible_candidates(
     targets
 }
 
-/// The provider kind of an eligible target: `local`, `codex` or `copilot`.
-pub(crate) fn kind_of(config: &config::Config, target: &str) -> &'static str {
-    provider_kind(config, target)
-}
-
 /// `pinned` is the target this conversation was placed on earlier (memory-only pin).
 /// Eligibility is always evaluated first: a pin is honoured only while the credential is
 /// still authorized for it and the request still fits, and it never widens authority.
@@ -363,7 +379,9 @@ pub(crate) fn plan_pinned(
         });
     }
     if let Some(model) = &policy.decision_model {
-        if !target_usable(config, credential, model, config::RoutingEndpoint::Chat) {
+        if !config::local_routing_judge(config, model)
+            || !target_usable(config, credential, model, config::RoutingEndpoint::Chat)
+        {
             return Err("decision_not_allowed");
         }
         let candidates: Vec<_> = policy
@@ -544,11 +562,8 @@ fn request_fits_with_prompt_sizing<'a>(
         return false;
     }
     let default_thinking = alias
-        .routes
-        .iter()
-        .filter(|entry| entry.enabled)
-        .filter_map(|entry| routes.clone().find(|route| route.name == entry.route))
-        .any(|route| route.enabled && !route.disable_thinking);
+        .enabled_routes(routes.clone())
+        .any(|route| !route.disable_thinking);
     let (stream, required_context, needs) = match endpoint {
         config::RoutingEndpoint::Chat => {
             let Ok((stream, _, required_context, needs)) =
@@ -592,15 +607,9 @@ fn request_fits_with_prompt_sizing<'a>(
             )
         }
     };
-    alias.routes.iter().any(|entry| {
-        entry.enabled
-            && (credential.allowed_routes.is_empty()
-                || credential.allowed_routes.contains(&entry.route))
-            && routes.clone().any(|route| {
-                route.name == entry.route
-                    && route.enabled
-                    && required_context <= route.context_limit
-                    && crate::routing::missing_capabilities(route, stream, needs).is_empty()
-            })
+    alias.enabled_routes(routes).any(|route| {
+        managed_route_granted(credential, route)
+            && required_context <= route.context_limit
+            && crate::routing::missing_capabilities(route, stream, needs).is_empty()
     })
 }

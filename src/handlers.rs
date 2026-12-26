@@ -56,6 +56,7 @@ async fn chat_inner(
         );
     }
     crate::audit::requested_alias(&alias_name);
+    crate::audit::input_fingerprint(&request);
     if let Some(target) = match policy_target(
         &runtime,
         &credential,
@@ -301,6 +302,7 @@ async fn responses_inner(
         );
     }
     crate::audit::requested_alias(&alias_name);
+    crate::audit::input_fingerprint(&request);
     if let Some(target) = match policy_target(
         &runtime,
         &credential,

@@ -27,7 +27,7 @@ button:hover, input[type="submit"]:hover, input[type="button"]:hover { backgroun
 main, section, article, form, .card, .panel, .modal, .dialog { color: var(--text); }
 main, article, .card, .panel, .modal, .dialog, form { border-radius: var(--card-radius); }
 a { color: var(--accent); }
-a:hover, button:hover { color: var(--accent-hover); }
+a:hover { color: var(--accent-hover); }
 button, input, select, textarea { font: inherit; }
 button, input[type="submit"], input[type="button"] { min-height: 2.5rem; }
 button, [role="button"], input[type="submit"], input[type="button"] { cursor: pointer; }
@@ -48,6 +48,7 @@ input, select, textarea { color: var(--text); background: var(--surface); border
       <div class="nav-group">
         <span class="nav-label">Workspace</span>
         <a href="#overview-heading" aria-current="location"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>Overview</a>
+        <a href="#first-endpoint-heading" hidden>Model endpoints</a>
         <a href="#routes-heading"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="19" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><path d="M7 12h4m0 0 5-7h1m-6 7 5 7h1"/></svg>Routes</a>
       </div>
       <div class="nav-group">
@@ -58,6 +59,7 @@ input, select, textarea { color: var(--text); background: var(--surface); border
       <div class="nav-group">
         <span class="nav-label">Diagnostics</span>
         <a href="#probes-heading"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>Recent probes</a>
+        <a href="#telemetry-heading">Request telemetry</a>
         <a href="#policy-heading"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></svg>Policy &amp; affinity</a>
       </div>
     </nav>
@@ -69,8 +71,8 @@ input, select, textarea { color: var(--text); background: var(--surface); border
         <h1 id="overview-heading" tabindex="-1">Model Router</h1>
         <p class="subtitle">Read-only operator dashboard</p>
       </div>
-      <div class="connection" aria-live="polite">
-        <span id="connection-state" class="badge muted">Not connected</span>
+      <div class="connection">
+        <span id="connection-state" class="badge muted" aria-live="polite">Not connected</span>
         <span id="last-updated" class="timestamp">No status loaded</span>
       </div>
     </header>
@@ -94,23 +96,69 @@ input, select, textarea { color: var(--text); background: var(--surface); border
     <p id="notice" class="notice" role="status" >The dashboard script must load before you can connect.</p>
 
     <section id="first-endpoint" class="panel route-detail" aria-labelledby="first-endpoint-heading" hidden>
-      <h2 id="first-endpoint-heading">Connect a model server</h2>
-      <p class="section-note">Connect one model server you already run. This saves the route and its client key grant in config.yaml. Restart Router to activate the route. Setup supports text chat; it does not download models.</p>
-      <p class="section-note">Router expects the model server to answer <code>GET /health</code> successfully. If it uses a different health URL path, set the route’s <code>health_path</code> in <code>config.yaml</code> after saving and before restarting.</p>
+      <div class="section-heading">
+        <h2 id="first-endpoint-heading" tabindex="-1">Model endpoints</h2>
+        <button id="first-endpoint-refresh" type="button">Refresh endpoints</button>
+      </div>
+      <p class="section-note">Check a model server, choose what to route, and save it. Saving changes the configuration, not the running Router.</p>
+      <p id="first-endpoint-activation" class="section-note">Checking the saved configuration…</p>
+      <div id="first-endpoint-list"></div>
       <form id="first-endpoint-form" hidden>
-        <label class="filter-label" for="first-endpoint-alias">Model alias</label>
-        <input id="first-endpoint-alias" name="alias" maxlength="64" required placeholder="local-chat">
-        <label class="filter-label" for="first-endpoint-url">Server URL</label>
-        <input id="first-endpoint-url" name="base_url" type="url" maxlength="100" required placeholder="Enter your model server base URL">
-        <label class="filter-label" for="first-endpoint-model">Exact model ID</label>
-        <input id="first-endpoint-model" name="model" maxlength="128" required>
-        <label class="filter-label" for="first-endpoint-context">Tested context limit</label>
-        <input id="first-endpoint-context" name="context_limit" type="number" min="256" max="2000000" required>
-        <button id="first-endpoint-submit" type="submit">Save endpoint</button>
+        <fieldset id="first-endpoint-fields" disabled>
+          <legend>Add an endpoint</legend>
+          <div class="endpoint-grid">
+            <div><label for="first-endpoint-provider">Provider</label>
+              <select id="first-endpoint-provider" name="provider">
+                <option value="local">Local / Tailnet server</option>
+                <option value="openai">OpenAI cloud</option>
+              </select>
+            </div>
+            <div><label for="first-endpoint-url">Server URL</label>
+              <input id="first-endpoint-url" name="base_url" type="url" required placeholder="Paste your model server URL" aria-describedby="first-endpoint-url-help">
+              <small id="first-endpoint-url-help">Use HTTP with a numeric loopback or Tailnet IPv4 address, explicit port, and <code>/v1</code>.</small>
+            </div>
+            <div id="first-endpoint-openai-key-wrap" hidden>
+              <label for="first-endpoint-api-key">OpenAI API key</label>
+              <input id="first-endpoint-api-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="sk-…">
+            </div>
+          </div>
+          <p id="first-endpoint-local-help" class="section-note">Local discovery checks <code>GET /health</code> and <code>GET /v1/models</code>. This setup creates local aliases for non-streaming text chat only, even if the upstream model supports more.</p>
+          <p id="first-endpoint-cloud-help" class="section-note" hidden>The key is used for OpenAI discovery and is saved in a private file on the Router host, not in the config or status. Probe capabilities sends four test requests that OpenAI bills. Cloud routes require an explicit credential grant and are not used by <code>auto</code>.</p>
+          <button id="first-endpoint-discover" type="button">Check live models</button>
+          <p id="first-endpoint-discovery-status" class="section-note" role="status"></p>
+          <div id="first-endpoint-model-fields" class="endpoint-grid" hidden>
+            <div><label for="first-endpoint-model">Live model</label>
+              <select id="first-endpoint-model" name="model" required><option value="">Check live models first</option></select></div>
+            <div><label for="first-endpoint-alias">Model alias</label>
+              <input id="first-endpoint-alias" name="alias" required pattern="[a-z0-9][a-z0-9_\-]{0,57}" placeholder="local-chat" aria-describedby="first-endpoint-alias-help">
+              <small id="first-endpoint-alias-help">Name used by clients. Start with a lowercase letter or digit; use up to 58 lowercase letters, digits, hyphens or underscores.</small></div>
+            <div><label for="first-endpoint-context">Context limit (tokens)</label>
+              <input id="first-endpoint-context" name="context_limit" type="number" min="256" max="2000000" required aria-describedby="first-endpoint-context-help">
+              <small id="first-endpoint-context-help">Confirm the server’s advertised limit or enter a limit you have tested.</small></div>
+            <div><label for="first-endpoint-lanes">Concurrent lanes</label>
+              <input id="first-endpoint-lanes" name="lanes" type="number" min="1" max="64" value="1" required>
+              <small>Maximum simultaneous requests to this endpoint.</small></div>
+            <div class="endpoint-actions">
+              <button id="first-endpoint-probe" type="button" disabled>Probe capabilities</button>
+              <button id="first-endpoint-submit" type="submit" disabled>Save endpoint</button>
+            </div>
+          </div>
+        </fieldset>
       </form>
+      <div id="first-endpoint-list"></div>
       <p id="first-endpoint-status" class="section-note" role="status" tabindex="-1"></p>
     </section>
 
+    <section class="panel route-detail" aria-labelledby="telemetry-heading">
+      <div class="section-heading">
+        <h2 id="telemetry-heading" tabindex="-1">Live request telemetry</h2>
+        <label class="filter-label" for="telemetry-filter">Search recent events
+          <input id="telemetry-filter" type="search" autocomplete="off" placeholder="Request ID, route, or stage" disabled>
+        </label>
+      </div>
+      <p class="section-note">Search the latest status snapshot. Up to 30 matches are shown, newest first. No prompt or response text is stored in this view.</p>
+      <div id="realtime-telemetry"><p class="empty">No telemetry loaded.</p></div>
+    </section>
     <section id="summary" class="summary-grid" aria-label="Router summary"></section>
 
     <section class="panel routes-panel" aria-labelledby="routes-heading">
