@@ -32,7 +32,7 @@ case "${1-}" in
   *) die 'Pass no args to install, or --dry-run to inspect the release.';;
 esac
 [[ ${HOME:-} == /* ]] || die 'HOME must be an absolute path.'
-bin_dir=${SOULSTEADS_BIN_DIR:-$HOME/.local/bin}
+bin_dir=${SOULSTEADS_BIN_DIR:-$HOME/.soulsteads/bin}
 bin_dir=${bin_dir%/}
 [[ $bin_dir == /* && $bin_dir != / ]] || die 'SOULSTEADS_BIN_DIR must be absolute and user-owned.'
 

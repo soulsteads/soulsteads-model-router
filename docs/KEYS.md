@@ -1,5 +1,9 @@
 # Soulsteads Router key manager
 
+For a new Linux system service, put the mutable verifier store under
+`/var/lib/soulsteads/router/` and reference its absolute path from the
+`/etc/soulsteads/router/config.yaml` policy. The examples below are for a user installation.
+
 **[Model Router](../README.md)**  /  [All guides](README.md)
 
 `soulsteads-router keys` is a local administrator CLI. It has no HTTP route. A Soulsteads Router
@@ -20,7 +24,7 @@ timestamp, and result.
 # Use an existing private directory; commands below are lifecycle examples,
 # not a sequence to run blindly. The binary must be on PATH.
 umask 077
-STORE="${XDG_CONFIG_HOME:-$HOME/.config}/soulsteads-router/keys.sqlite3"
+STORE="$HOME/.soulsteads/router/keys.sqlite3"
 soulsteads-router keys init "$STORE"
 soulsteads-router keys issue "$STORE" policy.json > client.key
 soulsteads-router keys list "$STORE"
@@ -82,7 +86,7 @@ if the listener currently uses file-backed credentials.
 Before choosing a class or concurrency limit, inspect the active store locally:
 
 ```sh
-STORE="${XDG_CONFIG_HOME:-$HOME/.config}/soulsteads-router/keys.sqlite3"
+STORE="$HOME/.soulsteads/router/keys.sqlite3"
 soulsteads-router keys list "$STORE"
 ```
 
@@ -123,7 +127,7 @@ file or approved secret manager, not Git, chat, command arguments, or logs.
 
 ```sh
 # Run from a private directory; set STORE to the active verifier database.
-STORE="${XDG_CONFIG_HOME:-$HOME/.config}/soulsteads-router/keys.sqlite3"
+STORE="$HOME/.soulsteads/router/keys.sqlite3"
 (umask 077; set -C; soulsteads-router keys issue "$STORE" report-summarizer.json > report-summarizer.key)
 ```
 

@@ -46,6 +46,7 @@ def check_launch_agent(binary: Path, root: Path) -> None:
     home = root / "home"
     xdg = root / "xdg config & < >"
     env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(xdg))
+    env.pop("SOULSTEADS_ROUTER_CONFIG", None)
     label = "org.soulsteads.router"
     unit = home / "Library" / "LaunchAgents" / f"{label}.plist"
 
@@ -60,8 +61,8 @@ def check_launch_agent(binary: Path, root: Path) -> None:
     plist = plistlib.loads(check_install(binary, env, unit, root / "victim"))
     if plist["Label"] != label or plist["RunAtLoad"] is not True:
         raise SystemExit("unexpected LaunchAgent label or login behavior")
-    if plist["ProgramArguments"] != [str(binary), str(xdg / "soulsteads-router" / "config.yaml")]:
-        raise SystemExit("LaunchAgent did not preserve the executable and XDG policy paths")
+    if plist["ProgramArguments"] != [str(binary), str(home / ".soulsteads" / "router" / "config.yaml")]:
+        raise SystemExit("LaunchAgent did not preserve the executable and new product policy paths")
     if plist["EnvironmentVariables"]["XDG_CONFIG_HOME"] != str(xdg):
         raise SystemExit("LaunchAgent did not preserve XDG_CONFIG_HOME")
 
@@ -85,17 +86,21 @@ def main() -> None:
         account = pwd.getpwuid(os.getuid()).pw_name
         xdg = root / "xdg config $percent%"
         env = dict(os.environ, HOME=str(root / "home"), XDG_CONFIG_HOME=str(xdg))
-        expected_config = xdg / "soulsteads-router" / "config.yaml"
+        env.pop("SOULSTEADS_ROUTER_CONFIG", None)
+        expected_config = root / "home" / ".soulsteads" / "router" / "config.yaml"
 
         user_preview = invoke(binary, env, "--user", "--dry-run")
         if user_preview.returncode:
             raise SystemExit(f"user preview failed: {user_preview.stderr}")
         serialized_config = str(expected_config).replace("$", "$$").replace("%", "%%")
         if serialized_config not in user_preview.stdout:
-            raise SystemExit("user preview did not use the absolute XDG policy path")
+            raise SystemExit("user preview did not use the absolute Soulsteads policy path")
         if "Environment=\"XDG_CONFIG_HOME=" not in user_preview.stdout:
             raise SystemExit("user preview did not quote the environment assignment")
-        if "$$percent%%" not in user_preview.stdout:
+        explicit = root / "policy $percent%" / "config.yaml"
+        explicit_env = dict(env, SOULSTEADS_ROUTER_CONFIG=str(explicit))
+        explicit_preview = invoke(binary, explicit_env, "--user", "--dry-run")
+        if explicit_preview.returncode or str(explicit).replace("$", "$$").replace("%", "%%") not in explicit_preview.stdout:
             raise SystemExit("user preview did not safely serialize literal ExecStart arguments")
         for directive in ("ProtectSystem=", "ProtectHome=", "ReadWritePaths=", "PrivateTmp="):
             if directive in user_preview.stdout:
@@ -114,7 +119,9 @@ def main() -> None:
             raise SystemExit("system preview did not use the fixed unit directory")
         if f"User={account}" not in system_preview.stdout:
             raise SystemExit("system preview did not set the requested non-root account")
-        for directive in ("ProtectSystem=strict", "ProtectHome=read-only", "ReadWritePaths=", "PrivateTmp=yes"):
+        for directive in ("ProtectSystem=strict", "ProtectHome=read-only", "ReadWritePaths=", "PrivateTmp=yes",
+                          "/etc/soulsteads/router/config.yaml", "RuntimeDirectory=soulsteads-router",
+                          "RuntimeDirectoryMode=0700", "StateDirectory=soulsteads/router", "StateDirectoryMode=0700"):
             if directive not in system_preview.stdout:
                 raise SystemExit(f"system preview omitted system sandboxing: {directive}")
         if "WantedBy=multi-user.target" not in system_preview.stdout:

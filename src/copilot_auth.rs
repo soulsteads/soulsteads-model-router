@@ -84,10 +84,8 @@ fn managed_path(config: &CopilotConfig) -> Result<PathBuf, &'static str> {
     if let Some(path) = &config.managed_auth_file {
         return Ok(PathBuf::from(path));
     }
-    let home = std::env::var_os("HOME").ok_or("Copilot managed auth path is unavailable")?;
-    Ok(PathBuf::from(home)
-        .join(".config")
-        .join("soulsteads-router")
+    Ok(crate::layout::current_user_config_dir()
+        .map_err(|_| "Copilot managed auth path is unavailable")?
         .join("copilot-auth.json"))
 }
 

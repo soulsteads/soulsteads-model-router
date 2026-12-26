@@ -259,6 +259,10 @@ body { display: grid; grid-template-columns: 14.625rem minmax(0, 1fr); min-heigh
   .nav-label { grid-column: 1 / -1; }
   .nav-group a { min-height: 2.4rem; font-size: .85rem; }
 }
+.operator-auth-page {
+  display: block;
+}
+
 .operator-auth {
   min-height: 100dvh;
   display: grid;
@@ -291,7 +295,17 @@ body { display: grid; grid-template-columns: 14.625rem minmax(0, 1fr); min-heigh
   margin: 0.25rem 0 0.85rem;
 }
 
-.operator-card [role="status"]:empty {
+#operator-reveal-notice:empty {
+  display: none;
+}
+
+/* Keep the sign-in live region exposed before the first status update. */
+#operator-notice:empty {
+  margin: 0;
+}
+
+/* With scripting disabled, show the more specific noscript guidance instead. */
+#operator-startup-notice:has(+ noscript > p) {
   display: none;
 }
 

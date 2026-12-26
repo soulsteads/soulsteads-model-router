@@ -19,3 +19,8 @@ portable artifacts. The release workflow builds both architectures. The reviewed
 are staged on the GitHub draft and included in the published checksums.
 
 After installation, follow the [setup guide](SETUP.md) to configure the router and make your first request.
+
+For source builds with the new directory layout, a Linux system service
+created explicitly with `service install --system --run-as USER` uses
+`/etc/soulsteads/router/config.yaml`. The package does not provision a policy,
+start the service, or put mutable runtime data under /etc. See [service setup](SETUP.md#5-optional-background-service).
