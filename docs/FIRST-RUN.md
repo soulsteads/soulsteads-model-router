@@ -57,6 +57,8 @@ server does not advertise one), and set its public alias and concurrent lanes.
 Use up to 58 lowercase letters, digits, hyphens or underscores for the alias;
 start it with a letter or digit. If you change
 the server URL, provider, or API key, check live models again before saving.
+Before saving a local endpoint, Router rechecks `/health` and confirms that
+`/v1/models` still advertises the exact selected model.
 For OpenAI, enter your API key before checking live models;
 Router verifies the key and model against `GET https://api.openai.com/v1/models`
 before saving. The key is stored in a private `openai-<alias>.key` file beside

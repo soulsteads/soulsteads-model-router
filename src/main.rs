@@ -554,7 +554,10 @@ async fn models(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Resp
                 if systemone::route_allowed(&credential, alias) {
                     models.push(json!({"id":name,"object":"model","created":0,"owned_by":"soulsteads-router","model_info":{"mode":"chat","decision_backend":mode,"max_request_bytes":alias.context_limit,"supported_endpoints":["/v1/chat/completions","/v1/responses","/v1/systemone"]}}));
                 }
-            } else {
+            } else if alias
+                .enabled_routes(runtime.policy.config.routes.iter())
+                .any(|route| routing_plan::managed_route_granted(&credential.config, route))
+            {
                 models.push(json!({"id":name,"object":"model","created":0,"owned_by":"soulsteads-router","context_length":alias.context_limit,"model_info":{"mode":mode,"max_input_tokens":alias.context_limit,"max_total_tokens":alias.context_limit}}));
             }
         }

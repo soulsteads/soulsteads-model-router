@@ -358,11 +358,20 @@ fn current(update: impl FnOnce(&mut RequestAudit)) {
     }
 }
 fn telemetry(request: &RequestAudit, stage: &'static str, detail: impl Into<String>) {
+    telemetry_for_route(request, &request.route, stage, detail);
+}
+
+fn telemetry_for_route(
+    request: &RequestAudit,
+    route: &str,
+    stage: &'static str,
+    detail: impl Into<String>,
+) {
     crate::realtime_telemetry::record(
         request.request_id.as_deref(),
         stage,
         request.endpoint,
-        &request.route,
+        route,
         request
             .selected
             .as_ref()
@@ -417,7 +426,14 @@ pub(crate) fn route_selection(alias: &str, selected: &crate::routing::SelectedRo
             status_at_attempt: None,
             prior_attempt: (request.attempts > 0).then_some(request.last_attempt_outcome),
         });
-        telemetry(request, "route_selected", selected.reason);
+        // The attempt has not started yet, so request.route still identifies
+        // the previous attempt (or is unselected on the first attempt).
+        let route = request
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.policy.routes.get(selected.idx))
+            .map_or("unknown", |route| label(&route.config.name));
+        telemetry_for_route(request, route, "route_selected", selected.reason);
     });
 }
 
@@ -874,6 +890,94 @@ pub(crate) fn terminal(context: &Context, status: u16, message: &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn realtime_route_selection_tracks_primary_and_fallback_through_completion() {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("client.key");
+        fs::write(&key, b"synthetic-audit-fixture-key-12345").unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        let path = dir.path().join("policy.yaml");
+        fs::write(
+            &path,
+            format!(
+                r#"
+bind: 127.0.0.1
+port: 4012
+listener_mode: loopback
+credentials:
+  - {{name: fixture, key_file: {}, aliases: [fixture-model], class: test, operator: true}}
+routes:
+  - {{name: primary, kind: local, base_url: 'http://127.0.0.1:18104/v1', model: fixture-model, safe_concurrency: 1, context_limit: 4096, adapter_version: mock-v1, capabilities: [text], enabled: true}}
+  - {{name: fallback, kind: local, base_url: 'http://127.0.0.1:18105/v1', model: fixture-model, safe_concurrency: 1, context_limit: 4096, adapter_version: mock-v1, capabilities: [text], enabled: true}}
+aliases:
+  fixture-model: {{context_limit: 4096, capabilities: [text], routes: [{{route: primary, priority: 10}}, {{route: fallback, priority: 20}}]}}
+"#,
+                key.display()
+            ),
+        )
+        .unwrap();
+        let runtime = crate::make_runtime(crate::config::load(&path).unwrap(), None).unwrap();
+        let request_id = "realtime-primary-fallback-fixture";
+        let context = context(Instant::now(), "chat", Some(request_id.into()));
+        CURRENT
+            .scope(context.clone(), async {
+                bind(&runtime);
+                requested_alias("fixture-model");
+                for (idx, reason, result, status) in [
+                    (0, "priority_tie", "invalid_body", 200),
+                    (1, "only_eligible", "validated", 200),
+                ] {
+                    let selected = crate::routing::SelectedRoute {
+                        idx,
+                        permit: runtime.semaphores[idx].clone().try_acquire_owned().unwrap(),
+                        reason,
+                        fallback_reason: (idx != 0).then_some("invalid_body"),
+                    };
+                    route_selection("fixture-model", &selected);
+                    Attempt::new(&runtime, idx).finish(result, Some(status));
+                }
+                observe(&json!({"model": "fixture-model"}), Some("text"));
+                backend("complete");
+                headers(&context, 1);
+                terminal(&context, 200, "request body completed");
+            })
+            .await;
+
+        let snapshot = crate::realtime_telemetry::snapshot(500);
+        let events: Vec<_> = snapshot["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter(|event| event["request_id"] == request_id)
+            .map(|event| {
+                assert_eq!(event["alias"], "fixture-model");
+                assert_eq!(event["endpoint"], "chat");
+                (
+                    event["stage"].as_str().unwrap(),
+                    event["route"].as_str().unwrap(),
+                    event["detail"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            events,
+            [
+                ("route_selected", "primary", "priority_tie"),
+                ("attempt_started", "primary", "attempt 1"),
+                ("attempt_finished", "primary", "invalid_body"),
+                ("route_selected", "fallback", "only_eligible"),
+                ("attempt_started", "fallback", "attempt 2"),
+                ("attempt_finished", "fallback", "validated"),
+                ("first_output", "fallback", "text"),
+                ("headers", "fallback", "1 ms to headers"),
+                ("terminal", "fallback", "recovered_after_retry"),
+            ]
+        );
+    }
 
     #[test]
     fn metrics_are_bounded_and_histogram_buckets_are_cumulative() {

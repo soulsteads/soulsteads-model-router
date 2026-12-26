@@ -849,6 +849,23 @@ pub struct Alias {
     pub streaming: bool,
 }
 
+impl Alias {
+    /// Includes enabled fallback entries: an alias can eventually send a request to them.
+    pub(crate) fn enabled_routes<'a>(
+        &self,
+        routes: impl Iterator<Item = &'a Route> + Clone,
+    ) -> impl Iterator<Item = &'a Route> {
+        self.routes
+            .iter()
+            .filter(|entry| entry.enabled)
+            .filter_map(move |entry| {
+                routes
+                    .clone()
+                    .find(|route| route.enabled && route.name == entry.route)
+            })
+    }
+}
+
 #[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RoutingPolicy {
@@ -1271,6 +1288,17 @@ pub(crate) fn concrete_routing_target(config: &Config, target: &str) -> bool {
         || config.copilot.model_for_alias(target).is_some()
 }
 
+pub(crate) fn local_routing_judge(config: &Config, model: &str) -> bool {
+    config.aliases.get(model).is_some_and(|alias| {
+        if alias.endpoint != Endpoint::Chat || alias.passthrough_route.is_some() {
+            return false;
+        }
+        let mut routes = alias.enabled_routes(config.routes.iter()).peekable();
+        routes.peek().is_some()
+            && routes.all(|route| matches!(route.kind, RouteKind::Local | RouteKind::Headroom))
+    })
+}
+
 pub(crate) fn validate_routing_policies(
     config: &Config,
     alias_name_re: &Regex,
@@ -1388,17 +1416,12 @@ fn validate_routing_entries<'a>(
         {
             return Err(format!("invalid routing default target in {name}"));
         }
-        if let Some(decision_model) = &policy.decision_model {
-            let Some(alias) = config.aliases.get(decision_model) else {
-                return Err(format!(
-                    "decision model for {name} must be a managed local chat alias"
-                ));
-            };
-            if alias.endpoint != Endpoint::Chat || alias.passthrough_route.is_some() {
-                return Err(format!(
-                    "decision model for {name} must be a managed local chat alias"
-                ));
-            }
+        if let Some(decision_model) = &policy.decision_model
+            && !local_routing_judge(config, decision_model)
+        {
+            return Err(format!(
+                "decision model for {name} must be a managed local chat alias"
+            ));
         }
     }
     Ok(())
@@ -1762,6 +1785,9 @@ pub(crate) fn load_parsed(mut config: Config) -> Result<Policy, String> {
                 .iter()
                 .find(|r| &r.name == target)
                 .ok_or_else(|| format!("unknown passthrough route in alias {name}"))?;
+            if route.kind == RouteKind::Cloud {
+                return Err(format!("cloud passthrough is unsupported in alias {name}"));
+            }
             if matching.len() != 1
                 || &matching[0].route != target
                 || matching[0].fallback_only
@@ -2205,6 +2231,106 @@ mod listener_tests {
 }
 
 #[cfg(test)]
+mod cloud_policy_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fixture(root: &Path) -> Config {
+        let key = root.join("synthetic.key");
+        fs::write(&key, b"synthetic-config-test-credential").unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        serde_json::from_value(json!({
+            "bind":"127.0.0.1","listener_mode":"loopback","port":4000,
+            "routes":[
+                {"name":"local","kind":"local","base_url":"http://127.0.0.1:9/v1",
+                 "model":"synthetic","safe_concurrency":1,"context_limit":8192,
+                 "adapter_version":"fixture","enabled":true},
+                {"name":"headroom","kind":"headroom","base_url":"http://127.0.0.1:9/v1",
+                 "model":"synthetic","safe_concurrency":1,"context_limit":8192,
+                 "adapter_version":"fixture","enabled":true,"physical_route":"local","health_path":"/healthz"},
+                {"name":"cloud","kind":"cloud","base_url":"https://api.openai.com/v1",
+                 "model":"synthetic","safe_concurrency":1,"context_limit":8192,
+                 "adapter_version":"fixture","enabled":true,"credential_file":key}
+            ],
+            "aliases":{
+                "target":{"context_limit":8192,"routes":[{"route":"local","priority":1}]},
+                "judge":{"context_limit":8192,"routes":[{"route":"headroom","priority":1}]}
+            },
+            "credentials":[{"name":"fixture","class":"test","aliases":["target","judge"],"key_file":key}]
+        })).unwrap()
+    }
+
+    #[test]
+    fn cloud_policy_refuses_cloud_chat_passthrough_at_load() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = fixture(root.path());
+        let alias = config.aliases.get_mut("target").unwrap();
+        alias.routes[0].route = "cloud".into();
+        assert!(load_parsed(config.clone()).is_ok(), "managed cloud control");
+
+        let alias = config.aliases.get_mut("target").unwrap();
+        alias.passthrough_route = Some("cloud".into());
+        assert_eq!(
+            load_parsed(config.clone()).err().as_deref(),
+            Some("cloud passthrough is unsupported in alias target")
+        );
+
+        let alias = config.aliases.get_mut("target").unwrap();
+        alias.routes[0].route = "local".into();
+        alias.passthrough_route = Some("local".into());
+        assert!(load_parsed(config).is_ok(), "local passthrough control");
+    }
+
+    #[test]
+    fn cloud_policy_refuses_cloud_judges_at_load_and_in_drafts() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = fixture(root.path());
+        let policy: RoutingPolicy = serde_json::from_value(json!({
+            "decision_model":"judge","decision_targets":["target"]
+        }))
+        .unwrap();
+        config
+            .routing_policies
+            .insert("smart".into(), policy.clone());
+        let check = |config: &Config, expected: Option<&str>| {
+            assert_eq!(load_parsed(config.clone()).err().as_deref(), expected);
+            assert_eq!(
+                validate_routing_draft(config, "smart", &policy)
+                    .err()
+                    .as_deref(),
+                expected
+            );
+        };
+        check(&config, None); // Headroom is backed by a local physical route.
+
+        let fallback: AliasRoute = serde_json::from_value(json!({
+            "route":"cloud","priority":2,"fallback_only":true
+        }))
+        .unwrap();
+        config
+            .aliases
+            .get_mut("judge")
+            .unwrap()
+            .routes
+            .push(fallback);
+        let expected = Some("decision model for smart must be a managed local chat alias");
+        check(&config, expected); // Cloud fallback cannot send judge input off-host.
+
+        config.aliases.get_mut("judge").unwrap().routes[1].enabled = false;
+        check(&config, None); // A disabled alias entry cannot be picked.
+        config.aliases.get_mut("judge").unwrap().routes[1].enabled = true;
+        config.routes[2].enabled = false;
+        check(&config, None); // A disabled physical route cannot be picked.
+
+        config.routes[2].enabled = true;
+        let alias = config.aliases.get_mut("judge").unwrap();
+        alias.routes.remove(0);
+        alias.routes[0].fallback_only = false;
+        check(&config, expected);
+    }
+}
+
+#[cfg(test)]
 mod auto_alias_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -2235,7 +2361,7 @@ mod auto_alias_tests {
 
     fn cloud_route(dir: &Path) -> serde_json::Value {
         let key = dir.join("openai.key");
-        std::fs::write(&key, "sk-test-0123456789abcdef0123456789\n").unwrap();
+        std::fs::write(&key, "synthetic-cloud-config-test\n").unwrap();
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
         let mut cloud = route("openai", "cloud", 64, 128000, true);
         cloud["base_url"] = "https://api.openai.com/v1".into();

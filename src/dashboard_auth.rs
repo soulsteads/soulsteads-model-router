@@ -454,7 +454,7 @@ async fn first_endpoint_status(State(console): State<Shared>, headers: HeaderMap
     let path = console.app.path.clone();
     let runtime = console.app.current();
     match tokio::task::spawn_blocking(move || {
-        crate::first_endpoint::setup_status(&path, &runtime.policy.config)
+        crate::first_endpoint::setup_status(&path, &runtime.policy)
     })
     .await
     {
@@ -477,37 +477,38 @@ async fn save_first_endpoint(
     let Some(session) = setup_session(&console, &headers) else {
         return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.");
     };
-    if endpoint.provider == "openai" {
-        let verified = async {
-            let key = endpoint.api_key.as_deref()?;
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(10))
-                .build()
-                .ok()?;
-            let response = client
-                .get(format!("{}/models", crate::first_endpoint::OPENAI_BASE_URL))
-                .bearer_auth(key)
-                .send()
-                .await
-                .ok()?;
-            if !response.status().is_success() {
-                return None;
-            }
-            let value = response.json::<serde_json::Value>().await.ok()?;
-            crate::first_endpoint::models_from_json(&value)
-                .iter()
-                .any(|m| m["id"].as_str() == Some(endpoint.model.as_str()))
-                .then_some(())
-        }
-        .await;
-        if verified.is_none() {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "OpenAI key or model could not be verified. Check live models first.",
-            );
-        }
+    if crate::first_endpoint::validate_for_save(&endpoint).is_err() {
+        return invalid_endpoint_fields();
+    }
+    let openai = endpoint.provider == "openai";
+    let api_key = discovery_key(openai, endpoint.api_key.as_deref());
+    let client = match discovery_client(Duration::from_secs(if openai { 10 } else { 5 })) {
+        Ok(client) => client,
+        Err(_) => return unavailable(),
+    };
+    // Discovery is advisory. Recheck the selected model before any write.
+    let ready = if openai {
+        api_key.is_some()
+    } else {
+        local_endpoint_ready(&client, &endpoint.base_url).await
+    };
+    if !ready
+        || !endpoint_models(&client, &endpoint.base_url, api_key)
+            .await
+            .is_some_and(|models| {
+                models
+                    .iter()
+                    .any(|model| model["id"].as_str() == Some(endpoint.model.as_str()))
+            })
+    {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            if openai {
+                "OpenAI key or model could not be verified. Check live models first."
+            } else {
+                "The local server is not ready or no longer advertises the selected model. Check live models again."
+            },
+        );
     }
     let saved = tokio::task::spawn_blocking(move || {
         // Keep session revocation and file publication ordered.
@@ -536,12 +537,48 @@ async fn save_first_endpoint(
         Ok(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => {
             problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.")
         }
-        Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => problem(
-            StatusCode::BAD_REQUEST,
-            "Check the endpoint fields. A model alias starts with a lowercase letter or digit and can contain up to 58 lowercase letters, digits, hyphens, or underscores.",
-        ),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => invalid_endpoint_fields(),
         _ => unavailable(),
     }
+}
+
+fn invalid_endpoint_fields() -> Response {
+    problem(
+        StatusCode::BAD_REQUEST,
+        "Check the endpoint fields. A model alias starts with a lowercase letter or digit and can contain up to 58 lowercase letters, digits, hyphens, or underscores.",
+    )
+}
+
+fn discovery_client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+}
+
+async fn local_endpoint_ready(client: &reqwest::Client, base_url: &str) -> bool {
+    let origin = base_url.trim_end_matches("/v1");
+    matches!(client.get(format!("{origin}/health")).send().await,
+        Ok(response) if response.status().is_success())
+}
+
+async fn endpoint_models(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Option<Vec<serde_json::Value>> {
+    let mut request = client.get(format!("{base_url}/models"));
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let value = response.json::<serde_json::Value>().await.ok()?;
+    value.get("data")?.as_array()?;
+    Some(crate::first_endpoint::models_from_json(&value))
 }
 
 #[derive(Deserialize)]
@@ -588,42 +625,21 @@ async fn discover_endpoint(
             "Use a numeric loopback or Tailnet HTTP URL with an explicit port ending in /v1.",
         );
     }
-    let client = match reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
-        .build()
-    {
+    let client = match discovery_client(Duration::from_secs(5)) {
         Ok(client) => client,
         Err(_) => return unavailable(),
     };
-    let origin = input.base_url.trim_end_matches("/v1");
-    if !openai
-        && !matches!(client.get(format!("{origin}/health")).send().await,
-            Ok(response) if response.status().is_success())
-    {
+    if !openai && !local_endpoint_ready(&client, &input.base_url).await {
         // A model catalog alone is not evidence that this chat endpoint can
         // serve. Do not offer those models or send it capability requests.
         return Json(json!({"healthy": false, "live": false, "models": [], "capabilities": null}))
             .into_response();
     }
-    let mut models_request = client.get(format!("{}/models", input.base_url));
     let api_key = discovery_key(openai, input.api_key.as_deref());
-    if let Some(key) = api_key {
-        models_request = models_request.bearer_auth(key);
-    }
-    let listing = match models_request.send().await {
-        Ok(response) if response.status().is_success() => response
-            .json::<serde_json::Value>()
-            .await
-            .ok()
-            .filter(|value| value.get("data").is_some_and(serde_json::Value::is_array)),
-        _ => None,
-    };
+    let listing = endpoint_models(&client, &input.base_url, api_key).await;
     let healthy = listing.is_some();
     let models = listing
-        .map(|value| {
-            let models = crate::first_endpoint::models_from_json(&value);
+        .map(|models| {
             if openai {
                 models
                     .into_iter()
@@ -669,12 +685,7 @@ async fn discover_endpoint(
                     .any(|m| m.get("id").and_then(|v| v.as_str()) == Some(model.as_str())) =>
             {
                 // Probes run real completions that can run past the short discovery timeout.
-                match reqwest::Client::builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(Duration::from_secs(30))
-                    .build()
-                {
+                match discovery_client(Duration::from_secs(30)) {
                     Ok(probe_client) => Some(
                         probe_capabilities(&probe_client, &input.base_url, &model, api_key).await,
                     ),
@@ -699,9 +710,9 @@ fn discovery_key(openai: bool, key: Option<&str>) -> Option<&str> {
 enum Reply {
     /// The endpoint answered with a body.
     Body(serde_json::Value),
-    /// The endpoint refused the request (4xx): the feature is unsupported.
+    /// The endpoint refused the feature request: the feature is unsupported.
     Refused,
-    /// Timeout, transport error, rate limit or server error: nothing learned.
+    /// Auth failure, timeout, transport error, rate limit or server error: nothing learned.
     Unknown,
 }
 
@@ -758,8 +769,8 @@ async fn complete_probe_stream(mut response: reqwest::Response) -> Option<bool> 
 }
 
 /// Probes a model with four small requests and reports each capability as
-/// `true`, `false`, or `null` when the test could not decide (timeout, rate
-/// limit, or a reasoning model that spent its token budget before answering).
+/// `true`, `false`, or `null` when the test could not decide (auth failure,
+/// timeout, rate limit, or a reasoning model that spent its token budget).
 async fn probe_capabilities(
     client: &reqwest::Client,
     base_url: &str,
@@ -780,8 +791,13 @@ async fn probe_capabilities(
         if status.is_success() {
             None
         } else if status.is_client_error()
-            && status != reqwest::StatusCode::TOO_MANY_REQUESTS
-            && status != reqwest::StatusCode::REQUEST_TIMEOUT
+            && !matches!(
+                status,
+                StatusCode::UNAUTHORIZED
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::REQUEST_TIMEOUT
+            )
         {
             Some(Reply::Refused)
         } else {
@@ -1424,10 +1440,10 @@ mod capability_probe_tests {
                         log.lock()
                             .unwrap()
                             .push((auth, body["max_completion_tokens"].as_u64().unwrap_or(0)));
-                        if body["stream"] == true {
+                        let (status, payload) = behaviour(&body);
+                        if body["stream"] == true && status.is_success() {
                             return ([(header::CONTENT_TYPE, media_type)], stream).into_response();
                         }
-                        let (status, payload) = behaviour(&body);
                         (status, Json(payload)).into_response()
                     }
                 },
@@ -1612,6 +1628,28 @@ mod capability_probe_tests {
             result["structured_output"].is_null(),
             "a rate limit says nothing about support"
         );
+    }
+
+    #[tokio::test]
+    async fn auth_failures_leave_capability_probes_inconclusive() {
+        fn denied(body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
+            let status = if body["stream"] == true || body.get("response_format").is_some() {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            (status, json!({"error": "access denied"}))
+        }
+        let (base, seen) = serve(denied).await;
+        let result = probe_capabilities(&client(), &base, "gpt-4o", Some("sk-test")).await;
+        assert_eq!(seen.lock().unwrap().len(), 4);
+        for feature in ["text", "tools", "structured_output", "streaming"] {
+            assert_eq!(
+                result.get(feature),
+                Some(&json!(null)),
+                "{feature}: {result}"
+            );
+        }
     }
 
     #[tokio::test]

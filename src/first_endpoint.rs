@@ -465,29 +465,70 @@ fn list(config: &Path) -> io::Result<Vec<FirstEndpoint>> {
 
 pub(super) fn setup_status(
     config: &Path,
-    loaded: &crate::config::Config,
+    loaded: &config::Policy,
 ) -> io::Result<(Vec<FirstEndpoint>, bool)> {
     let (path, dir) = config_directory(config)?;
     let bytes = snapshot(&dir, CONFIG, 65536)?.0;
     let endpoints = parse_managed(&path, &bytes)?;
-    let saved: crate::config::Config = serde_json::from_slice(&bytes)?;
+    let saved: config::Config = serde_json::from_slice(&bytes)?;
     // Startup can synthesize an `auto` alias. The managed routes and the
     // credential's exact alias grants distinguish additions and removals.
-    let pending = saved.routes != loaded.routes
-        || saved.credentials != loaded.credentials
+    let pending = saved.routes != loaded.config.routes
+        || saved.credentials != loaded.config.credentials
         || saved
             .aliases
             .iter()
-            .any(|(alias, spec)| loaded.aliases.get(alias) != Some(spec));
+            .any(|(alias, spec)| loaded.config.aliases.get(alias) != Some(spec))
+        // Paths can be unchanged when a managed alias is removed and then
+        // saved with a new key. Compare the private files to the loaded bytes.
+        || !loaded.credentials.iter().all(|credential| {
+            managed_key_matches(
+                &dir,
+                credential.config.key_file.as_deref(),
+                credential.key.as_deref(),
+            )
+        })
+        || !loaded.routes.iter().all(|route| {
+            managed_key_matches(
+                &dir,
+                route.config.credential_file.as_deref(),
+                route.key.as_deref(),
+            )
+        });
     Ok((endpoints, pending))
 }
 
-pub(super) fn save(config: &Path, endpoint: &FirstEndpoint) -> io::Result<()> {
+fn managed_key_matches(dir: &File, file: Option<&str>, loaded: Option<&[u8]>) -> bool {
+    use subtle::ConstantTimeEq;
+
+    let (Some(file), Some(loaded)) = (file, loaded) else {
+        return file.is_none() && loaded.is_none();
+    };
+    // The matching managed config proved the path is a generated file here.
+    // Read through the held directory descriptor, never through a symlink.
+    let Some(name) = Path::new(file)
+        .file_name()
+        .and_then(|name| CString::new(name.as_bytes()).ok())
+    else {
+        return false;
+    };
+    // Match startup's one optional trailing newline (outside the key limit).
+    snapshot(dir, &name, 4097).is_ok_and(|(bytes, _)| {
+        bool::from(loaded.ct_eq(bytes.strip_suffix(b"\n").unwrap_or(&bytes)))
+    })
+}
+
+pub(super) fn validate_for_save(endpoint: &FirstEndpoint) -> io::Result<()> {
     validate(endpoint)?;
     // The generated `setup-` route name also has a 64-byte limit.
     if endpoint.alias.len() > 58 {
         return Err(invalid("Use an alias of at most 58 characters"));
     }
+    Ok(())
+}
+
+pub(super) fn save(config: &Path, endpoint: &FirstEndpoint) -> io::Result<()> {
+    validate_for_save(endpoint)?;
     write_managed(config, |dir, endpoints| {
         if endpoints.iter().any(|e| e.alias == endpoint.alias) {
             return Err(conflict());
@@ -673,6 +714,10 @@ mod openai_endpoint_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    fn fixture_key(label: &str) -> String {
+        format!("sk-fixture-{label}-placeholder")
+    }
+
     #[test]
     fn openai_endpoint_stores_key_separately_and_removes_it() {
         let root = tempfile::tempdir().unwrap();
@@ -687,11 +732,11 @@ mod openai_endpoint_tests {
             model: "gpt-test".into(),
             context_limit: 32768,
             lanes: 4,
-            api_key: Some("sk-test-1234567890abcdef".into()),
+            api_key: Some(fixture_key("initial")),
         };
         save(&config, &endpoint).unwrap();
         let config_text = fs::read_to_string(&config).unwrap();
-        assert!(!config_text.contains("sk-test"));
+        assert!(!config_text.contains("sk-fixture-"));
         assert!(config_text.contains("\"kind\": \"cloud\""));
         assert!(config_text.contains("\"cloud_allowed\": true"));
         let key_file = state.join("openai-cloud-chat.key");
@@ -723,7 +768,7 @@ mod openai_endpoint_tests {
             model: "gpt-4o".into(),
             context_limit: 128000,
             lanes: 4,
-            api_key: Some("sk-test-1234567890abcdef".into()),
+            api_key: Some(fixture_key("initial")),
         }
     }
 
@@ -740,16 +785,49 @@ mod openai_endpoint_tests {
     }
 
     #[test]
+    fn cloud_alias_readded_with_rotated_key_needs_restart() {
+        let (_root, state) = managed_state();
+        let config = state.join("config.yaml");
+        let mut endpoint = openai("cloud-chat");
+        save(&config, &endpoint).unwrap();
+        let original_config = fs::read(&config).unwrap();
+        let load = || config::load_parsed(config::read(&config).unwrap()).unwrap();
+        let loaded = load();
+        assert!(!setup_status(&config, &loaded).unwrap().1);
+
+        remove(&config, &endpoint.alias).unwrap();
+        save(&config, &endpoint).unwrap();
+        assert_eq!(fs::read(&config).unwrap(), original_config);
+        assert!(!setup_status(&config, &loaded).unwrap().1);
+
+        remove(&config, &endpoint.alias).unwrap();
+        endpoint.api_key = Some(fixture_key("rotated"));
+        save(&config, &endpoint).unwrap();
+        assert_eq!(fs::read(&config).unwrap(), original_config);
+        let (endpoints, pending) = setup_status(&config, &loaded).unwrap();
+        assert!(
+            pending,
+            "an identical config does not mean the loaded key matches"
+        );
+        assert!(endpoints.iter().all(|endpoint| endpoint.api_key.is_none()));
+        let reloaded = load();
+        assert!(!setup_status(&config, &reloaded).unwrap().1);
+
+        fs::remove_file(state.join("openai-cloud-chat.key")).unwrap();
+        assert!(setup_status(&config, &reloaded).unwrap().1);
+    }
+
+    #[test]
     fn a_leftover_key_file_does_not_block_registering_the_alias_again() {
         let (_root, state) = managed_state();
         let config = state.join("config.yaml");
         let stale = state.join("openai-cloud-chat.key");
-        fs::write(&stale, "sk-stale-from-a-failed-removal\n").unwrap();
+        fs::write(&stale, format!("{}\n", fixture_key("stale"))).unwrap();
         fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).unwrap();
         save(&config, &openai("cloud-chat")).unwrap();
         assert_eq!(
             fs::read_to_string(&stale).unwrap(),
-            "sk-test-1234567890abcdef\n"
+            format!("{}\n", fixture_key("initial"))
         );
         assert_eq!(
             fs::metadata(&stale).unwrap().permissions().mode() & 0o077,
@@ -786,11 +864,11 @@ mod openai_endpoint_tests {
         let config = state.join("config.yaml");
         save(&config, &openai("cloud-chat")).unwrap();
         let mut again = openai("cloud-chat");
-        again.api_key = Some("sk-other-1234567890abcdef".into());
+        again.api_key = Some(fixture_key("conflicting"));
         assert!(save(&config, &again).is_err());
         assert_eq!(
             fs::read_to_string(state.join("openai-cloud-chat.key")).unwrap(),
-            "sk-test-1234567890abcdef\n"
+            format!("{}\n", fixture_key("initial"))
         );
     }
 

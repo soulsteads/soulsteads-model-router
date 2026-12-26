@@ -505,13 +505,18 @@
   }
 
   const routingEndpoints = new Set(["chat", "responses"]);
+  const routingProviders = {
+    local: "Local", cloud: "Cloud · OpenAI", mixed: "Mixed · local and cloud",
+    codex: "Cloud · Codex", copilot: "Cloud · Copilot",
+  };
+  const managedRoutingKinds = new Set(["local", "cloud", "mixed"]);
+  const cloudRoutingKinds = new Set(["cloud", "codex", "copilot"]);
 
   function targetChip(data, policy, name) {
     const target = policy.targets && typeof policy.targets === "object" ? policy.targets[name] : undefined;
-    const provider = { local: "Local", codex: "Cloud · Codex", copilot: "Cloud · Copilot" };
-    const kind = Object.hasOwn(provider, target?.kind) ? target.kind : "unknown";
+    const kind = Object.hasOwn(routingProviders, target?.kind) ? target.kind : "unknown";
     const node = element("span", undefined, `routing-target ${kind}`);
-    node.append(element("strong", value(name)), element("span", provider[kind] || "Unreported provider", "target-kind"));
+    node.append(element("strong", value(name)), element("span", routingProviders[kind] || "Unreported provider", "target-kind"));
     const routes = Array.isArray(target?.routes) ? target.routes.filter((route) => typeof route === "string") : [];
     if (routes.length) {
       for (const route of routes) {
@@ -608,7 +613,7 @@
   function selectionTargets(data, catalog) {
     return Object.fromEntries(Object.entries(catalog).map(([name, kind]) => {
       const routes = namedEntry(data.alias_catalog, name)?.routes;
-      const enabled = kind === "local" && Array.isArray(routes) ? routes.filter((entry) =>
+      const enabled = managedRoutingKinds.has(kind) && Array.isArray(routes) ? routes.filter((entry) =>
         entry?.enabled === true && namedEntry(data.routes, entry.name)?.enabled === true).map((entry) => entry.name) : [];
       return [name, { kind, routes: enabled }];
     }));
@@ -695,7 +700,10 @@
     const targetControls = new Map();
     const knownProviders = new Map(Object.entries(catalog));
     const providerChanges = new Map();
-    const providerLabel = (kind) => kind === "local" ? "Local" : `Cloud / ${kind}`;
+    const providerLabel = (kind) => {
+      if (kind === "codex" || kind === "copilot") return `Cloud / ${kind}`;
+      return Object.hasOwn(routingProviders, kind) ? routingProviders[kind] : "Unreported provider";
+    };
     function fillTargets(control, placeholder, localOnly) {
       const selected = new Set([...control.selectedOptions].map((option) => option.value).filter(Boolean));
       const entries = Object.entries(catalog).filter(([, kind]) => !localOnly || kind === "local");
@@ -1254,11 +1262,11 @@
         judge.append(chip(`Timeout ${projection.decision_timeout_seconds}s`));
       }
       decisionStep.append(judge);
-      const lane = (label, cloud) => {
+      const lane = (label, matchesKind) => {
         const node = element("div", undefined, "candidate-lane");
         const aliases = candidates.filter((target) => {
           const kind = policy.targets?.[target]?.kind;
-          return cloud ? kind === "codex" || kind === "copilot" : kind === "local";
+          return matchesKind(kind);
         });
         node.append(element("h5", label));
         if (!aliases.length) node.append(element("p", "None configured", "section-note"));
@@ -1266,10 +1274,14 @@
         return node;
       };
       const lanes = element("div", undefined, "candidate-lanes");
-      lanes.append(lane("Local candidates", false), lane("Cloud candidates", true));
+      lanes.append(lane("Local candidates", (kind) => kind === "local"),
+        lane("Cloud candidates", (kind) => cloudRoutingKinds.has(kind)));
+      if (candidates.some((target) => policy.targets?.[target]?.kind === "mixed")) {
+        lanes.append(lane("Mixed candidates", (kind) => kind === "mixed"));
+      }
       decisionStep.append(lanes);
       for (const target of candidates) {
-        if (!["local", "codex", "copilot"].includes(policy.targets?.[target]?.kind)) {
+        if (!Object.hasOwn(routingProviders, policy.targets?.[target]?.kind)) {
           decisionStep.append(targetChip(data, policy, target));
         }
       }

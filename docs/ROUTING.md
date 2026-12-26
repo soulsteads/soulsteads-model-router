@@ -256,7 +256,7 @@ Each routed request emits one `routing policy selected` event (or `routing polic
 refused`) in the existing JSON audit channel, joined to the request's other audit
 events by `request_id`. Fields may change without notice and are not a public API:
 `policy`, `target`, `reason` (`rule`, `default`, `decision`, `pin`, `shadow`),
-`rule`, `mode`, `provider_kind` (`local`, `codex`, `copilot`), `candidates` and
+`rule`, `mode`, `provider_kind` (`local`, managed OpenAI `cloud`, `mixed`, `codex`, or `copilot`), `candidates` and
 `candidate_kinds` (authorized route/endpoint candidates before per-request
 tool/context fit checks; dispatch still requires those checks), `continuation_state`, `pin_hit`, `session` (short non-reversible hash),
 `decision_ms` (time spent deciding, including any judge inference), `advisory_target`/

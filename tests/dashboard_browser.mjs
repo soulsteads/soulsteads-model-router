@@ -194,7 +194,7 @@ try {
             { id: "literal-class", target: "target-large", when: { credential_classes: ["__none__"], stream: true } },
           ],
           decision_model: "target-judge",
-          decision_targets: ["target-large", "target-small"],
+          decision_targets: ["target-large", "target-small", "target-openai", "target-mixed"],
           decision_timeout_seconds: 10,
           decision_prompt_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
           default_target: null,
@@ -204,6 +204,8 @@ try {
           "target-large": { kind: "local", endpoints: ["chat"], routes: ["alpha-healthy"] },
           "target-small": { kind: "local", endpoints: ["chat"], routes: ["beta-full"] },
           "target-judge": { kind: "local", endpoints: ["chat"], routes: ["gamma-degraded"] },
+          "target-openai": { kind: "cloud", endpoints: ["chat"], routes: ["beta-full"] },
+          "target-mixed": { kind: "mixed", endpoints: ["chat"], routes: ["alpha-healthy", "beta-full"] },
         },
         credential_grants: { "fixture-credential": ["fixture-routing-alias", "target-large"], "other-credential": [] },
         credential_classes: ["fixture-class", "__none__"],
@@ -263,6 +265,9 @@ try {
   assert.match(routingText, /#3\s+route-small[\s\S]*no streaming[\s\S]*no tools[\s\S]*target-small/);
   assert.match(routingText, /decision model[\s\S]*target-judge[\s\S]*gamma-degraded \(unreachable\)/i);
   assert.match(routingText, /alpha-healthy \(serving\) · healthy-model/);
+  const managedLanes = page.getByRole("list", { name: "Selection order for fixture-routing-alias" });
+  assert.match(await managedLanes.innerText(), /Cloud candidates\s+target-openai\s+Cloud · OpenAI/);
+  assert.match(await managedLanes.innerText(), /Mixed candidates\s+target-mixed\s+Mixed · local and cloud/);
   assert.doesNotMatch(routingText, /Reachable endpoints|no reachable enabled endpoints/i);
   assert.doesNotMatch(routingText, /fixture-credential|other-credential|fixture-policy-sha/);
   assert.doesNotMatch(routingText, /0123456789abcdef0123456789abcdef/);

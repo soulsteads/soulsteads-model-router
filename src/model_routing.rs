@@ -175,8 +175,8 @@ pub(crate) async fn policy_target(
         session_id: session_id.clone(),
     }))
 }
-/// When every target this credential may use is a local route and the request itself cannot
-/// be adapted for local use, say so (400) instead of a generic authorization refusal. The
+/// When every target this credential may use relies on managed Responses adaptation and
+/// the request cannot be adapted, say so (400) instead of a generic authorization refusal. The
 /// answer depends only on the request and on targets the credential is granted, so it
 /// reveals nothing about ungranted models.
 fn unadaptable_request(
@@ -189,7 +189,7 @@ fn unadaptable_request(
         || candidates.is_empty()
         || candidates
             .iter()
-            .any(|t| crate::routing_plan::kind_of(&runtime.policy.config, t) != "local")
+            .any(|t| !runtime.policy.config.aliases.contains_key(t))
     {
         return None;
     }

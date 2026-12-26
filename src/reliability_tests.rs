@@ -1,5 +1,7 @@
 use super::*;
 
+const FIXTURE_KEY: &str = "local-reliability-fixture-key-only";
+
 async fn wait_for_upstream_release(runtime: &Runtime) {
     let permit = tokio::time::timeout(Duration::from_secs(5), runtime.semaphores[0].acquire())
         .await
@@ -904,7 +906,6 @@ fn fixture_with_capabilities(
 ) -> (tempfile::TempDir, Arc<Runtime>, HeaderMap) {
     let dir = tempfile::tempdir().unwrap();
     let key = dir.path().join("fixture.key");
-    const FIXTURE_KEY: &str = "local-reliability-fixture-key-only";
     fs::write(&key, FIXTURE_KEY).unwrap();
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
     let route_configs: Vec<_> = routes.iter().enumerate().map(|(index, route)| json!({
@@ -967,6 +968,142 @@ async fn invoke(
         "chat" => chat(State(runtime), headers, body).await,
         "responses" => responses(State(runtime), headers, body).await,
         _ => embeddings(State(runtime), headers, body).await,
+    }
+}
+
+#[tokio::test]
+async fn cloud_policy_catalog_requires_an_explicit_cloud_grant() {
+    let routes = [mock_route(json!({})).await];
+    let key = tempfile::NamedTempFile::new().unwrap();
+    fs::write(key.path(), FIXTURE_KEY).unwrap();
+    for (kind, opt_in, allowed, visible) in [
+        (RouteKind::Cloud, false, vec!["route-0"], false),
+        (RouteKind::Cloud, true, vec![], false),
+        (RouteKind::Cloud, true, vec!["route-0"], true),
+        (RouteKind::Local, false, vec![], true),
+    ] {
+        let (_dir, mut runtime, headers) = fixture_with_policy(
+            &routes,
+            "chat",
+            json!({
+                "credentials":[{"name":"fixture","key_file":key.path(),"aliases":["test"],
+                    "allowed_routes":allowed,"cloud_allowed":opt_in,"class":"test"}]
+            }),
+        );
+        let policy = &mut Arc::get_mut(&mut runtime).unwrap().policy;
+        policy.routes[0].config.kind = kind;
+        policy.config.routes[0].kind = kind;
+        let response = models(State(runtime), headers).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let catalog: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            catalog["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| model["id"] == "test"),
+            visible
+        );
+        assert_eq!(routes[0].calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn managed_cloud_responses_dispatches_statelessly() {
+    use axum::response::IntoResponse;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stores = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicU64::new(0));
+    let backend = {
+        let (stores, calls) = (stores.clone(), calls.clone());
+        Router::new().route("/v1/responses", post(move |axum::Json(request): axum::Json<Value>| {
+            let (stores, calls) = (stores.clone(), calls.clone());
+            async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                stores.lock().unwrap().push(request.get("store").cloned());
+                assert_eq!(request["model"], "fixture");
+                let reply = json!({"object":"response","model":"fixture","status":"completed",
+                    "output":[{"type":"message","status":"completed","content":[{"type":"output_text","text":"ok"}]}]});
+                if request["stream"] == true {
+                    let terminal = json!({"type":"response.completed","response":reply});
+                    ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {terminal}\n\n")).into_response()
+                } else {
+                    axum::Json(reply).into_response()
+                }
+            }
+        }))
+    };
+    let routes = [MockRoute {
+        address,
+        task: tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() }),
+        calls,
+    }];
+    let key = tempfile::NamedTempFile::new().unwrap();
+    fs::write(key.path(), FIXTURE_KEY).unwrap();
+    for kind in [RouteKind::Local, RouteKind::Cloud] {
+        let (_dir, mut runtime, headers) = fixture_with_policy(
+            &routes,
+            "chat",
+            json!({
+                "credentials":[{"name":"fixture","key_file":key.path(),"aliases":["test"],
+                    "allowed_routes":["route-0"],"cloud_allowed":true,"class":"test","max_in_flight":8,"burst":100}]
+            }),
+        );
+        // Exercise managed Cloud dispatch without weakening the production URL
+        // restriction or ever constructing a request to a real provider.
+        let policy = &mut Arc::get_mut(&mut runtime).unwrap().policy;
+        policy.routes[0].config.kind = kind;
+        policy.config.routes[0].kind = kind;
+        for stream in [false, true] {
+            for store in [None, Some(false), Some(true)] {
+                let before = routes[0].calls.load(Ordering::Relaxed);
+                let attempts = runtime.route_attempts[0].load(Ordering::Relaxed);
+                let mut request =
+                    json!({"model":"test","input":"hello","max_output_tokens":16,"stream":stream});
+                if let Some(store) = store {
+                    request["store"] = json!(store);
+                }
+                let mut request = axum::http::Request::post("/v1/responses")
+                    .body(Body::from(request.to_string()))
+                    .unwrap();
+                *request.headers_mut() = headers.clone();
+                let reply = passthrough::dispatch(runtime.clone(), request, "/responses").await;
+                let status = reply.status();
+                let bytes = axum::body::to_bytes(reply.into_body(), 8192).await.unwrap();
+                if store == Some(true) {
+                    assert_eq!(status, StatusCode::BAD_REQUEST);
+                    let reply: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(reply["error"]["code"], "unsupported_parameter");
+                    assert_eq!(routes[0].calls.load(Ordering::Relaxed), before);
+                    assert_eq!(runtime.route_attempts[0].load(Ordering::Relaxed), attempts);
+                } else {
+                    let body = std::str::from_utf8(&bytes).unwrap();
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    assert!(body.contains("\"model\":\"test\""), "{body}");
+                    assert_eq!(routes[0].calls.load(Ordering::Relaxed), before + 1);
+                    assert_eq!(
+                        runtime.route_attempts[0].load(Ordering::Relaxed),
+                        attempts + 1
+                    );
+                    let cloud = kind == RouteKind::Cloud;
+                    let expected = if cloud {
+                        Some(json!(false))
+                    } else {
+                        store.map(Value::Bool)
+                    };
+                    assert_eq!(
+                        stores.lock().unwrap().last(),
+                        Some(&expected),
+                        "cloud={cloud}, stream={stream}, store={store:?}"
+                    );
+                }
+            }
+        }
     }
 }
 

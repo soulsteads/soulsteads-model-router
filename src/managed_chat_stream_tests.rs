@@ -323,8 +323,8 @@ fn cloud_stream_accepts_a_dated_snapshot_of_the_requested_model() {
     assert!(stream_chunk_result("gpt-4o", cloud).is_ok());
     assert!(stream_chunk_result("gpt-4o-2024-08-06", cloud).is_ok());
     assert!(
-        stream_chunk_result("gpt-4o-mini", cloud).is_ok(),
-        "any `-` suffix names a variant of the same family"
+        stream_chunk_result("gpt-4o-mini", cloud).is_err(),
+        "a sibling model is not a snapshot"
     );
     assert!(stream_chunk_result("gpt-4", cloud).is_err());
     assert!(stream_chunk_result("gpt-4ox", cloud).is_err());
@@ -336,6 +336,103 @@ fn local_stream_keeps_exact_model_matching() {
     let local = ExpectedModel::new("qwen", RouteKind::Local);
     assert!(stream_chunk_result("qwen", local).is_ok());
     assert!(stream_chunk_result("qwen-2024-08-06", local).is_err());
+}
+
+#[test]
+fn cloud_chat_stream_preserves_one_model_across_missing_fields_and_usage() {
+    let cloud = ExpectedModel::new("gpt-4o", RouteKind::Cloud);
+    let snapshot = "gpt-4o-2024-08-06";
+    for trailer_model in [snapshot, "gpt-4o-2024-11-20", "gpt-4o"] {
+        let mut tools = ChatToolFragments::default();
+        let mut response = ResponseStreamState::default();
+        let mut normalize = |data: Vec<u8>| {
+            normalize_event(
+                SseEvent {
+                    data: Some(data),
+                    fields: Vec::new(),
+                    event: None,
+                },
+                "alias",
+                cloud,
+                false,
+                false,
+                &mut response,
+                &mut tools,
+            )
+        };
+        let opening = json!({"model":snapshot,"choices":[{"index":0,"delta":{"content":"hi","model":snapshot}}]});
+        let (bytes, ..) = normalize(opening.to_string().into_bytes()).unwrap();
+        let opening = String::from_utf8_lossy(&bytes);
+        assert_eq!(opening.matches("\"model\":\"alias\"").count(), 2);
+        assert!(!opening.contains(snapshot));
+        let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+        let (bytes, ..) = normalize(finish.to_string().into_bytes()).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("\"model\""));
+        let usage = json!({"model":trailer_model,"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
+        let result = normalize(usage.to_string().into_bytes());
+        if trailer_model == snapshot {
+            result.unwrap();
+            assert!(normalize(b"[DONE]".to_vec()).unwrap().1);
+        } else {
+            assert_eq!(
+                result,
+                Err(StreamFailure::Invalid("Upstream stream model changed"))
+            );
+        }
+    }
+}
+
+#[test]
+fn cloud_responses_stream_rejects_model_changes_before_alias_rewrite() {
+    let cloud = ExpectedModel::new("gpt-4o", RouteKind::Cloud);
+    let snapshot = "gpt-4o-2024-08-06";
+    let other_snapshot = "gpt-4o-2024-11-20";
+    for (terminal_model, event_model) in [
+        (snapshot, None),
+        (other_snapshot, None),
+        ("gpt-4o", None),
+        (snapshot, Some(other_snapshot)),
+    ] {
+        let mut response_state = ResponseStreamState::default();
+        let mut tools = ChatToolFragments::default();
+        let mut normalize = |value: Value| {
+            normalize_event(
+                SseEvent {
+                    data: Some(value.to_string().into_bytes()),
+                    fields: Vec::new(),
+                    event: None,
+                },
+                "alias",
+                cloud,
+                true,
+                false,
+                &mut response_state,
+                &mut tools,
+            )
+        };
+        let opening = json!({"type":"response.created","response":{
+            "id":"resp-fixture","object":"response","model":snapshot,"status":"in_progress","output":[]}});
+        let (bytes, ..) = normalize(opening).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("\"model\":\"alias\""));
+        normalize(json!({"type":"response.output_text.delta","delta":"hi"})).unwrap();
+        let mut terminal = json!({"type":"response.completed","response":{
+            "id":"resp-fixture","object":"response","model":terminal_model,"status":"completed",
+            "output":[{"type":"message","status":"completed","content":[{"type":"output_text","text":"hi"}]}]}});
+        if let Some(event_model) = event_model {
+            terminal["model"] = json!(event_model);
+        }
+        let result = normalize(terminal);
+        if terminal_model == snapshot && event_model.is_none() {
+            let (bytes, terminal, ..) = result.unwrap();
+            assert!(terminal);
+            assert!(String::from_utf8_lossy(&bytes).contains("\"model\":\"alias\""));
+        } else {
+            assert_eq!(
+                result,
+                Err(StreamFailure::Invalid("Upstream stream model changed"))
+            );
+        }
+    }
 }
 
 #[test]

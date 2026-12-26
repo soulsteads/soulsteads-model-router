@@ -3,13 +3,16 @@
 import argparse
 import contextlib
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 from dashboard_http import MODEL, fixture_backend
 
@@ -99,6 +102,59 @@ def discovery_readiness(cookie):
                                     "capabilities": None}
 
 
+def local_save_rechecks_live_model(cookie, config, endpoint):
+    health, model = 200, MODEL
+    calls = []
+
+    class Backend(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            calls.append(self.path)
+            if self.path == "/health":
+                self.send_response(health)
+                self.end_headers()
+            elif self.path == "/v1/models":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"data": [{"id": model}]}).encode())
+            else:
+                self.send_error(404)
+
+        def do_POST(self):
+            calls.append(self.path)
+            self.send_error(500)
+
+    outcomes = {}
+    with ThreadingHTTPServer(("127.0.0.1", 0), Backend) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/v1"
+            for drift, status, advertised in [
+                ("unready", 503, MODEL), ("stale-model", 200, MODEL + "-replacement"),
+            ]:
+                health, model = 200, MODEL
+                code, _, body = manage(FORM + "/discover", {"base_url": url}, cookie)
+                assert code == 200 and json.loads(body) == {
+                    "healthy": True, "live": True, "capabilities": None,
+                    "models": [{"id": MODEL, "context_limit": None}],
+                }
+                health, model = status, advertised
+                calls.clear()
+                before = config.read_bytes()
+                code, _, _ = manage(FORM, endpoint | {"alias": drift, "base_url": url}, cookie)
+                outcomes[drift] = (code, config.read_bytes() == before, calls[:])
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+    assert outcomes == {
+        "unready": (400, True, ["/health"]),
+        "stale-model": (400, True, ["/health", "/v1/models"]),
+    }, outcomes
+
+
 def run(binary, parent, port):
     state = parent / "browser-router"
     endpoint = {"alias": "local-chat", "base_url": f"http://127.0.0.1:{port}/v1",
@@ -175,6 +231,7 @@ def run(binary, parent, port):
         owner = {"Cookie": cookie, "Origin": ORIGIN}
         assert request(4012, FORM, "DELETE", {"alias": longest_alias}, owner)[0] == 204
         assert config.read_bytes() == saved, "removal restores the previous managed config"
+        local_save_rechecks_live_model(cookie, config, endpoint)
         assert catalog(key) == []
     assert not (state / "endpoints.json").exists()
     with start(binary, state):
@@ -209,19 +266,22 @@ def run(binary, parent, port):
 
     state = parent / "soulsteads-router"
     cli("init", state)
-    args = [binary, "setup", "add-endpoint", str(state), "cli-chat",
-            endpoint["base_url"], endpoint["model"], "8192"]
     config = state / "config.yaml"
     before = config.read_bytes()
-    original = parent / "original.yaml"
-    config.rename(original)
-    for link in (config.symlink_to, lambda p: os.link(p, config)):
-        link(original)
-        assert subprocess.run(args, capture_output=True, timeout=10).returncode != 0
-        assert original.read_bytes() == before
-        config.unlink()
-    original.rename(config)
     with contextlib.ExitStack() as stack:
+        # Reserve a loopback port without listening: the CLI must work offline.
+        offline = stack.enter_context(socket.socket())
+        offline.bind(("127.0.0.1", 0))
+        args = [binary, "setup", "add-endpoint", str(state), "cli-chat",
+                f"http://127.0.0.1:{offline.getsockname()[1]}/v1", endpoint["model"], "8192"]
+        original = parent / "original.yaml"
+        config.rename(original)
+        for link in (config.symlink_to, lambda p: os.link(p, config)):
+            link(original)
+            assert subprocess.run(args, capture_output=True, timeout=10).returncode != 0
+            assert original.read_bytes() == before
+            config.unlink()
+        original.rename(config)
         writers = [stack.enter_context(subprocess.Popen(args, stdout=subprocess.DEVNULL,
                                                         stderr=subprocess.DEVNULL)) for _ in range(2)]
         try:
@@ -237,7 +297,7 @@ def run(binary, parent, port):
     assert str(state / "config.yaml") in preview and "setup start" not in preview
     with start(binary, state):
         assert catalog((state / "client.key").read_text().strip()) == ["cli-chat"]
-    print("PASS: normal config startup, one owner-only save, preserved operator edits, restart, and CLI setup")
+    print("PASS: owner-only save, readiness and model rechecks, unchanged refused writes, restart, and offline CLI")
 
 
 def run_browser(binary, parent, port):
@@ -285,9 +345,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
     with (
+        # Router setup needs a short canonical path for its Unix sockets.
         tempfile.TemporaryDirectory(prefix="rfe-", dir="/tmp") as directory,
         fixture_backend(complete_chat=True) as first,
-
     ):
         parent = Path(directory).resolve()
         run(binary, parent, first)

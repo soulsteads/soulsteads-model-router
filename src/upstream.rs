@@ -407,13 +407,17 @@ pub(super) async fn forward_validated(
         };
         let mut body = request.clone();
         body["model"] = Value::String(candidate.config.model.clone());
-        if candidate.config.kind == config::RouteKind::Cloud {
-            if let Some(object) = body.as_object_mut() {
-                if let Some(max_tokens) = object.remove("max_tokens") {
-                    object.entry("max_completion_tokens").or_insert(max_tokens);
-                }
-                object.remove("chat_template_kwargs");
+        if candidate.config.kind == config::RouteKind::Cloud
+            && let Some(object) = body.as_object_mut()
+        {
+            if matches!(contract, ResponseContract::Responses) {
+                // Managed Responses is stateless; OpenAI stores responses by default.
+                object.insert("store".into(), Value::Bool(false));
             }
+            if let Some(max_tokens) = object.remove("max_tokens") {
+                object.entry("max_completion_tokens").or_insert(max_tokens);
+            }
+            object.remove("chat_template_kwargs");
         }
         if matches!(contract, ResponseContract::Embeddings { .. }) {
             body.as_object_mut().unwrap().remove("metadata");
@@ -620,13 +624,13 @@ pub(super) async fn forward_validated(
 
 /// The model identity a route is expected to report in its responses.
 ///
-/// Cloud providers answer with a dated snapshot of the requested model (for
-/// example `gpt-4o-2024-08-06` for `gpt-4o`), so cloud routes also accept the
-/// configured name followed by a `-` suffix. Every other route is exact-match.
+/// OpenAI may answer an unpinned model request with a `-YYYY-MM-DD` snapshot,
+/// e.g. `gpt-4o-2024-08-06` for `gpt-4o`. Already dated IDs and non-Cloud
+/// models are exact-match only.
 #[derive(Clone, Copy)]
 pub(super) struct ExpectedModel<'a> {
     pub(super) name: &'a str,
-    snapshots: bool,
+    pub(super) snapshots: bool,
 }
 
 impl<'a> ExpectedModel<'a> {
@@ -642,8 +646,41 @@ impl<'a> ExpectedModel<'a> {
             || (self.snapshots
                 && actual
                     .strip_prefix(self.name)
-                    .is_some_and(|suffix| suffix.starts_with('-') && suffix.len() > 1))
+                    .is_some_and(is_dated_snapshot_suffix)
+                && !self
+                    .name
+                    .get(self.name.len().saturating_sub(11)..)
+                    .is_some_and(is_dated_snapshot_suffix))
     }
+}
+
+fn is_dated_snapshot_suffix(suffix: &str) -> bool {
+    fn number(part: Option<&str>, width: usize) -> Option<u16> {
+        part.filter(|p| p.len() == width && p.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|p| p.parse().ok())
+    }
+    let Some(date) = suffix.strip_prefix('-') else {
+        return false;
+    };
+    let mut parts = date.split('-');
+    let (Some(year), Some(month), Some(day), None) = (
+        number(parts.next(), 4),
+        number(parts.next(), 2),
+        number(parts.next(), 2),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
+            29
+        }
+        2 => 28,
+        _ => return false,
+    };
+    year != 0 && (1..=days).contains(&day)
 }
 
 impl<'a> From<&'a str> for ExpectedModel<'a> {
@@ -1151,17 +1188,32 @@ mod expected_model_tests {
     }
 
     #[test]
-    fn cloud_routes_accept_dated_snapshots_only_with_a_dash_suffix() {
+    fn cloud_routes_accept_only_exact_or_dated_model_ids() {
         let cloud = ExpectedModel::new("gpt-4o", RouteKind::Cloud);
         assert!(cloud.matches("gpt-4o"));
         assert!(cloud.matches("gpt-4o-2024-08-06"));
-        assert!(
-            !cloud.matches("gpt-4o-"),
-            "an empty suffix is not a snapshot"
-        );
-        assert!(!cloud.matches("gpt-4ox"));
-        assert!(!cloud.matches("gpt-4"));
-        assert!(!cloud.matches("xgpt-4o"));
+        assert!(cloud.matches("gpt-4o-2024-11-20"));
+        for wrong in [
+            "gpt-4o-mini",
+            "gpt-4o-mini-2024-07-18",
+            "gpt-4o-2024-08-06-preview",
+            "gpt-4o-2024-8-06",
+            "gpt-4o-2024-08",
+            "gpt-4o-2024-13-01",
+            "gpt-4o-2024-11-31",
+            "gpt-4o-2025-02-29",
+            "gpt-4o-",
+            "gpt-4ox",
+            "gpt-4",
+            "xgpt-4o",
+        ] {
+            assert!(!cloud.matches(wrong), "incorrectly accepted {wrong}");
+        }
+
+        let pinned = ExpectedModel::new("gpt-4o-2024-08-06", RouteKind::Cloud);
+        assert!(pinned.matches("gpt-4o-2024-08-06"));
+        assert!(!pinned.matches("gpt-4o-2024-08-06-2024-11-20"));
+        assert!(!pinned.matches("gpt-4o-2024-11-20"));
     }
 
     #[test]
@@ -1192,19 +1244,19 @@ mod expected_model_tests {
     }
 
     #[test]
-    fn dated_cloud_responses_and_embeddings_are_valid_bodies() {
+    fn cloud_responses_and_embeddings_use_the_same_identity_rule() {
         let cloud = ExpectedModel::new("gpt-4o", RouteKind::Cloud);
-        let response = json!({"model":"gpt-4o-2024-08-06","object":"response","status":"completed",
+        let mut response = json!({"model":"gpt-4o-2024-08-06","object":"response","status":"completed",
             "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]});
-        assert!(valid_envelope(&response, cloud, true));
-        assert!(!valid_envelope(&response, "gpt-4o", true));
-        let embedding = json!({"model":"text-embedding-3-small-2024","object":"list","data":[{"object":"embedding","index":0,"embedding":[1.0]}]});
-        assert!(valid_embeddings(
-            &embedding,
-            ExpectedModel::new("text-embedding-3-small", RouteKind::Cloud),
-            1,
-            false,
-            None
-        ));
+        assert!(ResponseContract::Responses.valid(&response, cloud, 1));
+        assert!(!ResponseContract::Responses.valid(&response, "gpt-4o", 1));
+        response["model"] = json!("gpt-4o-mini-2024-07-18");
+        assert!(!ResponseContract::Responses.valid(&response, cloud, 1));
+
+        let mut embedding = json!({"model":"text-embedding-3-small","object":"list","data":[{"object":"embedding","index":0,"embedding":[1.0]}]});
+        let expected = ExpectedModel::new("text-embedding-3-small", RouteKind::Cloud);
+        assert!(valid_embeddings(&embedding, expected, 1, false, None));
+        embedding["model"] = json!("text-embedding-3-small-2024");
+        assert!(!valid_embeddings(&embedding, expected, 1, false, None));
     }
 }

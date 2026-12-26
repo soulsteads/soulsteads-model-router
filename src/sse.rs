@@ -110,7 +110,34 @@ impl ProgressClock {
 }
 
 #[derive(Default)]
+struct StreamModel(Option<String>);
+
+impl StreamModel {
+    fn observe(
+        &mut self,
+        expected: ExpectedModel<'_>,
+        envelope: &Value,
+    ) -> Result<(), &'static str> {
+        // The envelope already passed per-event validation. Missing model
+        // fields are allowed where supported, but never reset the binding.
+        if expected.snapshots
+            && let Some(actual) = envelope.get("model").and_then(Value::as_str)
+        {
+            match self.0.as_deref() {
+                Some(previous) if previous != actual => {
+                    return Err("Upstream stream model changed");
+                }
+                Some(_) => {}
+                None => self.0 = Some(actual.to_owned()),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
 struct ChatToolFragments {
+    upstream_model: StreamModel,
     completion_id: Option<String>,
     calls: std::collections::BTreeMap<(u64, u64), Value>,
     choices: std::collections::BTreeSet<u64>,
@@ -424,6 +451,7 @@ fn valid_chat_chunk<'a>(payload: &Value, model: impl Into<ExpectedModel<'a>>) ->
 
 #[derive(Default)]
 struct ResponseStreamState {
+    upstream_model: StreamModel,
     id: Option<String>,
     saw_completed: bool,
     text: ResponsesText,
@@ -680,6 +708,7 @@ fn normalize_event<'a>(
     }
     let mut terminal = false;
     if responses {
+        response_state.upstream_model.observe(model, &value)?;
         if super::upstream::responses_semantic_error(&value) {
             return Err("Responses semantic error".into());
         }
@@ -751,6 +780,7 @@ fn normalize_event<'a>(
             {
                 return Err("Invalid Responses object".into());
             }
+            response_state.upstream_model.observe(model, response)?;
             response["model"] = Value::String(alias.to_owned());
         }
         if value.get("delta").is_some_and(|delta| !delta.is_string()) {
@@ -761,6 +791,16 @@ fn normalize_event<'a>(
     } else {
         if !valid_chat_chunk(&value, model) {
             return Err("Invalid chat chunk".into());
+        }
+        tools.upstream_model.observe(model, &value)?;
+        if model.snapshots {
+            for choice in value["choices"].as_array_mut().ok_or("Invalid choices")? {
+                let delta = &mut choice["delta"];
+                tools.upstream_model.observe(model, delta)?;
+                if let Some(reported) = delta.get_mut("model") {
+                    *reported = Value::String(alias.to_owned());
+                }
+            }
         }
         tools.absorb(&value)?;
     }
