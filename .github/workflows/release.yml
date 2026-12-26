@@ -129,7 +129,7 @@ jobs:
           python3 -B tests/service_install_validation.py --binary "$binary"
           python3 -B tests/release_request_logging.py --binary "$binary"
           # Qualify the exact unpacked release binary, not just target/debug.
-          "$binary" setup --help | grep -F 'setup init DIR'
+          "$binary" setup --help | grep -F 'setup init [DIR]'
           python3 -B tests/first_endpoint_setup.py "$binary"
           if [[ "$PLATFORM" == linux-* ]]; then
             deb=$(python3 -B scripts/package-deb.py "$scratch/$bundle" dist)
@@ -140,6 +140,7 @@ jobs:
             installed="$scratch/deb/usr/bin/soulsteads-router"
             cmp "$binary" "$installed"
             [[ "$("$installed" --version)" == "soulsteads-router $version" ]]
+            "$installed" setup --help | grep -F 'setup init [DIR]'
             test -s "$scratch/deb/usr/share/doc/soulsteads-model-router/dependency-notices/INDEX.tsv"
           fi
           python3 -B scripts/release-manifest.py checksums "v$version" dist --platform "$PLATFORM"

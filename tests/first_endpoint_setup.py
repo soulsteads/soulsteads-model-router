@@ -209,8 +209,11 @@ def run(binary, parent, port):
                 if writer.poll() is None:
                     writer.kill()
                     writer.wait(timeout=5)
+    # An explicit setup directory is not the default service policy. Select
+    # that exact initialized config while keeping the unit location independent.
     preview = subprocess.run([binary, "service", "install", "--user", "--dry-run"],
-                             env=dict(os.environ, XDG_CONFIG_HOME=str(parent)),
+                             env=dict(status_env, XDG_CONFIG_HOME=str(parent),
+                                      SOULSTEADS_ROUTER_CONFIG=str(config)),
                              capture_output=True, text=True, timeout=10, check=True).stdout
     assert str(state / "config.yaml") in preview and "setup start" not in preview
     with start(binary, state):
