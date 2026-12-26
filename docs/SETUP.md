@@ -254,8 +254,16 @@ existing non-root account explicitly. It writes only the fixed
 `/etc/systemd/system/soulsteads-router.service` path; there is no directory
 override. For new system services it uses the fixed
 `/etc/soulsteads/router/config.yaml`, runs as the explicitly selected account,
-and installs to `multi-user.target`. Prepare the policy and credentials as an
-administrator with only the required read access for that account. If you
+and installs to `multi-user.target`. When creating the shared `/etc/soulsteads`
+ancestor for the first time, use root ownership and traversal-only mode `0711`
+so independently installed non-root services can reach their own product
+configuration. Keep each product directory private (for example mode `0700`
+owned by its selected service account, with private mode `0600` policy files).
+Never grant shared write access. If the shared ancestor already exists, inspect
+its ownership and traversal permissions; don't silently change its mode or
+ownership. An administrator must resolve incompatible permissions before starting
+a new service. Prepare the policy and credentials as an administrator with only
+the required read access for that account. If you
 choose to permit dashboard policy editing, explicitly grant the service
 account access to its own configuration directory; do not make it generally
 writable. The system service creates private runtime and state directories
