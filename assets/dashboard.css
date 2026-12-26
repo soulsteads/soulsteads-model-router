@@ -228,6 +228,7 @@ body { display: grid; grid-template-columns: 14.625rem minmax(0, 1fr); min-heigh
 .nav-group a { display: flex; align-items: center; gap: .58rem; min-height: 2.65rem; padding: .45rem .55rem; border-radius: .48rem; color: var(--rail-text); font-size: .91rem; font-weight: 650; }
 .nav-group a:hover { background: #25384c; color: white; }
 .nav-group a[aria-current] { background: #26483f; color: #f2fff9; box-shadow: inset .18rem 0 #8ad8be; }
+.nav-group a[hidden], #first-endpoint [hidden] { display: none; }
 .nav-group svg { width: 1.15rem; height: 1.15rem; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .sidebar a:focus-visible { outline: 2px solid #8edcfb; outline-offset: -2px; }
 .skip-link { position: fixed; inset: .75rem auto auto .75rem; z-index: 10; transform: translateY(-300%); padding: .55rem .85rem; background: white; color: var(--ink); border: 2px solid var(--focus); border-radius: .4rem; }
@@ -325,6 +326,23 @@ body:has(#operator-form) [hidden] {
   letter-spacing: .12em;
   text-transform: uppercase;
 }
+
+/* Endpoint setup stays readable on both narrow and wide layouts. */
+#first-endpoint fieldset { min-inline-size: 0; margin: 1rem 0 0; padding: .85rem; border: 1px solid var(--line); border-radius: .7rem; }
+#first-endpoint legend, #first-endpoint label { font-weight: 700; }
+#first-endpoint label, #first-endpoint small, .endpoint-row span { display: block; }
+#first-endpoint small { color: var(--muted); margin-block-start: .2rem; }
+#first-endpoint :is(input, select) { width: 100%; min-width: 0; margin-top: .2rem; }
+#first-endpoint-activation { padding: .65rem .75rem; background: var(--canvas); border-radius: .5rem; }
+#first-endpoint-status { min-height: 1.5rem; margin-block-end: 0; }
+.endpoint-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: .8rem; }
+#first-endpoint-model-fields { margin-block-start: .85rem; }
+.endpoint-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: .55rem; }
+.endpoint-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .55rem; border-bottom: 1px solid var(--line); padding-block: .6rem; overflow-wrap: anywhere; }
+.endpoint-row > div { min-width: 0; }
+.telemetry-events { padding-inline-start: 1.5rem; }
+.telemetry-events li { padding: .45rem 0; border-block-end: 1px solid var(--line); overflow-wrap: anywhere; }
+.telemetry-events span { display: block; }
 
 /* Configured routing topology and keyboard-accessible visual draft controls. */
 .routing-flow { container-type: inline-size; min-width: 0; margin-block: .8rem; padding: clamp(.6rem, 2vw, 1rem); background: #f3f7f9; border: 1px solid #cddae3; border-radius: .85rem; }

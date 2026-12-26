@@ -31,7 +31,7 @@ try {
   await live.getByRole("button", { name: "Connect", exact: true }).waitFor();
   const nav = live.getByRole("navigation", { name: "Dashboard sections" });
   assert.deepEqual((await nav.getByRole("link").allTextContents()).map((text) => text.trim()), [
-    "Overview", "Routes", "Routing policies", "Model aliases", "Recent probes", "Policy & affinity",
+    "Overview", "Routes", "Routing policies", "Model aliases", "Recent probes", "Request telemetry", "Policy & affinity",
   ]);
   assert.equal(await nav.locator('svg[aria-hidden="true"]').count(), 6);
   const navBounds = await nav.boundingBox();

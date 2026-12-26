@@ -452,10 +452,16 @@ async fn first_endpoint_status(State(console): State<Shared>, headers: HeaderMap
         return problem(StatusCode::UNAUTHORIZED, "Sign in to set up an endpoint.");
     }
     let path = console.app.path.clone();
-    match tokio::task::spawn_blocking(move || crate::first_endpoint::list(&path)).await {
-        Ok(Ok(endpoints)) => {
-            Json(json!({"can_save": true, "endpoints": endpoints})).into_response()
-        }
+    let runtime = console.app.current();
+    match tokio::task::spawn_blocking(move || {
+        crate::first_endpoint::setup_status(&path, &runtime.policy.config)
+    })
+    .await
+    {
+        Ok(Ok((endpoints, pending_restart))) => Json(
+            json!({"can_save": true, "endpoints": endpoints, "pending_restart": pending_restart}),
+        )
+        .into_response(),
         _ => Json(json!({"can_save": false, "endpoints": []})).into_response(),
     }
 }
@@ -532,7 +538,7 @@ async fn save_first_endpoint(
         }
         Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => problem(
             StatusCode::BAD_REQUEST,
-            "Check the alias, provider, model, context limit, lanes, and endpoint URL or OpenAI key.",
+            "Check the endpoint fields. A model alias starts with a lowercase letter or digit and can contain up to 58 lowercase letters, digits, hyphens, or underscores.",
         ),
         _ => unavailable(),
     }

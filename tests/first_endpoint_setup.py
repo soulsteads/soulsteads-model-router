@@ -147,7 +147,7 @@ def run(binary, parent, port):
         discovery_readiness(cookie)
         h = {"Cookie": cookie}
         assert b"data-first-endpoint" in request(4012, "/dashboard", headers=h)[2]
-        assert json.loads(request(4012, FORM, headers=h)[2]) == {"can_save": True, "endpoints": []}
+        assert json.loads(request(4012, FORM, headers=h)[2]) == {"can_save": True, "endpoints": [], "pending_restart": False}
         assert request(4012, FORM, "POST", endpoint, h | {"Origin": "https://other.invalid"})[0] == 403
         assert request(4012, FORM, "POST", endpoint, {
             "Origin": ORIGIN, "Authorization": f"Bearer {key}",
@@ -159,16 +159,21 @@ def run(binary, parent, port):
         assert manage(FORM, endpoint, cookie)[0] == 409
         assert config.read_bytes() == edited
         config.write_bytes(initial_policy)
+        assert manage(FORM, endpoint | {"alias": "x" * 59}, cookie)[0] == 400
+        assert config.read_bytes() == initial_policy
         assert manage(FORM, endpoint, cookie)[0] == 201
         saved = config.read_bytes()
         assert saved != initial_policy and config.stat().st_mode & 0o777 == 0o600
         assert check("--check-config").returncode == 0
         assert check("reload").returncode != 0, "route and credential changes still require restart"
+        assert json.loads(request(4012, FORM, headers={"Cookie": cookie})[2])["pending_restart"] is True
         assert manage(FORM, endpoint, cookie)[0] == 409, "duplicate alias"
         assert config.read_bytes() == saved
-        assert manage(FORM, endpoint | {"alias": "other-chat"}, cookie)[0] == 201
+        longest_alias = "x" * 58
+        assert manage(FORM, endpoint | {"alias": longest_alias}, cookie)[0] == 201
+        assert check("--check-config").returncode == 0
         owner = {"Cookie": cookie, "Origin": ORIGIN}
-        assert request(4012, FORM, "DELETE", {"alias": "other-chat"}, owner)[0] == 204
+        assert request(4012, FORM, "DELETE", {"alias": longest_alias}, owner)[0] == 204
         assert config.read_bytes() == saved, "removal restores the previous managed config"
         assert catalog(key) == []
     assert not (state / "endpoints.json").exists()
@@ -191,9 +196,16 @@ def run(binary, parent, port):
         assert status == 204
         cookie = headers["Set-Cookie"].split(";", 1)[0]
         assert b"data-first-endpoint" in request(4012, "/dashboard", headers={"Cookie": cookie})[2]
-        listed = json.loads(request(4012, FORM, headers={"Cookie": cookie})[2])["endpoints"]
-        assert [item["alias"] for item in listed] == [endpoint["alias"]]
+        setup = json.loads(request(4012, FORM, headers={"Cookie": cookie})[2])
+        assert setup["pending_restart"] is False
+        assert [item["alias"] for item in setup["endpoints"]] == [endpoint["alias"]]
         assert manage(FORM, endpoint, cookie)[0] == 409
+        assert request(4012, FORM, "DELETE", {"alias": endpoint["alias"]}, {"Cookie": cookie, "Origin": ORIGIN})[0] == 204
+        setup = json.loads(request(4012, FORM, headers={"Cookie": cookie})[2])
+        assert setup["pending_restart"] is True and setup["endpoints"] == []
+        assert catalog(key) == [endpoint["alias"]], "removal is not active until restart"
+    with start(binary, state):
+        assert catalog(key) == []
 
     state = parent / "soulsteads-router"
     cli("init", state)
@@ -251,8 +263,18 @@ def run_browser(binary, parent, port):
         browser("save", account | {"code": code, "endpoint": endpoint})
         assert catalog(key) == []
     with start(binary, state):
-        browser("active", account | {"endpoint": endpoint})
         assert catalog(key) == [endpoint["alias"]]
+        for _ in range(50):
+            status, headers, _ = request(4011, "/v1/chat/completions", "POST",
+                {"model": endpoint["alias"], "max_tokens": 1, "messages": [{"role": "user", "content": "Hi"}]},
+                {"Authorization": f"Bearer {key}"})
+            if status == 200:
+                break
+            assert status in (429, 503), status
+            time.sleep(0.1)
+        else:
+            raise AssertionError("browser fixture never served a chat request")
+        browser("active", account | {"endpoint": endpoint, "request_id": headers["x-request-id"]})
     print("PASS: Chromium saved an endpoint, showed restart required, and showed it active after restart")
 
 

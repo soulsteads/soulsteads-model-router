@@ -457,13 +457,37 @@ pub(super) fn available(config: &Path) -> io::Result<bool> {
     Ok(parse_managed(&path, &snapshot(&dir, CONFIG, 65536)?.0).is_ok())
 }
 
-pub(super) fn list(config: &Path) -> io::Result<Vec<FirstEndpoint>> {
+#[cfg(test)]
+fn list(config: &Path) -> io::Result<Vec<FirstEndpoint>> {
     let (path, dir) = config_directory(config)?;
     parse_managed(&path, &snapshot(&dir, CONFIG, 65536)?.0)
 }
 
+pub(super) fn setup_status(
+    config: &Path,
+    loaded: &crate::config::Config,
+) -> io::Result<(Vec<FirstEndpoint>, bool)> {
+    let (path, dir) = config_directory(config)?;
+    let bytes = snapshot(&dir, CONFIG, 65536)?.0;
+    let endpoints = parse_managed(&path, &bytes)?;
+    let saved: crate::config::Config = serde_json::from_slice(&bytes)?;
+    // Startup can synthesize an `auto` alias. The managed routes and the
+    // credential's exact alias grants distinguish additions and removals.
+    let pending = saved.routes != loaded.routes
+        || saved.credentials != loaded.credentials
+        || saved
+            .aliases
+            .iter()
+            .any(|(alias, spec)| loaded.aliases.get(alias) != Some(spec));
+    Ok((endpoints, pending))
+}
+
 pub(super) fn save(config: &Path, endpoint: &FirstEndpoint) -> io::Result<()> {
     validate(endpoint)?;
+    // The generated `setup-` route name also has a 64-byte limit.
+    if endpoint.alias.len() > 58 {
+        return Err(invalid("Use an alias of at most 58 characters"));
+    }
     write_managed(config, |dir, endpoints| {
         if endpoints.iter().any(|e| e.alias == endpoint.alias) {
             return Err(conflict());
